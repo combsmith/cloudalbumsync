@@ -16,7 +16,7 @@ GITLEAKS_CONFIG = ROOT / ".gitleaks.toml"
 DEV_LEAD_WORKFLOW = ROOT / ".github" / "workflows" / "dev-lead.yml"
 FEATURE_IDEATION = ROOT / ".github" / "workflows" / "feature-ideation.yml"
 DEV_LEAD_CHANNEL = re.compile(r"^dev-lead/(v\d+-)?(stable|next|ring\d+)$")
-SECRETS_BASELINE_DIGEST = "6b1563f0c3e05a4d45d823e69aa7bbd3d950a639a8ee43cd3f56e0ada052f469"
+GITIGNORE_BLOCK_DIGEST = "6b1563f0c3e05a4d45d823e69aa7bbd3d950a639a8ee43cd3f56e0ada052f469"
 
 
 def test_ci_preserves_required_jobs_and_secret_scan() -> None:
@@ -109,5 +109,5 @@ def test_gitignore_l1_baseline_intact() -> None:
     end_idx = text.index(end)
     end_line = text.index("\n", end_idx) + 1
     span = text[start_idx:end_line]
-    assert hashlib.sha256(span.encode("utf-8")).hexdigest() == SECRETS_BASELINE_DIGEST
+    assert hashlib.sha256(span.encode("utf-8")).hexdigest() == GITIGNORE_BLOCK_DIGEST
     assert "!.env.example" in text
