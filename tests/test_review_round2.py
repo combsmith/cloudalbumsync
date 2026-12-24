@@ -159,3 +159,26 @@ def test_snapshot_watermark_tracks_snapshot_file(tmp_path: Path) -> None:
     (tmp_path / SNAPSHOT_FILE).write_text("{}", encoding="utf-8")
     os.utime(tmp_path / SNAPSHOT_FILE, (1234.0, 1234.0))
     assert snapshot_watermark(tmp_path) == 1234.0
+
+
+def test_bridge_initiated_removal_is_not_recorded_as_user_tombstone(tmp_path: Path) -> None:
+    from cloudalbumsync.ledger import ProvenanceLedger
+    from cloudalbumsync.models import PhotoSnapshotItem
+
+    u1 = "11111111-1111-4111-8111-111111111111"
+    u2 = "22222222-2222-4222-8222-222222222222"
+    ledger = ProvenanceLedger(tmp_path.resolve(), managed_album_prefixes=("Immich/",))
+    before = {
+        u: PhotoSnapshotItem(uuid=u, original_filename="a", date="d", albums=("Immich/Trips",))
+        for u in (u1, u2)
+    }
+    after = {u: PhotoSnapshotItem(uuid=u, original_filename="a", date="d") for u in (u1, u2)}
+    ledger.reconcile_snapshot_confirmation(before, watermark=1.0)
+    ledger.record_bridge_removals([(u1, "Immich/Trips")], now_ts=10.0)
+    added, _ = ledger.reconcile_snapshot_confirmation(after, watermark=2.0, now_ts=11.0)
+    assert added == 1  # only u2 (a genuine user deletion) is tombstoned
+    assert ledger.load_tombstones() == {(u2, "album", "Immich/Trips")}
+    # The marker was consumed, and expired markers are dropped.
+    assert ledger._load_bridge_removals(12.0) == {}
+    ledger.record_bridge_removals([(u1, "Immich/Trips")], now_ts=0.0)
+    assert ledger._load_bridge_removals(10**9) == {}

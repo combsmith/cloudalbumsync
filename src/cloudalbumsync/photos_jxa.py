@@ -422,6 +422,8 @@ def run_photokit_removals(
             )
     if not requests:
         return 0
+    # Persist provenance before mutating so a later snapshot diff is not mistaken for a user edit.
+    ledger.record_bridge_removals([(r["uuid"], r["album_title"]) for r in requests])
 
     binary = (
         helper_path if helper_path is not None else compile_album_remove_helper(config.state_dir)

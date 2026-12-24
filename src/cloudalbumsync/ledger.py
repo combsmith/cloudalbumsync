@@ -16,6 +16,8 @@ MISSING_STATE_FILE = "missing_state.json"
 REMOVED_STATE_FILE = "removed_state.json"
 TOMBSTONES_FILE = "tombstones.json"
 CONFIRMED_SNAPSHOT_FILE = "confirmed_snapshot.json"
+BRIDGE_REMOVALS_FILE = "bridge_removals.json"
+BRIDGE_REMOVAL_TTL_SECONDS = 3 * 86400.0
 MAX_PENDING_MISSED_CYCLES = 2
 
 
@@ -110,6 +112,27 @@ class ProvenanceLedger:
         with PinnedDir(self.state_dir) as pinned:
             pinned.write_atomic(filename, json.dumps(data, indent=2, sort_keys=True), mode=0o600)
 
+    def record_bridge_removals(
+        self, pairs: list[tuple[str, str]], *, now_ts: float | None = None
+    ) -> None:
+        """Remember `(uuid, album)` removals the bridge itself requested via PhotoKit."""
+        now = time.time() if now_ts is None else now_ts
+        live = self._load_bridge_removals(now)
+        for uid, album in pairs:
+            live[(uid.upper(), album)] = now
+        self.save_json_state(
+            BRIDGE_REMOVALS_FILE,
+            [{"uuid": u, "album": a, "at": t} for (u, a), t in sorted(live.items())],
+        )
+
+    def _load_bridge_removals(self, now: float) -> dict[tuple[str, str], float]:
+        raw = self.load_json_state(BRIDGE_REMOVALS_FILE, [])
+        return {
+            (str(i["uuid"]).upper(), str(i["album"])): float(i["at"])
+            for i in raw
+            if now - float(i["at"]) < BRIDGE_REMOVAL_TTL_SECONDS
+        }
+
     def load_tombstones(self) -> set[tuple[str, str, str]]:
         raw = self.load_json_state(TOMBSTONES_FILE, [])
         return {(str(item["uuid"]).upper(), str(item["field"]), str(item["value"])) for item in raw}
@@ -161,12 +184,15 @@ class ProvenanceLedger:
         prev_confirmed = self.load_confirmed_snapshot()
         tombstones = self.load_tombstones()
         added_tombstones = 0
+        bridge_removed = self._load_bridge_removals(now)
 
         for uid, prev_item in prev_confirmed.items():
             cur_item = current_snapshot.get(uid)
             if cur_item is None:
                 continue
             for album in set(prev_item.albums) - set(cur_item.albums):
+                if bridge_removed.pop((uid.upper(), album), None) is not None:
+                    continue  # our own PhotoKit removal, not a user deletion
                 if self.is_managed_album(album) and (uid, "album", album) not in tombstones:
                     tombstones.add((uid, "album", album))
                     added_tombstones += 1
@@ -229,6 +255,10 @@ class ProvenanceLedger:
             self.append_entries(new_events)
         self.save_tombstones(tombstones, now_ts=now)
         self.save_confirmed_snapshot(current_snapshot)
+        self.save_json_state(
+            BRIDGE_REMOVALS_FILE,
+            [{"uuid": u, "album": a, "at": t} for (u, a), t in sorted(bridge_removed.items())],
+        )
         return added_tombstones, quarantined_ops
 
 
