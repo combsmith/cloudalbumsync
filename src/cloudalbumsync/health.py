@@ -64,7 +64,13 @@ def evaluate_health(
             backup_age_days = 36500.0  # unreadable stamp: report as stale, keep JSON finite
     transfer_status = (
         "ok"
-        if (backup_age_days is None or backup_age_days < config.nas.db_backup_interval_days * 2)
+        if (
+            (backup_age_days is None and summary["synced_count"] == 0)
+            or (
+                backup_age_days is not None
+                and backup_age_days < config.nas.db_backup_interval_days * 2
+            )
+        )
         else "warn"
     )
 

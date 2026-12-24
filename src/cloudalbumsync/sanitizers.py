@@ -15,13 +15,16 @@ _TERMINAL_WHITESPACE_RE = re.compile(r"[\t\n\v\f\r]+")
 _TERMINAL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 
-_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._~+/=-]+")
+_BEARER_RE = re.compile(r"(?i)(['\"]?authorization['\"]?\s*:\s*['\"]?bearer\s+)[A-Za-z0-9._~+/=-]+")
 _API_KEY_RE = re.compile(
-    r"(?i)((?:x-api-key|api[_-]?key|token)\s*[:=]\s*['\"]?)[A-Za-z0-9._~+/=-]{6,}"
+    r"(?i)(['\"]?(?:x-api-key|api[_-]?key|token)['\"]?\s*[:=]\s*['\"]?)[A-Za-z0-9._~+/=-]{6,}"
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _USER_HOST_RE = re.compile(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\b")
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IPV4_RE = re.compile(
+    r"\b(?:\d{1,3}\.){3}\d{1,3}\b"
+    r"|(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])"
+)
 _UUID_RE = re.compile(
     r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b"
 )

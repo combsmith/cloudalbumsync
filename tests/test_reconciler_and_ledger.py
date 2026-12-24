@@ -162,3 +162,12 @@ def test_multi_asset_merge_uses_updated_at_and_media_priority(tmp_path: Path) ->
     assert ops[0].favorite is True
     assert ops[0].albums_to_add == ("Immich/Live", "Immich/Trips")
     assert ops[0].keywords_to_add == ("immich:sun",)
+
+
+def test_op_hash_distinguishes_plus_in_album_names() -> None:
+    from cloudalbumsync.reconciler import compute_op_hash
+
+    kw = {"albums_to_remove": (), "keywords_to_add": (), "favorite": None}
+    assert compute_op_hash(albums_to_add=("Immich/A", "Immich/B"), **kw) != compute_op_hash(
+        albums_to_add=("Immich/A+Immich/B",), **kw
+    )

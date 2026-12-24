@@ -33,13 +33,16 @@ def compute_op_hash(
     favorite: bool | None,
 ) -> str:
     """Produce a deterministic order-independent hash covering every write-back field."""
-    parts = [
-        "add_albums=" + "+".join(sorted(albums_to_add)),
-        "rem_albums=" + "+".join(sorted(albums_to_remove)),
-        "add_kw=" + "+".join(sorted(keywords_to_add)),
-        "fav=" + ("" if favorite is None else ("1" if favorite else "0")),
-    ]
-    raw = "|".join(parts)
+    raw = json.dumps(
+        {
+            "add_albums": sorted(albums_to_add),
+            "rem_albums": sorted(albums_to_remove),
+            "add_kw": sorted(keywords_to_add),
+            "fav": favorite,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 

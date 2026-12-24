@@ -154,7 +154,7 @@ def verify_remote_library_marker(
                 f"Corrupt remote marker {MARKER_FILENAME}: {exc}"
             ) from exc
         remote_uuid = payload.get("library_uuid") if isinstance(payload, dict) else None
-        if not isinstance(remote_uuid, str) or not remote_uuid:
+        if not isinstance(remote_uuid, str) or not remote_uuid.strip():
             raise RemoteLibraryMismatchError(
                 f"Remote marker {MARKER_FILENAME} does not identify a library."
             )
@@ -164,6 +164,18 @@ def verify_remote_library_marker(
                 "Configure a dedicated remote_path per macOS Photos library."
             )
         return
+
+    stderr = (cat_res.stderr or "").strip()
+    if cat_res.returncode != 0 and stderr and "no such file" not in stderr.lower():
+        raise TransferError(
+            f"Cannot read remote marker {MARKER_FILENAME} (exit={cat_res.returncode}); "
+            "refusing to overwrite it"
+        )
+    if cat_res.returncode not in (0, 1):
+        raise TransferError(
+            f"Cannot read remote marker {MARKER_FILENAME} (exit={cat_res.returncode}); "
+            "refusing to overwrite it"
+        )
 
     if dry_run:
         return

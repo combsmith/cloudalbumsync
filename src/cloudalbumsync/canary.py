@@ -188,7 +188,7 @@ def check_photos_automation_tcc() -> None:
             timeout=10.0,
             check=False,
         )
-    except (UnsafePathError, OSError) as exc:
+    except (UnsafePathError, OSError, subprocess.TimeoutExpired) as exc:
         raise CanaryFailedError(f"osascript unavailable: {exc}") from exc
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()
@@ -209,14 +209,17 @@ def check_osxphotos_cli() -> str:
             "osxphotos binary not found in trusted PATH directories. "
             "Install it via `pipx install osxphotos` or `uv tool install osxphotos`."
         ) from exc
-    proc = subprocess.run(
-        [binary, "--version"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=10.0,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [binary, "--version"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise CanaryFailedError(f"osxphotos --version failed: {exc}") from exc
     output = (proc.stdout or proc.stderr).strip()
     match = _VERSION_RE.search(output)
     if proc.returncode != 0 or match is None:

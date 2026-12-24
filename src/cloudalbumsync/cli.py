@@ -263,6 +263,9 @@ def main(argv: list[str] | None = None) -> int:
                 spool_res = run_spool_export(cfg, store, dry_run=args.dry_run)
                 print(json.dumps({"spool": spool_res.to_dict()}, indent=2, sort_keys=True))
                 lock.heartbeat()
+                if spool_res.status == "exhausted_attempts":
+                    print("ERROR: export attempts exhausted", file=sys.stderr)
+                    return 1
                 if args.command == "export":
                     return 0
                 lib_uuid = str(meta["library_uuid"])
