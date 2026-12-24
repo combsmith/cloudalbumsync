@@ -93,8 +93,12 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         managed_keyword_prefixes=config.photos.managed_keyword_prefixes,
         protected_albums=config.photos.protected_albums,
     )
-    snapshot, refreshed, _changed = refresh_photos_snapshot(config)
-    tombstones_added, quarantined = ledger.reconcile_snapshot_confirmation(snapshot, watermark=0.0)
+    snapshot, refreshed, _changed = (
+        ({}, False, False) if dry_run else refresh_photos_snapshot(config)
+    )
+    tombstones_added, quarantined = (
+        (0, set()) if dry_run else ledger.reconcile_snapshot_confirmation(snapshot, watermark=0.0)
+    )
     asset_records = _fetch_bridge_records(config)
     ops = reconcile_operations(
         asset_records,
@@ -172,60 +176,57 @@ def _fetch_bridge_records(config: AppConfig) -> list[dict[str, object]]:
     return records
 
 
-def _handle_status(args: argparse.Namespace) -> int:
+def _handle_status(args: argparse.Namespace) -> None:
     cfg = None if args.sandbox else load_config(args.config)
     report = evaluate_health(cfg, sandbox=args.sandbox)
     if args.swiftbar:
         sys.stdout.write(render_swiftbar(report))
-        return 0
+        return
     if args.html is not None:
         html_text = render_dashboard_html(report)
         target = args.html.expanduser().resolve()
         with PinnedDir(target.parent, create=True) as pinned:
             pinned.write_atomic(target.name, html_text, mode=0o644)
         print(f"Wrote dashboard HTML to {target}")
-        return 0
+        return
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
-        return 0
+        return
     print(f"Overall: {report.overall.upper()}")
     for layer in report.layers:
         print(f"  [{layer.status.upper()}] {layer.layer}: {layer.summary}")
-    return 0
 
 
-def _handle_launchd(args: argparse.Namespace) -> int:
+def _handle_launchd(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     if args.launchd_cmd == "render":
         plists = render_launchd_plists(cfg.state_dir)
         for name, data in plists.items():
             print(f"# --- {name} ---")
             print(data.decode("utf-8"))
-        return 0
+        return
     if args.launchd_cmd == "install":
         for path in install_launchd_agents(cfg.state_dir):
             print(f"Installed {path}")
-        return 0
+        return
     if args.launchd_cmd == "uninstall":
         for name in uninstall_launchd_agents():
             print(f"Removed {name}")
-        return 0
+        return
     print(json.dumps(launchd_status(), indent=2, sort_keys=True))
-    return 0
 
 
-def _handle_problems(args: argparse.Namespace) -> int:
+def _handle_problems(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     store = SyncStateStore(cfg.state_dir)
     if args.problems_cmd == "list":
         print(
             json.dumps([p.to_dict() for p in store.list_problem_assets()], indent=2, sort_keys=True)
         )
-        return 0
+        return
     cleared = store.clear_problem_assets(asset_uuid=args.uuid, clear_all=args.clear_all)
     store.write_skip_and_problem_files()
     print(f"Cleared {cleared} problem asset record(s).")
-    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -240,15 +241,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Initialized starter config at {target} (mode 0600)")
             return 0
         if args.command == "status":
-            return _handle_status(args)
+            _handle_status(args)
+            return 0
         if args.command == "doctor":
             cfg = load_config(args.config)
             print(json.dumps(run_doctor(cfg, redact=args.redact), indent=2, sort_keys=True))
             return 0
         if args.command == "launchd":
-            return _handle_launchd(args)
+            _handle_launchd(args)
+            return 0
         if args.command == "problems":
-            return _handle_problems(args)
+            _handle_problems(args)
+            return 0
 
         cfg = load_config(args.config)
         store = SyncStateStore(cfg.state_dir)

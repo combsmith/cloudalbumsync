@@ -98,6 +98,12 @@ class RunLock:
 
     def _is_stale(self, owner: dict[str, Any] | None) -> tuple[bool, str]:
         if owner is None:
+            try:
+                age = time.time() - self.lock_path.stat().st_mtime
+            except OSError:
+                return True, "lock directory vanished"
+            if age < 10.0:
+                return False, "owner metadata still initializing"
             return True, "missing or unreadable owner metadata"
         owner_boot = str(owner.get("boot_time", ""))
         if owner_boot and self._boot_time != "unknown" and owner_boot != self._boot_time:
@@ -161,6 +167,13 @@ class RunLock:
         if not self._held:
             return
         self._held = False
+        owner = self._read_owner(self.lock_path)
+        if owner is None:
+            return
+        if int(owner.get("pid", 0) or 0) != os.getpid():
+            return
+        if self._proc_start and str(owner.get("proc_start", "")) != self._proc_start:
+            return
         shutil.rmtree(self.lock_path, ignore_errors=True)
 
     def __enter__(self) -> RunLock:

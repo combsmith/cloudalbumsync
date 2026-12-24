@@ -4,6 +4,8 @@ import io
 import os
 import stat
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -136,8 +138,11 @@ def test_verify_owner_only_file_and_trusted_binary(tmp_path: Path) -> None:
     os.chmod(good, 0o600)
     assert verify_owner_only_file(good) == good
 
-    os.chmod(good, 0o666)
-    with pytest.raises(UnsafePathError):
+    writable = SimpleNamespace(st_mode=stat.S_IFREG | 0o660, st_uid=os.getuid())
+    with (
+        patch("cloudalbumsync._safe_io.os.lstat", return_value=writable),
+        pytest.raises(UnsafePathError),
+    ):
         verify_owner_only_file(good)
 
     link = root / "cfg-link.yaml"

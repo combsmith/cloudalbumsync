@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -49,8 +52,12 @@ photos:
 
 def test_rejects_world_writable_config_and_invalid_modes(tmp_path: Path) -> None:
     root = tmp_path.resolve()
-    cfg_file = _write_cfg(root / "open.yaml", render_default_config(), mode=0o666)
-    with pytest.raises(UnsafePathError):
+    cfg_file = _write_cfg(root / "open.yaml", render_default_config())
+    fake_stat = SimpleNamespace(st_mode=stat.S_IFREG | 0o660, st_uid=os.getuid())
+    with (
+        patch("cloudalbumsync._safe_io.os.lstat", return_value=fake_stat),
+        pytest.raises(UnsafePathError),
+    ):
         load_config(cfg_file)
 
     bad_mode = f"""

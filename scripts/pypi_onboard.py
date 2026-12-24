@@ -22,17 +22,7 @@ PACKAGE_NAME = "cloudalbumsync"
 PYPI_API_BASE = "https://pypi.org/pypi"
 _VERSION_RE = re.compile(r'version\s*=\s*["\']([^"\']+)["\']')
 
-TRUSTED_PUBLISHER_HINT = (
-    "PyPI Trusted Publishing (OIDC) setup for existing project `cloudalbumsync`:\n"
-    "1. Open https://pypi.org/manage/project/cloudalbumsync/settings/publishing/\n"
-    "2. Add a GitHub Actions publisher:\n"
-    f"   - PyPI Project Name: {PACKAGE_NAME}\n"
-    "   - Owner: combsmith\n"
-    f"   - Repository name: {PACKAGE_NAME}\n"
-    "   - Workflow name: publish.yml\n"
-    "   - Environment name: pypi\n"
-    "3. Subsequent pushes bumping pyproject.toml publish tokenlessly via OIDC."
-)
+OIDC_PUBLISHING_DOCS_URL = "https://pypi.org/manage/project/cloudalbumsync/settings/publishing/"
 
 
 def _project_version_from_text(text: str) -> str:
@@ -152,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
             print(out, file=sys.stderr)
             return 1
         print(out)
-    print("\n" + TRUSTED_PUBLISHER_HINT)
+    print(f"\nConfigure GitHub Actions publishing at: {OIDC_PUBLISHING_DOCS_URL}")
     return 0
 
 

@@ -25,7 +25,7 @@ from .exceptions import (
 
 REQUIRED_PHOTOS_TABLES = frozenset({"ZASSET", "ZADDITIONALASSETATTRIBUTES", "Z_METADATA"})
 MIN_OSXPHOTOS_VERSION = (0, 68, 0)
-_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_VERSION_RE = re.compile(r"\b(\d{1,6})\.(\d{1,6})\.(\d{1,6})\b")
 
 
 @contextmanager
@@ -156,6 +156,10 @@ def verify_system_photo_library(
     """Abort metadata write-back if configured library differs from macOS System Photo Library."""
     active = system_library if system_library is not None else detect_system_photo_library()
     if active is None:
+        if sys.platform == "darwin":
+            raise SystemLibraryMismatchError(
+                "Could not determine active macOS System Photo Library; refusing write-back."
+            )
         return
     if not configured_library.exists() or not active.exists():
         raise SystemLibraryMismatchError(

@@ -393,7 +393,12 @@ def resolve_trusted_binary(
             st = os.lstat(candidate)
         except OSError:
             continue
-        if stat.S_ISREG(st.st_mode) and os.access(candidate, os.X_OK):
+        if (
+            stat.S_ISREG(st.st_mode)
+            and os.access(candidate, os.X_OK)
+            and st.st_uid in (0, os.getuid())
+            and not (st.st_mode & 0o022)
+        ):
             return str(candidate)
         if stat.S_ISLNK(st.st_mode) and os.access(candidate, os.X_OK):
             resolved = candidate.resolve()

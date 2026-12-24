@@ -129,6 +129,7 @@ def verify_remote_library_marker(
     config: AppConfig,
     library_uuid: str,
     *,
+    dry_run: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> None:
     """Confirm the remote NAS destination belongs to this Photos library UUID."""
@@ -160,6 +161,8 @@ def verify_remote_library_marker(
             )
         return
 
+    if dry_run:
+        return
     marker_json = json.dumps({"library_uuid": library_uuid, "created_at": time.time()})
     write_cmd = build_ssh_cmd(config, ["tee", marker_path])
     wres = runner(
@@ -376,7 +379,7 @@ def run_transfer(
     sleeper: Callable[[float], None] = time.sleep,
 ) -> TransferRunResult:
     """Execute Phase 2 transfer enforcing skip-list-before-prune and TOCTOU-safe cleanup."""
-    verify_remote_library_marker(config, library_uuid, runner=runner)
+    verify_remote_library_marker(config, library_uuid, dry_run=dry_run, runner=runner)
     pre_manifest = capture_spool_manifest(config.spool.dir)
     if not pre_manifest:
         bak_status = (

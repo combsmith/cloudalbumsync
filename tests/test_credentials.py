@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -35,8 +37,11 @@ def test_resolve_from_owner_only_secrets_file(
     os.chmod(secrets, 0o600)
     assert resolve_immich_api_key(secrets_file=secrets, use_keyring=False) == file_tok
 
-    os.chmod(secrets, 0o644)
-    with pytest.raises(UnsafePathError):
+    fake_stat = SimpleNamespace(st_mode=stat.S_IFREG | 0o640, st_uid=os.getuid())
+    with (
+        patch("cloudalbumsync._safe_io.os.lstat", return_value=fake_stat),
+        pytest.raises(UnsafePathError),
+    ):
         resolve_immich_api_key(secrets_file=secrets, use_keyring=False)
 
 
@@ -52,13 +57,18 @@ def test_resolve_from_helper_and_reject_writable_helper(
     os.chmod(helper, 0o700)
     assert resolve_immich_api_key(credential_helper=str(helper), use_keyring=False) == helper_tok
 
-    os.chmod(helper, 0o777)
-    with pytest.raises(UnsafePathError):
+    writable_file = SimpleNamespace(st_mode=stat.S_IFREG | 0o770, st_uid=os.getuid())
+    with (
+        patch("cloudalbumsync._safe_io.os.lstat", return_value=writable_file),
+        pytest.raises(UnsafePathError),
+    ):
         resolve_immich_api_key(credential_helper=str(helper), use_keyring=False)
 
-    os.chmod(helper, 0o700)
-    os.chmod(helper_dir, 0o777)
-    with pytest.raises(UnsafePathError):
+    writable_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o770, st_uid=os.getuid())
+    with (
+        patch("cloudalbumsync.credentials.os.lstat", return_value=writable_dir),
+        pytest.raises(UnsafePathError),
+    ):
         resolve_immich_api_key(credential_helper=str(helper), use_keyring=False)
 
 
