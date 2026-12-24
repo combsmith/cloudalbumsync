@@ -314,3 +314,16 @@ def test_readonly_store_unwritable_dir_returns_empty(tmp_path: Path) -> None:
         assert ro.list_problem_assets() == []
     finally:
         os.chmod(state, 0o700)
+
+
+def test_read_only_store_surfaces_schema_errors(tmp_path: Path) -> None:
+    import sqlite3
+
+    from cloudalbumsync.sync_db import SYNC_STATE_DB_NAME, SyncStateStore
+
+    sqlite3.connect(tmp_path / SYNC_STATE_DB_NAME).close()  # valid DB, no tables
+    store = SyncStateStore(tmp_path, read_only=True)
+    with pytest.raises(sqlite3.OperationalError):
+        store.synced_count()
+    with pytest.raises(sqlite3.OperationalError):
+        store.list_problem_assets()

@@ -89,6 +89,12 @@ def save_export_signatures(state_dir: Path, mapping: dict[str, dict[str, Any]]) 
 SNAPSHOT_FILE_NAME = "photos_snapshot.json"
 
 
+def _is_unopenable(exc: sqlite3.OperationalError) -> bool:
+    """True only for open/readonly failures; schema errors (e.g. missing table) must surface."""
+    msg = str(exc).lower()
+    return "unable to open database" in msg or "readonly" in msg or "read-only" in msg
+
+
 class SyncStateStore:
     """WAL-mode local state DB tracking synced asset signatures and stalling UUID backoff."""
 
@@ -174,8 +180,8 @@ class SyncStateStore:
             with contextlib.closing(self._connect()) as conn:
                 row = conn.execute("SELECT COUNT(*) AS cnt FROM synced_assets").fetchone()
                 return int(row["cnt"]) if row else 0
-        except sqlite3.OperationalError:
-            if self.read_only:
+        except sqlite3.OperationalError as exc:
+            if self.read_only and _is_unopenable(exc):
                 return 0  # unreadable read-only store (e.g. 0500 dir, no WAL sidecars)
             raise
 
@@ -317,8 +323,8 @@ class SyncStateStore:
                 rows = conn.execute(
                     "SELECT * FROM problem_assets ORDER BY quarantined DESC, strikes DESC, uuid"
                 ).fetchall()
-        except sqlite3.OperationalError:
-            if self.read_only:
+        except sqlite3.OperationalError as exc:
+            if self.read_only and _is_unopenable(exc):
                 return []  # unreadable read-only store (e.g. 0500 dir, no WAL sidecars)
             raise
         return [

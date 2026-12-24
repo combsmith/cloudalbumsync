@@ -170,7 +170,7 @@ class PinnedDir:
         _check_name(name)
         dir_fd = self._require_fd()
         # Bounded, media-name-independent claim basename (long filenames hit NAME_MAX).
-        claim = f".cas-claim-{os.getpid()}-{uuid.uuid4().hex}"
+        claim = f".cas-claim-{os.getpid()}-{uuid.uuid4().hex}.tmp"  # `.*.tmp` is rsync-excluded
         try:
             os.rename(name, claim, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except FileNotFoundError:
