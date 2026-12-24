@@ -91,6 +91,12 @@ def test_verify_system_photo_library_mismatch(tmp_path: Path) -> None:
     verify_system_photo_library(a, system_library=a)
     with pytest.raises(SystemLibraryMismatchError):
         verify_system_photo_library(a, system_library=b)
+    with (
+        patch("cloudalbumsync.canary.sys.platform", "darwin"),
+        patch("cloudalbumsync.canary.detect_system_photo_library", return_value=None),
+        pytest.raises(SystemLibraryMismatchError, match="Could not determine"),
+    ):
+        verify_system_photo_library(a)
 
 
 def test_check_automation_tcc_and_osxphotos_cli() -> None:

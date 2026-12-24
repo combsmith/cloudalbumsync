@@ -154,6 +154,19 @@ def test_verify_remote_library_marker_rejects_other_library(tmp_path: Path) -> N
     ):
         verify_remote_library_marker(cfg, LIB_UUID, runner=MagicMock(side_effect=responses))
 
+    # dry_run must not initialize .cas-library.json remotely when missing.
+    dry_runner = MagicMock(
+        side_effect=[
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+            subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
+        ]
+    )
+    with patch(
+        "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
+    ):
+        verify_remote_library_marker(cfg, LIB_UUID, dry_run=True, runner=dry_runner)
+    assert dry_runner.call_count == 2
+
 
 def test_maybe_backup_export_db_defers_on_low_disk(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path.resolve(), min_free_backup_bytes=10**18)

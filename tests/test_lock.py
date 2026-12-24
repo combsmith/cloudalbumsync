@@ -72,3 +72,23 @@ def test_lock_reaps_recycled_pid_by_proc_start(tmp_path: Path) -> None:
         RunLock(state, command="sync"),
     ):
         assert inspect_lock(state)["held"] is True
+
+
+def test_lock_grace_window_and_release_owner_check(tmp_path: Path) -> None:
+    state = tmp_path.resolve()
+    lock_dir = state / LOCK_DIR_NAME
+    lock_dir.mkdir(parents=True)
+    # Fresh empty lock dir must NOT be reaped during owner.json initialization.
+    with pytest.raises(LockHeldError):
+        RunLock(state, command="sync").acquire()
+
+    # Aged empty lock dir IS reaped cleanly.
+    old_ts = time.time() - 30.0
+    os.utime(lock_dir, (old_ts, old_ts))
+    with RunLock(state, command="sync") as lock:
+        owner_path = lock.lock_path / OWNER_FILE
+        data = json.loads(owner_path.read_text(encoding="utf-8"))
+        data["pid"] = 999999
+        owner_path.write_text(json.dumps(data), encoding="utf-8")
+    # Ownership changed mid-run -> release() must NOT delete another owner's lock dir.
+    assert lock_dir.exists()
