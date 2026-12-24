@@ -1,0 +1,55 @@
+from __future__ import annotations
+
+from cloudalbumsync.sanitizers import (
+    csv_safe_cell,
+    mcp_safe_text,
+    redact_sensitive_text,
+    swiftbar_safe_text,
+    terminal_safe_text,
+)
+
+
+def test_terminal_safe_text_strips_ansi_and_controls() -> None:
+    raw = "\x1b[31mError\x1b[0m\x1b]52;c;ZXZpbA==\x07\nline2\t\x00ok"
+    assert terminal_safe_text(raw) == "Error line2 ok"
+    assert terminal_safe_text(None) == ""
+
+
+def test_swiftbar_safe_text_neutralizes_pipe_directive_injection() -> None:
+    injected = "Album | bash=/bin/sh param1=-c param2=id\nnext"
+    safe = swiftbar_safe_text(injected)
+    assert "|" not in safe
+    assert "\n" not in safe
+    assert "\u00a6" in safe
+    assert len(swiftbar_safe_text("x" * 300, max_len=20)) == 20
+
+
+def test_mcp_safe_text_strips_format_chars_and_truncates() -> None:
+    raw = "Title\u200b\u202e\x07 hidden"
+    assert mcp_safe_text(raw) == "Title hidden"
+    assert len(mcp_safe_text("a" * 500, max_len=40)) == 40
+
+
+def test_csv_safe_cell_neutralizes_formulas() -> None:
+    assert csv_safe_cell("=1+1") == "'=1+1"
+    assert csv_safe_cell("  @SUM(A1)") == "'  @SUM(A1)"
+    assert csv_safe_cell(-42) == -42
+    assert csv_safe_cell("normal") == "normal"
+
+
+def test_redact_sensitive_text_scrubs_secrets_ips_paths_and_uuids() -> None:
+    fake_tok = "tok_" + "ab12" * 5
+    sample = (
+        f"Authorization: Bearer {fake_tok} x-api-key={fake_tok} "
+        "name@example.com ssh://ops@nas-host 192.0.2.5 "
+        "/Users/alice/Pictures 00000000-0000-4000-8000-000000000099"
+    )
+    redacted = redact_sensitive_text(sample)
+    assert fake_tok not in redacted
+    assert "alice" not in redacted
+    assert "192.0.2.5" not in redacted
+    assert "00000000-0000-4000-8000-000000000099" not in redacted
+    assert "<REDACTED>" in redacted
+    assert "<IP>" in redacted
+    assert "<UUID>" in redacted
+    assert "/Users/<USER>" in redacted

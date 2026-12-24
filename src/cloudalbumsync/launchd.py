@@ -1,0 +1,136 @@
+"""launchd plist renderer and lifecycle manager (Aqua session, explicit absolute paths)."""
+
+from __future__ import annotations
+
+import plistlib
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from ._safe_io import PinnedDir, resolve_trusted_binary
+from .exceptions import UnsafePathError
+
+SYNC_LABEL = "com.combsmith.cloudalbumsync.sync"
+FLUSH_LABEL = "com.combsmith.cloudalbumsync.flush"
+LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
+
+
+def _resolve_cas_binary() -> str:
+    found = shutil.which("cas")
+    if found:
+        return str(Path(found).resolve())
+    return str(Path(sys.executable).resolve())
+
+
+def build_plist_dict(
+    label: str,
+    program_args: list[str],
+    *,
+    log_dir: Path,
+    start_calendar_interval: dict[str, int] | None = None,
+    start_interval_seconds: int | None = None,
+) -> dict[str, Any]:
+    """Build a LaunchAgent plist dictionary enforcing `Aqua` session and `Background` type."""
+    plist: dict[str, Any] = {
+        "Label": label,
+        "ProgramArguments": program_args,
+        "LimitLoadToSessionType": "Aqua",
+        "ProcessType": "Background",
+        "EnvironmentVariables": {
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "PYTHONUNBUFFERED": "1",
+        },
+        "StandardOutPath": str(log_dir / f"{label}.out.log"),
+        "StandardErrorPath": str(log_dir / f"{label}.err.log"),
+        "RunAtLoad": False,
+    }
+    if start_calendar_interval is not None:
+        plist["StartCalendarInterval"] = start_calendar_interval
+    if start_interval_seconds is not None:
+        plist["StartInterval"] = start_interval_seconds
+    return plist
+
+
+def render_launchd_plists(state_dir: Path, *, cas_binary: str | None = None) -> dict[str, bytes]:
+    """Render XML plists for daily sync and 30-minute reconnect flush agents."""
+    binary = cas_binary or _resolve_cas_binary()
+    args_prefix = (
+        [binary, "-m", "cloudalbumsync"]
+        if binary == str(Path(sys.executable).resolve())
+        else [binary]
+    )
+    log_dir = state_dir.resolve() / "logs"
+    sync_plist = build_plist_dict(
+        SYNC_LABEL,
+        [*args_prefix, "sync"],
+        log_dir=log_dir,
+        start_calendar_interval={"Hour": 2, "Minute": 15},
+    )
+    flush_plist = build_plist_dict(
+        FLUSH_LABEL,
+        [*args_prefix, "flush"],
+        log_dir=log_dir,
+        start_interval_seconds=1800,
+    )
+    return {
+        f"{SYNC_LABEL}.plist": plistlib.dumps(sync_plist, fmt=plistlib.FMT_XML),
+        f"{FLUSH_LABEL}.plist": plistlib.dumps(flush_plist, fmt=plistlib.FMT_XML),
+    }
+
+
+def install_launchd_agents(
+    state_dir: Path,
+    *,
+    agents_dir: Path | None = None,
+    load: bool = True,
+) -> list[Path]:
+    """Write LaunchAgent plists atomically and optionally register them via `launchctl`."""
+    target_dir = (agents_dir or LAUNCH_AGENTS_DIR).resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir.resolve() / "logs").mkdir(parents=True, exist_ok=True)
+    rendered = render_launchd_plists(state_dir)
+    written: list[Path] = []
+    with PinnedDir(target_dir, create=True, mode=0o755) as pinned:
+        for name, data in rendered.items():
+            written.append(pinned.write_atomic(name, data.decode("utf-8"), mode=0o644))
+    if load and sys.platform == "darwin":
+        try:
+            launchctl = resolve_trusted_binary("launchctl")
+            for path in written:
+                subprocess.run([launchctl, "load", "-w", str(path)], check=False, timeout=15)
+        except UnsafePathError:
+            pass
+    return written
+
+
+def uninstall_launchd_agents(*, agents_dir: Path | None = None) -> list[str]:
+    """Unload and delete CloudAlbumSync LaunchAgent plists."""
+    target_dir = (agents_dir or LAUNCH_AGENTS_DIR).resolve()
+    removed: list[str] = []
+    if not target_dir.exists():
+        return removed
+    with PinnedDir(target_dir) as pinned:
+        for name in (f"{SYNC_LABEL}.plist", f"{FLUSH_LABEL}.plist"):
+            full = target_dir / name
+            if not full.exists():
+                continue
+            if sys.platform == "darwin":
+                try:
+                    launchctl = resolve_trusted_binary("launchctl")
+                    subprocess.run([launchctl, "unload", str(full)], check=False, timeout=15)
+                except UnsafePathError:
+                    pass
+            pinned.unlink(name, missing_ok=True)
+            removed.append(name)
+    return removed
+
+
+def launchd_status(*, agents_dir: Path | None = None) -> dict[str, bool]:
+    """Return install presence of sync and flush LaunchAgent plists."""
+    target_dir = (agents_dir or LAUNCH_AGENTS_DIR).resolve()
+    return {
+        SYNC_LABEL: (target_dir / f"{SYNC_LABEL}.plist").is_file(),
+        FLUSH_LABEL: (target_dir / f"{FLUSH_LABEL}.plist").is_file(),
+    }

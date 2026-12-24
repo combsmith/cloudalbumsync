@@ -1,0 +1,93 @@
+"""Read-only stdio FastMCP server for CloudAlbumSync observability (zero path parameters)."""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Any
+
+from .config import load_config
+from .health import evaluate_health, run_doctor
+from .ledger import ProvenanceLedger
+from .sandbox import SANDBOX_LEDGER, SANDBOX_PROBLEMS, sandbox_health_report
+from .sanitizers import mcp_safe_text, redact_sensitive_text
+from .sync_db import SyncStateStore
+
+
+def _is_sandbox() -> bool:
+    return os.environ.get("CLOUDALBUMSYNC_SANDBOX", "").strip() in ("1", "true", "yes")
+
+
+def _clean_payload(value: Any) -> Any:
+    if isinstance(value, str):
+        return mcp_safe_text(redact_sensitive_text(value))
+    if isinstance(value, list):
+        return [_clean_payload(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _clean_payload(v) for k, v in value.items()}
+    return value
+
+
+def get_health_status() -> dict[str, Any]:
+    """Return redacted four-layer CloudAlbumSync health status."""
+    if _is_sandbox():
+        return _clean_payload(sandbox_health_report(time.time()).to_dict())  # type: ignore[no-any-return]
+    cfg = load_config()
+    return _clean_payload(evaluate_health(cfg).to_dict())  # type: ignore[no-any-return]
+
+
+def get_doctor_report() -> dict[str, Any]:
+    """Return redacted preflight diagnostic checks."""
+    if _is_sandbox():
+        return _clean_payload(sandbox_health_report(time.time()).to_dict())  # type: ignore[no-any-return]
+    cfg = load_config()
+    return _clean_payload(run_doctor(cfg, redact=True))  # type: ignore[no-any-return]
+
+
+def get_spool_summary() -> dict[str, Any]:
+    """Return spool and synced-asset summary metrics."""
+    report = get_health_status()
+    for layer in report.get("layers", []):
+        if layer.get("layer") == "spool":
+            return dict(layer)
+    return {"layer": "spool", "status": "unknown", "details": {}}
+
+
+def get_problem_assets() -> list[dict[str, Any]]:
+    """Return stalling or quarantined UUID backoff records (sanitized)."""
+    if _is_sandbox():
+        return _clean_payload(list(SANDBOX_PROBLEMS))  # type: ignore[no-any-return]
+    cfg = load_config()
+    store = SyncStateStore(cfg.state_dir)
+    return _clean_payload([p.to_dict() for p in store.list_problem_assets()])  # type: ignore[no-any-return]
+
+
+def get_recent_ledger_entries(limit: int = 20) -> list[dict[str, Any]]:
+    """Return the most recent provenance ledger entries (bounded, sanitized)."""
+    bounded = max(1, min(100, int(limit)))
+    if _is_sandbox():
+        return _clean_payload(list(SANDBOX_LEDGER)[-bounded:])  # type: ignore[no-any-return]
+    cfg = load_config()
+    ledger = ProvenanceLedger(cfg.state_dir)
+    entries = ledger.read_entries()[-bounded:]
+    return _clean_payload([e.to_dict() for e in entries])  # type: ignore[no-any-return]
+
+
+def build_mcp_server() -> Any:
+    """Construct the stdio-only FastMCP server exposing read-only diagnostic tools."""
+    from mcp.server.fastmcp import FastMCP
+
+    mcp = FastMCP("cloudalbumsync")
+    mcp.tool(name="cas_health_status")(get_health_status)
+    mcp.tool(name="cas_doctor_report")(get_doctor_report)
+    mcp.tool(name="cas_spool_summary")(get_spool_summary)
+    mcp.tool(name="cas_problem_assets")(get_problem_assets)
+    mcp.tool(name="cas_recent_ledger_entries")(get_recent_ledger_entries)
+    return mcp
+
+
+def main() -> int:
+    """Run the stdio-only MCP server (no HTTP/0.0.0.0 listener exposed)."""
+    server = build_mcp_server()
+    server.run(transport="stdio")
+    return 0

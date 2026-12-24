@@ -1,0 +1,282 @@
+"""Command-line interface for CloudAlbumSync (`cloudalbumsync` / `cas`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from ._safe_io import PinnedDir
+from .canary import (
+    check_osxphotos_cli,
+    check_photos_automation_tcc,
+    verify_photos_library_schema,
+    verify_system_photo_library,
+)
+from .config import DEFAULT_CONFIG_PATH, load_config, render_default_config
+from .credentials import resolve_immich_api_key
+from .exceptions import CloudAlbumSyncError
+from .health import evaluate_health, render_dashboard_html, render_swiftbar, run_doctor
+from .immich import ExportDbPathIndex, ImmichClient, read_jsonl_queue
+from .launchd import (
+    install_launchd_agents,
+    launchd_status,
+    render_launchd_plists,
+    uninstall_launchd_agents,
+)
+from .ledger import ProvenanceLedger
+from .lock import RunLock
+from .models import AppConfig, BridgeRunResult
+from .photos_jxa import apply_jxa_batches, refresh_photos_snapshot, run_photokit_removals
+from .reconciler import reconcile_operations
+from .spool import run_spool_export
+from .sync_db import SyncStateStore
+from .transfer import run_transfer
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="cas",
+        description="CloudAlbumSync — macOS Photos Library to NAS & Immich Sync",
+    )
+    parser.add_argument("--config", type=Path, default=None, help="Explicit config YAML path.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    init_p = sub.add_parser("init", help="Write starter config YAML (mode 0600).")
+    init_p.add_argument("--output", type=Path, default=DEFAULT_CONFIG_PATH)
+
+    for name, help_text in (
+        ("sync", "Run Phase 1 spool -> Phase 2 transfer -> Phase 3 bridge."),
+        ("export", "Run Phase 1 local APFS spool export only."),
+        ("transfer", "Run Phase 2 NAS rsync + skip-list-before-prune only."),
+        ("flush", "Silent reconnect drain + opportune bridge tick."),
+        ("bridge", "Run Phase 3 metadata reconciliation and write-back."),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--dry-run", action="store_true")
+
+    prob = sub.add_parser("problems", help="Inspect or retry stalling/quarantined UUIDs.")
+    prob_sub = prob.add_subparsers(dest="problems_cmd", required=True)
+    prob_sub.add_parser("list", help="List problem assets.")
+    retry = prob_sub.add_parser("retry", help="Clear problem strikes for retry.")
+    retry.add_argument("--uuid", default=None)
+    retry.add_argument("--all", action="store_true", dest="clear_all")
+
+    stat_p = sub.add_parser("status", help="Show four-layer health status.")
+    stat_p.add_argument("--json", action="store_true")
+    stat_p.add_argument("--swiftbar", action="store_true")
+    stat_p.add_argument("--html", type=Path, default=None)
+    stat_p.add_argument("--sandbox", action="store_true")
+
+    doc_p = sub.add_parser("doctor", help="Run diagnostic preflight checks.")
+    doc_p.add_argument("--redact", action="store_true")
+    doc_p.add_argument("--json", action="store_true")
+
+    ld = sub.add_parser("launchd", help="Render, install, uninstall, or inspect LaunchAgents.")
+    ld_sub = ld.add_subparsers(dest="launchd_cmd", required=True)
+    for action in ("render", "install", "uninstall", "status"):
+        ld_sub.add_parser(action)
+
+    return parser
+
+
+def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunResult:
+    if config.immich.mode == "disabled" or not config.photos.writeback_enabled:
+        return BridgeRunResult(status="disabled")
+    verify_system_photo_library(config.photos.library_path)
+    check_photos_automation_tcc()
+
+    ledger = ProvenanceLedger(
+        config.state_dir,
+        managed_album_prefixes=config.photos.managed_album_prefixes,
+        managed_keyword_prefixes=config.photos.managed_keyword_prefixes,
+        protected_albums=config.photos.protected_albums,
+    )
+    snapshot, refreshed, _changed = refresh_photos_snapshot(config)
+    tombstones_added, quarantined = ledger.reconcile_snapshot_confirmation(snapshot, watermark=0.0)
+    asset_records = _fetch_bridge_records(config)
+    ops = reconcile_operations(
+        asset_records,
+        ledger=ledger,
+        snapshot=snapshot,
+        quarantined_ops=quarantined,
+        conflict_policy=config.photos.conflict_policy,
+    )
+    warnings = (
+        ("Ensure Immich external library is mounted :ro to prevent XMP sidecar ping-pong.",)
+        if config.immich.expect_readonly_mount
+        else ()
+    )
+    if dry_run:
+        return BridgeRunResult(
+            status="dry_run",
+            ops_planned=len(ops),
+            tombstones_added=tombstones_added,
+            snapshot_refreshed=refreshed,
+            warnings=warnings,
+        )
+    applied, missing = apply_jxa_batches(ops, config=config, ledger=ledger)
+    removed = run_photokit_removals(ops, config=config, ledger=ledger)
+    return BridgeRunResult(
+        status="ok",
+        ops_planned=len(ops),
+        ops_applied=applied,
+        ops_missing=missing,
+        albums_removed=removed,
+        tombstones_added=tombstones_added,
+        snapshot_refreshed=refreshed,
+        warnings=warnings,
+    )
+
+
+def _fetch_bridge_records(config: AppConfig) -> list[dict[str, object]]:
+    if config.immich.mode == "jsonl_queue":
+        return list(read_jsonl_queue(config.immich.queue_path)) if config.immich.queue_path else []
+    api_key = resolve_immich_api_key(
+        secrets_file=config.secrets_file,
+        credential_helper=config.immich.credential_helper,
+        keychain_account=config.immich.keychain_account,
+    )
+    if not api_key:
+        raise CloudAlbumSyncError("Immich API key not configured.")
+    export_db = config.state_dir / "export.db"
+    if not export_db.exists():
+        return []
+    index = ExportDbPathIndex.from_export_db(export_db, config.spool.dir)
+    records: list[dict[str, object]] = []
+    with ImmichClient(
+        config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
+    ) as client:
+        for album in client.list_albums():
+            album_id = str(album.get("id", ""))
+            album_name = str(album.get("albumName", ""))
+            if not album_id:
+                continue
+            detail = client.get_album(album_id)
+            for asset in detail.get("assets", []):
+                uid = index.resolve(str(asset.get("originalPath", "")), config.immich.external_root)
+                if not uid:
+                    continue
+                records.append(
+                    {
+                        "uuid": uid,
+                        "asset_id": str(asset.get("id", "")),
+                        "originalPath": str(asset.get("originalPath", "")),
+                        "updatedAt": str(asset.get("updatedAt", "")),
+                        "albums": [album_name] if album_name else [],
+                        "keywords": [],
+                        "favorite": asset.get("isFavorite"),
+                    }
+                )
+    return records
+
+
+def _handle_status(args: argparse.Namespace) -> int:
+    cfg = None if args.sandbox else load_config(args.config)
+    report = evaluate_health(cfg, sandbox=args.sandbox)
+    if args.swiftbar:
+        sys.stdout.write(render_swiftbar(report))
+        return 0
+    if args.html is not None:
+        html_text = render_dashboard_html(report)
+        target = args.html.expanduser().resolve()
+        with PinnedDir(target.parent, create=True) as pinned:
+            pinned.write_atomic(target.name, html_text, mode=0o644)
+        print(f"Wrote dashboard HTML to {target}")
+        return 0
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+        return 0
+    print(f"Overall: {report.overall.upper()}")
+    for layer in report.layers:
+        print(f"  [{layer.status.upper()}] {layer.layer}: {layer.summary}")
+    return 0
+
+
+def _handle_launchd(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.launchd_cmd == "render":
+        plists = render_launchd_plists(cfg.state_dir)
+        for name, data in plists.items():
+            print(f"# --- {name} ---")
+            print(data.decode("utf-8"))
+        return 0
+    if args.launchd_cmd == "install":
+        for path in install_launchd_agents(cfg.state_dir):
+            print(f"Installed {path}")
+        return 0
+    if args.launchd_cmd == "uninstall":
+        for name in uninstall_launchd_agents():
+            print(f"Removed {name}")
+        return 0
+    print(json.dumps(launchd_status(), indent=2, sort_keys=True))
+    return 0
+
+
+def _handle_problems(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    store = SyncStateStore(cfg.state_dir)
+    if args.problems_cmd == "list":
+        print(
+            json.dumps([p.to_dict() for p in store.list_problem_assets()], indent=2, sort_keys=True)
+        )
+        return 0
+    cleared = store.clear_problem_assets(asset_uuid=args.uuid, clear_all=args.clear_all)
+    store.write_skip_and_problem_files()
+    print(f"Cleared {cleared} problem asset record(s).")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for `cloudalbumsync` and `cas`."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "init":
+            target = args.output.expanduser().resolve()
+            with PinnedDir(target.parent, create=True, mode=0o700) as pinned:
+                pinned.write_atomic(target.name, render_default_config(), mode=0o600)
+            print(f"Initialized starter config at {target} (mode 0600)")
+            return 0
+        if args.command == "status":
+            return _handle_status(args)
+        if args.command == "doctor":
+            cfg = load_config(args.config)
+            print(json.dumps(run_doctor(cfg, redact=args.redact), indent=2, sort_keys=True))
+            return 0
+        if args.command == "launchd":
+            return _handle_launchd(args)
+        if args.command == "problems":
+            return _handle_problems(args)
+
+        cfg = load_config(args.config)
+        store = SyncStateStore(cfg.state_dir)
+        with RunLock(cfg.state_dir, command=args.command) as lock:
+            if args.command in ("sync", "export"):
+                check_osxphotos_cli()
+                meta = verify_photos_library_schema(cfg.photos.library_path)
+                spool_res = run_spool_export(cfg, store, dry_run=args.dry_run)
+                print(json.dumps({"spool": spool_res.to_dict()}, indent=2, sort_keys=True))
+                lock.heartbeat()
+                if args.command == "export":
+                    return 0
+                lib_uuid = str(meta["library_uuid"])
+            else:
+                meta = verify_photos_library_schema(cfg.photos.library_path)
+                lib_uuid = str(meta["library_uuid"])
+
+            if args.command in ("sync", "transfer", "flush"):
+                tx_res = run_transfer(cfg, store, library_uuid=lib_uuid, dry_run=args.dry_run)
+                print(json.dumps({"transfer": tx_res.to_dict()}, indent=2, sort_keys=True))
+                lock.heartbeat()
+                if args.command == "transfer":
+                    return 0
+
+            if args.command in ("sync", "flush", "bridge"):
+                br_res = _run_bridge_phase(cfg, dry_run=args.dry_run)
+                print(json.dumps({"bridge": br_res.to_dict()}, indent=2, sort_keys=True))
+        return 0
+    except CloudAlbumSyncError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1

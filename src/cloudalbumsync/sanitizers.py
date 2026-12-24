@@ -1,0 +1,75 @@
+"""Text sanitization and redaction helpers for terminal, SwiftBar, MCP, CSV, and logs."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Any
+
+_TERMINAL_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[\]PX^_][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
+    r"|\x1b[ -/]*[0-~]?"
+)
+_TERMINAL_WHITESPACE_RE = re.compile(r"[\t\n\v\f\r]+")
+_TERMINAL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+_BEARER_RE = re.compile(r"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._~+/=-]+")
+_API_KEY_RE = re.compile(
+    r"(?i)((?:x-api-key|api[_-]?key|token)\s*[:=]\s*['\"]?)[A-Za-z0-9._~+/=-]{6,}"
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_USER_HOST_RE = re.compile(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\b")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_UUID_RE = re.compile(
+    r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b"
+)
+_HOME_PATH_RE = re.compile(r"/(Users|home)/[^/\s'\"]+")
+
+
+def terminal_safe_text(val: Any) -> str:
+    """Strip ANSI/ECMA-48 escape sequences and control characters for terminal output."""
+    if val is None:
+        return ""
+    text = _TERMINAL_ESCAPE_RE.sub("", str(val))
+    text = _TERMINAL_WHITESPACE_RE.sub(" ", text)
+    return _TERMINAL_CONTROL_RE.sub("", text)
+
+
+def swiftbar_safe_text(val: Any, *, max_len: int = 160) -> str:
+    """Neutralize SwiftBar DSL directives (`|`, newlines, escapes) in menu text."""
+    cleaned = terminal_safe_text(val).replace("|", "\u00a6").strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "\u2026"
+    return cleaned
+
+
+def mcp_safe_text(val: Any, *, max_len: int = 240) -> str:
+    """Strip control/format (`Cf`) characters and cap length for untrusted MCP payloads."""
+    cleaned = terminal_safe_text(val)
+    filtered = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf").strip()
+    if len(filtered) > max_len:
+        return filtered[: max_len - 1] + "\u2026"
+    return filtered
+
+
+def csv_safe_cell(val: Any) -> Any:
+    """Prefix leading formula characters with a single quote against CSV injection."""
+    if isinstance(val, str) and (
+        val.startswith(_CSV_FORMULA_PREFIXES) or val.lstrip().startswith(_CSV_FORMULA_PREFIXES)
+    ):
+        return "'" + val
+    return val
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact API keys, emails, hosts, IPs, home directory usernames, and UUIDs."""
+    redacted = _BEARER_RE.sub(r"\1<REDACTED>", text)
+    redacted = _API_KEY_RE.sub(r"\1<REDACTED>", redacted)
+    redacted = _EMAIL_RE.sub("<EMAIL>", redacted)
+    redacted = _USER_HOST_RE.sub("<USER>@<HOST>", redacted)
+    redacted = _IPV4_RE.sub("<IP>", redacted)
+    redacted = _UUID_RE.sub("<UUID>", redacted)
+    redacted = _HOME_PATH_RE.sub(r"/\1/<USER>", redacted)
+    return redacted

@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from cloudalbumsync.config import load_config, render_default_config
+from cloudalbumsync.exceptions import ConfigError, UnsafePathError
+
+
+def _write_cfg(path: Path, body: str, mode: int = 0o600) -> Path:
+    path.write_text(body, encoding="utf-8")
+    os.chmod(path, mode)
+    return path
+
+
+def test_load_valid_config_and_default_template(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    cfg_file = _write_cfg(root / "config.yaml", render_default_config())
+    cfg = load_config(cfg_file)
+    assert cfg.spool.filename_template == "{original_name}_{uuid|slice(0:8)}"
+    assert cfg.photos.conflict_policy == "fill_empty_only"
+    assert cfg.photos.managed_album_prefixes == ("Immich/",)
+    assert cfg.immich.mode == "immich_api"
+    as_dict = cfg.to_dict()
+    assert isinstance(as_dict["state_dir"], str)
+
+
+def test_disjoint_spool_and_state_dir_enforced(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    nested = f"""
+state_dir: "{root / "state"}"
+spool:
+  dir: "{root / "state" / "spool"}"
+nas:
+  host: "nas.example.invalid"
+  user: "photos-sync"
+  remote_path: "/volume1/photos"
+immich:
+  mode: "disabled"
+photos:
+  library_path: "{root / "Photos.photoslibrary"}"
+"""
+    cfg_file = _write_cfg(root / "bad.yaml", nested)
+    with pytest.raises(ConfigError, match="strictly disjoint"):
+        load_config(cfg_file)
+
+
+def test_rejects_world_writable_config_and_invalid_modes(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    cfg_file = _write_cfg(root / "open.yaml", render_default_config(), mode=0o666)
+    with pytest.raises(UnsafePathError):
+        load_config(cfg_file)
+
+    bad_mode = f"""
+state_dir: "{root / "state"}"
+spool:
+  dir: "{root / "spool"}"
+nas:
+  host: "nas.example.invalid"
+  user: "photos-sync"
+  remote_path: "/volume1/photos"
+immich:
+  mode: "magic"
+photos:
+  library_path: "{root / "Photos.photoslibrary"}"
+"""
+    with pytest.raises(ConfigError, match=r"immich\.mode"):
+        load_config(_write_cfg(root / "bad_mode.yaml", bad_mode))
+
+    with pytest.raises(ConfigError, match="not found"):
+        load_config(root / "missing.yaml")

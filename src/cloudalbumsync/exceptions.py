@@ -1,0 +1,57 @@
+"""Domain exception hierarchy for CloudAlbumSync."""
+
+
+class CloudAlbumSyncError(Exception):
+    """Base error for all CloudAlbumSync failures."""
+
+
+class ConfigError(CloudAlbumSyncError):
+    """Configuration is missing, malformed, or violates safety constraints."""
+
+
+class UnsafePathError(CloudAlbumSyncError):
+    """A local or remote path, host, user, or binary failed validation."""
+
+
+class CredentialError(CloudAlbumSyncError):
+    """Required credentials could not be resolved safely."""
+
+
+class LockHeldError(CloudAlbumSyncError):
+    """Another live CloudAlbumSync process holds the run lock."""
+
+
+class CanaryFailedError(CloudAlbumSyncError):
+    """A required preflight check failed (database schema, tool, or version)."""
+
+
+class TCCPermissionError(CanaryFailedError):
+    """macOS TCC Full Disk Access or Automation permission was denied."""
+
+
+class SystemLibraryMismatchError(CanaryFailedError):
+    """Configured Photos library differs from the active macOS System Photo Library."""
+
+
+class SpoolError(CloudAlbumSyncError):
+    """Local APFS export spooling failed."""
+
+
+class TransferError(CloudAlbumSyncError):
+    """NAS SSH or rsync transfer failed."""
+
+
+class SkipListAbortError(TransferError):
+    """Dynamic skip-list or export.db verification failed; spool prune aborted."""
+
+
+class RemoteLibraryMismatchError(TransferError):
+    """Remote destination marker belongs to a different Photos library UUID."""
+
+
+class ImmichApiError(CloudAlbumSyncError):
+    """An Immich REST API call failed."""
+
+
+class MetadataBridgeError(CloudAlbumSyncError):
+    """Metadata reconciliation or Photos write-back failed."""

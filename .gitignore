@@ -419,3 +419,25 @@ coverage/
 
 # Logs
 *.log
+
+# Python / packaging / testing
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.whl
+/dist/
+/build/
+/state/
+/spool/
+

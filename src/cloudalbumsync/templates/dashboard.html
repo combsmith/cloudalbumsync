@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudAlbumSync Status</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 2rem; background: #0f172a; color: #e2e8f0; }
+    h1 { margin-bottom: 0.25rem; }
+    .badge { display: inline-block; padding: 0.2rem 0.6rem; border-radius: 999px; font-weight: 600; font-size: 0.85rem; }
+    .badge.ok { background: #166534; color: #dcfce7; }
+    .badge.warn { background: #92400e; color: #fef3c7; }
+    table { width: 100%; border-collapse: collapse; margin-top: 1.5rem; background: #1e293b; border-radius: 8px; overflow: hidden; }
+    th, td { text-align: left; padding: 0.75rem 1rem; border-bottom: 1px solid #334155; }
+    tr.warn td:nth-child(2) { color: #fbbf24; font-weight: 600; }
+    tr.ok td:nth-child(2) { color: #4ade80; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>CloudAlbumSync</h1>
+  <p><span class="badge {{OVERALL_CLASS}}">{{OVERALL}}</span> &middot; {{MODE_LABEL}}</p>
+  <table>
+    <thead>
+      <tr><th>Layer</th><th>Status</th><th>Summary</th></tr>
+    </thead>
+    <tbody>
+      {{ROWS}}
+    </tbody>
+  </table>
+</body>
+</html>

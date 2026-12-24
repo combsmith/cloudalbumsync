@@ -2,28 +2,9 @@
 # SOURCE OF TRUTH: combsmith/.github/standards/workflows/sonarcloud.yml
 # Standard:        combsmith/.github/standards/ci-standards.md#3-sonarcloud-analysis
 #
-# ADOPTING THIS WORKFLOW:
-#   1. This ships verbatim into repos created from combsmith/repo-template.
-#   2. The project key and organization are derived from the repo at run time
-#      (<owner>_<name> / <owner>) via `args:` on both scan steps, so a new repo
-#      needs no per-repo edit — add the SONAR_TOKEN repo secret and it scans into
-#      its own SonarCloud project (auto-provisioned on the first scan).
-#      sonar-project.properties carries only stack-agnostic sources/exclusions.
-#      If the repo is renamed, update the key on the existing SonarCloud project
-#      (Administration → Update Key) so its history follows the new name.
-#   3. The job name `SonarCloud` is the required status check — keep it.
-#   4. The scan is guarded on SONAR_TOKEN, so the job is a green no-op until the
-#      secret is set — a fresh repo is not blocked on day 0.
-#
-# CONVENTIONS (enforced by the standard):
-#   • permissions: {} at top, least-privilege per job (contents + pull-requests: read)
-#   • triggers: push + pull_request to main; checkout with fetch-depth: 0
-#   • first scan is continue-on-error with a single retry (SonarCloud's analysis
-#     endpoint is occasionally flaky)
-#   • SHA-pin every third-party action (never a tag/branch)
-#   • both scan steps pass the derived -Dsonar.projectKey / -Dsonar.organization
-#     (a hard-coded key would make every repo cut from the template scan into
-#     the template's project and fail PR analysis with an unknown PR key)
+# Tailored for Python coverage import: generates coverage.xml in-workflow from
+# hash-locked requirements/ci.txt before invoking SonarCloud so new-code
+# coverage reflects real pytest coverage instead of 0%.
 # ─────────────────────────────────────────────────────────────────────────────
 name: SonarCloud Analysis
 
@@ -39,38 +20,75 @@ jobs:
   sonarcloud:
     name: SonarCloud
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
-    env:
-      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check Sonar token presence
+        id: check_token
+        env:
+          HAS_TOKEN: ${{ secrets.SONAR_TOKEN != '' }}
+        run: echo "has_token=${HAS_TOKEN}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Python
+        if: steps.check_token.outputs.has_token == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Generate coverage report
+        if: steps.check_token.outputs.has_token == 'true'
+        run: |
+          for attempt in 1 2 3; do
+            if python -m pip install --require-hashes -r requirements/ci.txt && \
+               python -m pip install --no-deps --no-build-isolation -e .; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "::error::pip install failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::pip install failed (attempt ${attempt}/3); retrying in $((attempt * 15))s" >&2
+            sleep "$((attempt * 15))"
+          done
+          python -m pytest -q --cov=cloudalbumsync --cov-report=xml
+
       - name: Set up JDK 21
         id: setup_java
+        if: steps.check_token.outputs.has_token == 'true'
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '21'
+
       - name: SonarCloud Scan
         id: sonar
-        if: env.SONAR_TOKEN != ''
+        if: steps.check_token.outputs.has_token == 'true'
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: >-
             -Dsonar.projectKey=${{ github.repository_owner }}_${{ github.event.repository.name }}
             -Dsonar.organization=${{ github.repository_owner }}
         continue-on-error: true
+
       - name: Wait before SonarCloud retry
-        if: env.SONAR_TOKEN != '' && steps.sonar.outcome == 'failure'
+        if: steps.check_token.outputs.has_token == 'true' && steps.sonar.outcome == 'failure'
         run: sleep 30
+
       - name: SonarCloud Scan (retry)
-        if: env.SONAR_TOKEN != '' && steps.sonar.outcome == 'failure'
+        if: steps.check_token.outputs.has_token == 'true' && steps.sonar.outcome == 'failure'
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: >-
             -Dsonar.projectKey=${{ github.repository_owner }}_${{ github.event.repository.name }}

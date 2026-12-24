@@ -1,0 +1,184 @@
+"""Dual-mode metadata reconciler with multi-asset UUID merge and anti-loop guards."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from .ledger import ProvenanceLedger
+from .models import PhotoSnapshotItem, WritebackOperation
+from .sync_db import is_valid_uuid
+
+_VIDEO_EXTS = frozenset({".mov", ".mp4", ".m4v"})
+_RAW_EXTS = frozenset({".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2"})
+
+
+def _media_priority(item: dict[str, Any]) -> int:
+    """Tie-breaker priority: edited still (4) > original still (3) > RAW (2) > Live video (1)."""
+    path = str(item.get("originalPath", "")).lower()
+    is_edited = "_edited" in path or bool(item.get("isEdited", False))
+    if any(path.endswith(ext) for ext in _VIDEO_EXTS):
+        return 1
+    if any(path.endswith(ext) for ext in _RAW_EXTS):
+        return 2
+    return 4 if is_edited else 3
+
+
+def compute_op_hash(
+    *,
+    albums_to_add: tuple[str, ...],
+    albums_to_remove: tuple[str, ...],
+    keywords_to_add: tuple[str, ...],
+    favorite: bool | None,
+) -> str:
+    """Produce a deterministic order-independent hash covering every write-back field."""
+    parts = [
+        "add_albums=" + "+".join(sorted(albums_to_add)),
+        "rem_albums=" + "+".join(sorted(albums_to_remove)),
+        "add_kw=" + "+".join(sorted(keywords_to_add)),
+        "fav=" + ("" if favorite is None else ("1" if favorite else "0")),
+    ]
+    raw = "|".join(parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def reconcile_operations(
+    asset_records: list[dict[str, Any]],
+    *,
+    ledger: ProvenanceLedger,
+    snapshot: dict[str, PhotoSnapshotItem] | None = None,
+    tombstones: set[tuple[str, str, str]] | None = None,
+    quarantined_ops: set[str] | None = None,
+    conflict_policy: str = "fill_empty_only",
+) -> list[WritebackOperation]:
+    """Collapse multi-asset Apple UUID records into safe, idempotent write-back operations."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in asset_records:
+        uid = str(rec.get("uuid", "")).strip().upper()
+        if not is_valid_uuid(uid):
+            continue
+        grouped.setdefault(uid, []).append(rec)
+
+    active_tombstones = tombstones if tombstones is not None else ledger.load_tombstones()
+    known_snapshot = snapshot if snapshot is not None else ledger.load_confirmed_snapshot()
+    quarantined = quarantined_ops or set()
+    written_map = ledger.bridge_written_albums()
+    operations: list[WritebackOperation] = []
+
+    for uid in sorted(grouped):
+        op = _build_uuid_operation(
+            uid,
+            grouped[uid],
+            ledger=ledger,
+            existing=known_snapshot.get(uid),
+            tombstones=active_tombstones,
+            written_albums=written_map.get(uid, {}),
+            conflict_policy=conflict_policy,
+        )
+        if op is None:
+            continue
+        if f"{op.uuid}:{op.op_hash}" in quarantined:
+            continue
+        operations.append(op)
+    return operations
+
+
+def _build_uuid_operation(
+    uid: str,
+    records: list[dict[str, Any]],
+    *,
+    ledger: ProvenanceLedger,
+    existing: PhotoSnapshotItem | None,
+    tombstones: set[tuple[str, str, str]],
+    written_albums: dict[str, str],
+    conflict_policy: str,
+) -> WritebackOperation | None:
+    desired_albums: set[str] = set()
+    requested_remove_albums: set[str] = set()
+    desired_keywords: set[str] = set()
+    source_ids: list[str] = []
+
+    for rec in records:
+        if rec.get("asset_id"):
+            source_ids.append(str(rec["asset_id"]))
+        desired_albums.update(
+            str(a) for a in rec.get("albums", []) if ledger.is_managed_album(str(a))
+        )
+        requested_remove_albums.update(str(a) for a in rec.get("remove_albums", []))
+        desired_keywords.update(
+            str(k) for k in rec.get("keywords", []) if ledger.is_managed_keyword(str(k))
+        )
+
+    existing_albums = set(existing.albums) if existing else set()
+    existing_keywords = set(existing.keywords) if existing else set()
+    albums_to_add = tuple(
+        sorted(
+            a
+            for a in desired_albums
+            if a not in existing_albums and (uid, "album", a) not in tombstones
+        )
+    )
+    keywords_to_add = tuple(
+        sorted(
+            k
+            for k in desired_keywords
+            if k not in existing_keywords and (uid, "keyword", k) not in tombstones
+        )
+    )
+    albums_to_remove = tuple(
+        sorted(
+            a
+            for a in (requested_remove_albums | (set(written_albums.keys()) - desired_albums))
+            if ledger.can_remove_album(uid, a) and (existing is None or a in existing_albums)
+        )
+    )
+    album_ids_to_remove = {a: written_albums[a] for a in albums_to_remove if written_albums.get(a)}
+    favorite = _resolve_scalar_favorite(records, existing=existing, conflict_policy=conflict_policy)
+
+    if not albums_to_add and not albums_to_remove and not keywords_to_add and favorite is None:
+        return None
+
+    op_hash = compute_op_hash(
+        albums_to_add=albums_to_add,
+        albums_to_remove=albums_to_remove,
+        keywords_to_add=keywords_to_add,
+        favorite=favorite,
+    )
+    return WritebackOperation(
+        uuid=uid,
+        op_hash=op_hash,
+        albums_to_add=albums_to_add,
+        albums_to_remove=albums_to_remove,
+        album_ids_to_remove=album_ids_to_remove,
+        keywords_to_add=keywords_to_add,
+        favorite=favorite,
+        source_assets=tuple(sorted(set(source_ids))),
+    )
+
+
+def _resolve_scalar_favorite(
+    records: list[dict[str, Any]],
+    *,
+    existing: PhotoSnapshotItem | None,
+    conflict_policy: str,
+) -> bool | None:
+    candidates = [rec for rec in records if "favorite" in rec and rec["favorite"] is not None]
+    if not candidates:
+        return None
+    winner = max(
+        candidates,
+        key=lambda rec: (str(rec.get("updatedAt", "")), _media_priority(rec)),
+    )
+    desired = bool(winner["favorite"])
+    if existing is not None:
+        if existing.favorite == desired:
+            return None
+        if conflict_policy == "fill_empty_only" and existing.favorite and not desired:
+            return None
+    return desired
+
+
+def serialize_operations_payload(ops: list[WritebackOperation]) -> str:
+    """Serialize batch operations cleanly for temporary 0600 JSON handoff to JXA."""
+    return json.dumps([op.to_dict() for op in ops], indent=2, sort_keys=True)

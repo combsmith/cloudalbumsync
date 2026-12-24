@@ -1,0 +1,409 @@
+"""Hybrid JXA batch applier, PhotoKit removal helper runner, and 6-field PhotosDB snapshot."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from importlib.resources import files
+from pathlib import Path
+from typing import Any
+
+from ._safe_io import PinnedDir, resolve_trusted_binary
+from .exceptions import MetadataBridgeError, TCCPermissionError, UnsafePathError
+from .ledger import (
+    APPLIED_STATE_FILE,
+    LEDGER_FILE,
+    MISSING_STATE_FILE,
+    REMOVED_STATE_FILE,
+    ProvenanceLedger,
+)
+from .models import AppConfig, LedgerEntry, PhotoSnapshotItem, WritebackOperation
+
+SNAPSHOT_FILE = "photos_snapshot.json"
+SNAPSHOT_SHA_FILE = "photos_snapshot.sha256"
+
+# Zero interpolated user data: payload path is passed strictly via argv[0].
+JXA_APPLY_SCRIPT = r"""
+ObjC.import("Foundation");
+
+function readJson(path) {
+  var data = $.NSData.dataWithContentsOfFile(path);
+  if (!data) { throw new Error("Unable to read payload: " + path); }
+  var str = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+  return JSON.parse(ObjC.unwrap(str));
+}
+
+function ensureAlbum(photos, name) {
+  var matches = photos.albums.whose({name: name});
+  if (matches.length > 0) {
+    return matches[0];
+  }
+  return photos.make({new: "album", withProperties: {name: name}});
+}
+
+function run(argv) {
+  var ops = readJson(argv[0]);
+  var photos = Application("Photos");
+  var results = [];
+  for (var i = 0; i < ops.length; i++) {
+    var op = ops[i];
+    var out = {uuid: op.uuid, op_hash: op.op_hash, status: "ok", album_ids: {}, readback: {}};
+    try {
+      var found = photos.mediaItems.whose({id: {_beginsWith: op.uuid}});
+      if (found.length === 0) {
+        out.status = "missing";
+        results.push(out);
+        continue;
+      }
+      var item = found[0];
+      if (op.keywords_to_add && op.keywords_to_add.length > 0) {
+        var existingKw = item.keywords() || [];
+        var merged = existingKw.slice();
+        for (var k = 0; k < op.keywords_to_add.length; k++) {
+          if (merged.indexOf(op.keywords_to_add[k]) === -1) {
+            merged.push(op.keywords_to_add[k]);
+          }
+        }
+        item.keywords = merged;
+      }
+      if (op.favorite !== null && op.favorite !== undefined) {
+        item.favorite = Boolean(op.favorite);
+      }
+      if (op.albums_to_add && op.albums_to_add.length > 0) {
+        for (var a = 0; a < op.albums_to_add.length; a++) {
+          var albumName = op.albums_to_add[a];
+          var album = ensureAlbum(photos, albumName);
+          photos.add([item], {to: album});
+          out.album_ids[albumName] = String(album.id());
+        }
+      }
+      out.readback = {
+        keywords: item.keywords() || [],
+        favorite: Boolean(item.favorite())
+      };
+    } catch (err) {
+      out.status = "error";
+      out.error = String(err);
+    }
+    results.push(out);
+  }
+  return JSON.stringify(results);
+}
+""".strip()
+
+SNAPSHOT_PY_SNIPPET = r"""
+import json, sys, osxphotos
+db = osxphotos.PhotosDB(dbfile=sys.argv[1])
+items = {}
+for p in db.photos():
+    items[p.uuid.upper()] = {
+        "uuid": p.uuid.upper(),
+        "original_filename": p.original_filename or "",
+        "date": p.date.isoformat() if p.date else "",
+        "albums": sorted(set(p.albums or [])),
+        "keywords": sorted(set(p.keywords or [])),
+        "favorite": bool(p.favorite),
+    }
+print(json.dumps(items, sort_keys=True))
+""".strip()
+
+
+def resolve_osxphotos_python(osxphotos_bin: str) -> str:
+    """Extract the Python interpreter from `osxphotos`'s shebang for isolated snapshot runs."""
+    try:
+        first_line = (
+            Path(osxphotos_bin).read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+        )
+    except (OSError, IndexError) as exc:
+        raise MetadataBridgeError(f"Could not read osxphotos shebang: {exc}") from exc
+    if first_line.startswith("#!"):
+        candidate = first_line[2:].strip().split()[0]
+        if Path(candidate).is_file():
+            return candidate
+    return sys.executable
+
+
+def refresh_photos_snapshot(
+    config: AppConfig,
+    *,
+    force: bool = False,
+    now_ts: float | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[dict[str, PhotoSnapshotItem], bool, bool]:
+    """Refresh the 6-field PhotosDB snapshot when older than `snapshot_max_age_hours`.
+
+    Returns `(snapshot_dict, refreshed, changed)`.
+    """
+    now = time.time() if now_ts is None else now_ts
+    snap_path = config.state_dir / SNAPSHOT_FILE
+    max_age_s = config.photos.snapshot_max_age_hours * 3600
+    if not force and snap_path.exists() and (now - snap_path.stat().st_mtime) < max_age_s:
+        return _load_snapshot_file(config.state_dir), False, False
+
+    osxphotos_bin = resolve_trusted_binary("osxphotos")
+    py_bin = resolve_osxphotos_python(osxphotos_bin)
+    cmd = [py_bin, "-E", "-I", "-c", SNAPSHOT_PY_SNIPPET, str(config.photos.library_path)]
+    if sys.platform == "darwin":
+        with contextlib.suppress(UnsafePathError):
+            cmd = [resolve_trusted_binary("caffeinate"), "-i", *cmd]
+    proc = runner(
+        cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800, check=False
+    )
+    if proc.returncode != 0:
+        raise MetadataBridgeError(
+            f"PhotosDB snapshot failed (exit={proc.returncode}): {proc.stderr.strip()[:300]}"
+        )
+
+    digest = hashlib.sha256(proc.stdout.encode("utf-8")).hexdigest()
+    prev_sha = _read_prev_sha(config.state_dir)
+    changed = digest != prev_sha
+    with PinnedDir(config.state_dir, create=True) as pinned:
+        pinned.write_atomic(SNAPSHOT_FILE, proc.stdout, mode=0o600)
+        pinned.write_atomic(SNAPSHOT_SHA_FILE, digest + "\n", mode=0o600)
+    return _load_snapshot_file(config.state_dir), True, changed
+
+
+def _read_prev_sha(state_dir: Path) -> str:
+    sha_path = state_dir / SNAPSHOT_SHA_FILE
+    if not sha_path.exists():
+        return ""
+    with PinnedDir(state_dir) as pinned:
+        return pinned.read_text(SNAPSHOT_SHA_FILE).strip()
+
+
+def _load_snapshot_file(state_dir: Path) -> dict[str, PhotoSnapshotItem]:
+    with PinnedDir(state_dir) as pinned:
+        raw = json.loads(pinned.read_text(SNAPSHOT_FILE))
+    items: dict[str, PhotoSnapshotItem] = {}
+    for uid, row in dict(raw).items():
+        items[uid.upper()] = PhotoSnapshotItem(
+            uuid=uid.upper(),
+            original_filename=str(row.get("original_filename", "")),
+            date=str(row.get("date", "")),
+            albums=tuple(str(x) for x in row.get("albums", [])),
+            keywords=tuple(str(x) for x in row.get("keywords", [])),
+            favorite=bool(row.get("favorite", False)),
+        )
+    return items
+
+
+def apply_jxa_batches(
+    ops: list[WritebackOperation],
+    *,
+    config: AppConfig,
+    ledger: ProvenanceLedger,
+    watermark: float = 0.0,
+    now_ts: float | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[int, int]:
+    """Apply JXA add/keyword/favorite ops in checkpointed batches with zero JS interpolation."""
+    add_ops = [
+        op for op in ops if op.albums_to_add or op.keywords_to_add or op.favorite is not None
+    ]
+    if not add_ops:
+        return 0, 0
+
+    now = time.time() if now_ts is None else now_ts
+    osascript = resolve_trusted_binary("osascript")
+    applied_state: dict[str, str] = ledger.load_json_state(APPLIED_STATE_FILE, {})
+    missing_state: dict[str, str] = ledger.load_json_state(MISSING_STATE_FILE, {})
+    applied_count = 0
+    missing_count = 0
+    batch_size = config.photos.batch_size
+
+    for idx in range(0, len(add_ops), batch_size):
+        batch = [
+            op for op in add_ops[idx : idx + batch_size] if missing_state.get(op.uuid) != op.op_hash
+        ]
+        if not batch:
+            continue
+        payload_name = f".jxa-batch-{os.getpid()}-{idx}.json"
+        with PinnedDir(config.state_dir, create=True) as pinned:
+            payload_path = pinned.write_atomic(
+                payload_name,
+                json.dumps([op.to_dict() for op in batch], sort_keys=True),
+                mode=0o600,
+            )
+            try:
+                proc = runner(
+                    [osascript, "-l", "JavaScript", "-", str(payload_path)],
+                    input=JXA_APPLY_SCRIPT,
+                    capture_output=True,
+                    text=True,
+                    timeout=300,
+                    check=False,
+                )
+            finally:
+                pinned.unlink(payload_name, missing_ok=True)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            if "-1743" in err or "not authorized" in err.lower():
+                raise TCCPermissionError(
+                    "Automation permission denied (-1743) while applying metadata to Photos.app."
+                )
+            raise MetadataBridgeError(f"JXA batch failed (exit={proc.returncode}): {err[:300]}")
+
+        new_entries, batch_applied, batch_missing = _process_jxa_results(
+            batch,
+            proc.stdout,
+            applied_state=applied_state,
+            missing_state=missing_state,
+            watermark=watermark,
+            now=now,
+        )
+        applied_count += batch_applied
+        missing_count += batch_missing
+        ledger.append_entries(new_entries)
+        ledger.save_json_state(APPLIED_STATE_FILE, applied_state)
+        ledger.save_json_state(MISSING_STATE_FILE, missing_state)
+
+    return applied_count, missing_count
+
+
+def _process_jxa_results(
+    batch: list[WritebackOperation],
+    stdout: str,
+    *,
+    applied_state: dict[str, str],
+    missing_state: dict[str, str],
+    watermark: float,
+    now: float,
+) -> tuple[list[LedgerEntry], int, int]:
+    try:
+        rows = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise MetadataBridgeError(f"Invalid JSON returned by JXA batch: {exc}") from exc
+    by_uuid = {op.uuid: op for op in batch}
+    entries: list[LedgerEntry] = []
+    applied = 0
+    missing = 0
+    for row in rows:
+        uid = str(row.get("uuid", "")).upper()
+        op = by_uuid.get(uid)
+        if op is None:
+            continue
+        status = str(row.get("status", "error"))
+        if status == "missing":
+            missing_state[uid] = op.op_hash
+            missing += 1
+            continue
+        if status != "ok":
+            continue
+        missing_state.pop(uid, None)
+        applied_state[uid] = op.op_hash
+        album_ids = {str(k): str(v) for k, v in dict(row.get("album_ids", {})).items()}
+        entries.append(
+            LedgerEntry(
+                uuid=uid,
+                op_hash=op.op_hash,
+                status="pending_sqlite_visibility",
+                timestamp=now,
+                albums_added=op.albums_to_add,
+                album_ids=album_ids,
+                keywords_added=op.keywords_to_add,
+                favorite=op.favorite,
+                watermark=watermark,
+            )
+        )
+        applied += 1
+    return entries, applied, missing
+
+
+def compile_album_remove_helper(state_dir: Path) -> Path:
+    """Compile the bundled PhotoKit Swift helper into a SHA-keyed 0700 cache dir."""
+    swift_src = (
+        files("cloudalbumsync.templates")
+        .joinpath("AlbumRemoveHelper.swift")
+        .read_text(encoding="utf-8")
+    )
+    digest = hashlib.sha256(swift_src.encode("utf-8")).hexdigest()[:12]
+    bin_dir = state_dir.resolve() / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(bin_dir, 0o700)
+    helper_bin = bin_dir / f"cas-album-remove-{digest}"
+    if helper_bin.exists():
+        return helper_bin
+    swiftc = resolve_trusted_binary("swiftc")
+    with PinnedDir(bin_dir) as pinned:
+        src_path = pinned.write_atomic(f"AlbumRemoveHelper-{digest}.swift", swift_src, mode=0o600)
+        proc = subprocess.run(
+            [swiftc, "-warnings-as-errors", str(src_path), "-o", str(helper_bin)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        pinned.unlink(f"AlbumRemoveHelper-{digest}.swift", missing_ok=True)
+    if proc.returncode != 0:
+        raise MetadataBridgeError(
+            f"swiftc failed compiling AlbumRemoveHelper: {proc.stderr.strip()[:400]}"
+        )
+    os.chmod(helper_bin, 0o700)
+    return helper_bin
+
+
+def run_photokit_removals(
+    ops: list[WritebackOperation],
+    *,
+    config: AppConfig,
+    ledger: ProvenanceLedger,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    helper_path: Path | None = None,
+) -> int:
+    """Invoke the PhotoKit Swift helper strictly for provenance-verified managed album removals."""
+    requests: list[dict[str, Any]] = []
+    for op in ops:
+        for album in op.albums_to_remove:
+            if not ledger.can_remove_album(op.uuid, album):
+                continue
+            requests.append(
+                {
+                    "uuid": op.uuid,
+                    "album_title": album,
+                    "album_id": op.album_ids_to_remove.get(album, ""),
+                }
+            )
+    if not requests:
+        return 0
+
+    binary = (
+        helper_path if helper_path is not None else compile_album_remove_helper(config.state_dir)
+    )
+    payload = {
+        "ledger_path": str(config.state_dir / LEDGER_FILE),
+        "managed_album_prefixes": list(config.photos.managed_album_prefixes),
+        "protected_albums": list(config.photos.protected_albums),
+        "removals": requests,
+    }
+    req_name = f".remove-req-{os.getpid()}.json"
+    with PinnedDir(config.state_dir, create=True) as pinned:
+        req_path = pinned.write_atomic(req_name, json.dumps(payload, sort_keys=True), mode=0o600)
+        try:
+            proc = runner(
+                [str(binary), str(req_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        finally:
+            pinned.unlink(req_name, missing_ok=True)
+    if proc.returncode != 0:
+        raise MetadataBridgeError(
+            f"AlbumRemoveHelper failed (exit={proc.returncode}): {proc.stderr.strip()[:300]}"
+        )
+    result = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    removed = int(result.get("removed_count", 0))
+    removed_state: dict[str, Any] = ledger.load_json_state(REMOVED_STATE_FILE, {})
+    removed_state["last_removed_count"] = removed
+    removed_state["last_run_at"] = time.time()
+    ledger.save_json_state(REMOVED_STATE_FILE, removed_state)
+    return removed
