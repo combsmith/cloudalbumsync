@@ -20,9 +20,22 @@ struct LedgerRow: Decodable {
     let albums_added: [String]?
 }
 
+struct RemovedPair: Encodable {
+    let uuid: String
+    let album_title: String
+}
+
+struct RemovalFailure: Encodable {
+    let uuid: String
+    let album_title: String
+    let reason: String
+}
+
 struct RemovalOutput: Encodable {
     let removed_count: Int
     let skipped_count: Int
+    let removed: [RemovedPair]
+    let failures: [RemovalFailure]
 }
 
 func loadProvenance(path: String) -> Set<String> {
@@ -105,34 +118,61 @@ let provenance = loadProvenance(path: payload.ledger_path)
 let protectedSet = Set(payload.protected_albums)
 var removedCount = 0
 var skippedCount = 0
+var removedPairs: [RemovedPair] = []
+var failures: [RemovalFailure] = []
 
 for req in payload.removals {
-    let key = "\(req.uuid.uppercased())|\(req.album_title)"
-    guard isManagedAlbum(req.album_title, prefixes: payload.managed_album_prefixes, protected: protectedSet),
-          provenance.contains(key),
-          let collection = fetchEditableRegularAlbum(id: req.album_id, title: req.album_title) else {
+    let normalizedUUID = req.uuid.uppercased()
+    let key = "\(normalizedUUID)|\(req.album_title)"
+    guard isManagedAlbum(req.album_title, prefixes: payload.managed_album_prefixes, protected: protectedSet) else {
         skippedCount += 1
+        failures.append(RemovalFailure(uuid: normalizedUUID, album_title: req.album_title, reason: "unmanaged_or_protected"))
         continue
     }
-    let localId = "\(req.uuid.uppercased())/L0/001"
+    guard provenance.contains(key) else {
+        skippedCount += 1
+        failures.append(RemovalFailure(uuid: normalizedUUID, album_title: req.album_title, reason: "missing_provenance"))
+        continue
+    }
+    guard let collection = fetchEditableRegularAlbum(id: req.album_id, title: req.album_title) else {
+        skippedCount += 1
+        failures.append(RemovalFailure(uuid: normalizedUUID, album_title: req.album_title, reason: "album_not_found_or_read_only"))
+        continue
+    }
+    let localId = "\(normalizedUUID)/L0/001"
     let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localId], options: nil)
     guard assets.count > 0 else {
         skippedCount += 1
+        failures.append(RemovalFailure(uuid: normalizedUUID, album_title: req.album_title, reason: "asset_not_found"))
         continue
     }
+    var changed = false
     do {
         try PHPhotoLibrary.shared().performChangesAndWait {
             if let changeReq = PHAssetCollectionChangeRequest(for: collection) {
                 changeReq.removeAssets(assets)
+                changed = true
             }
         }
-        removedCount += 1
+        if changed {
+            removedCount += 1
+            removedPairs.append(RemovedPair(uuid: normalizedUUID, album_title: req.album_title))
+        } else {
+            skippedCount += 1
+            failures.append(RemovalFailure(uuid: normalizedUUID, album_title: req.album_title, reason: "change_request_unavailable"))
+        }
     } catch {
         skippedCount += 1
+        failures.append(RemovalFailure(uuid: normalizedUUID, album_title: req.album_title, reason: "perform_changes_failed: \(error.localizedDescription)"))
     }
 }
 
-let output = RemovalOutput(removed_count: removedCount, skipped_count: skippedCount)
+let output = RemovalOutput(
+    removed_count: removedCount,
+    skipped_count: skippedCount,
+    removed: removedPairs,
+    failures: failures
+)
 if let outData = try? JSONEncoder().encode(output),
    let outText = String(data: outData, encoding: .utf8) {
     print(outText)

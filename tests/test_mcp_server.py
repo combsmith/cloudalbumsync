@@ -28,6 +28,7 @@ def test_mcp_server_sandbox_tools_and_sanitization(monkeypatch: pytest.MonkeyPat
 
 
 def test_mcp_server_builds_stdio_fastmcp_with_zero_path_params() -> None:
+    pytest.importorskip("mcp")
     server = mcp_server.build_mcp_server()
     assert server is not None
     # Verify public helper signatures expose no filesystem path arguments.

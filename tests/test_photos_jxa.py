@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from cloudalbumsync.exceptions import TCCPermissionError
+from cloudalbumsync.exceptions import MetadataBridgeError, TCCPermissionError
 from cloudalbumsync.ledger import MISSING_STATE_FILE, ProvenanceLedger
 from cloudalbumsync.models import (
     AppConfig,
@@ -51,9 +51,13 @@ def test_apply_jxa_batches_passes_json_via_argv_and_parks_missing(tmp_path: Path
             {"uuid": U2, "op_hash": "h2", "status": "missing"},
         ]
     )
-    runner = MagicMock(
-        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=out, stderr="")
-    )
+    captured_payload: list[dict[str, object]] = []
+
+    def _runner(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        captured_payload.extend(json.loads(Path(cmd[4]).read_text(encoding="utf-8")))
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=out, stderr="")
+
+    runner = MagicMock(side_effect=_runner)
     with patch(
         "cloudalbumsync.photos_jxa.resolve_trusted_binary", return_value="/usr/bin/osascript"
     ):
@@ -64,6 +68,8 @@ def test_apply_jxa_batches_passes_json_via_argv_and_parks_missing(tmp_path: Path
     assert missing == 1
     cmd = runner.call_args.args[0]
     assert cmd[:4] == ["/usr/bin/osascript", "-l", "JavaScript", "-"]
+    assert cmd[4].endswith(".json")
+    assert [row["uuid"] for row in captured_payload] == [U1, U2]
     assert "Immich/Trips" not in runner.call_args.kwargs["input"]
     assert ledger.load_json_state(MISSING_STATE_FILE, {}) == {U2: "h2"}
     assert ledger.read_entries()[0].album_ids == {"Immich/Trips": "ID-1"}
@@ -110,20 +116,75 @@ def test_run_photokit_removals_requires_provenance(tmp_path: Path) -> None:
     ]
     helper = tmp_path.resolve() / "fake-helper"
     helper.write_text("", encoding="utf-8")
-    runner = MagicMock(
-        return_value=subprocess.CompletedProcess(
-            args=[], returncode=0, stdout='{"removed_count": 1}', stderr=""
+    captured_req: dict[str, object] = {}
+
+    def _run_helper(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        captured_req.update(json.loads(Path(cmd[1]).read_text(encoding="utf-8")))
+        stdout = json.dumps(
+            {
+                "removed_count": 1,
+                "skipped_count": 0,
+                "removed": [{"uuid": U1, "album_title": "Immich/Trips"}],
+                "failures": [],
+            }
         )
-    )
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
+
+    runner = MagicMock(side_effect=_run_helper)
     removed = run_photokit_removals(
         ops, config=cfg, ledger=ledger, runner=runner, helper_path=helper
     )
     assert removed == 1
+    captured_removals = captured_req["removals"]
+    assert isinstance(captured_removals, list)
+    assert [r["album_title"] for r in captured_removals] == ["Immich/Trips"]
+    assert ledger._load_bridge_removals()[(U1, "Immich/Trips")]["status"] == "completed"
+
+
+def test_run_photokit_removals_surfaces_failures_and_clears_intents(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ledger.append_entries(
+        [
+            LedgerEntry(
+                uuid=U1,
+                op_hash="h1",
+                status="confirmed_in_sqlite",
+                timestamp=1.0,
+                albums_added=("Immich/Trips",),
+                album_ids={"Immich/Trips": "ID-1"},
+            )
+        ]
+    )
+    ops = [
+        WritebackOperation(
+            uuid=U1,
+            op_hash="rem1",
+            albums_to_remove=("Immich/Trips",),
+            album_ids_to_remove={"Immich/Trips": "ID-1"},
+        )
+    ]
+    helper = tmp_path.resolve() / "fake-helper"
+    helper.write_text("", encoding="utf-8")
+    fail_out = json.dumps(
+        {
+            "removed_count": 0,
+            "skipped_count": 1,
+            "removed": [],
+            "failures": [{"uuid": U1, "album_title": "Immich/Trips", "reason": "denied"}],
+        }
+    )
+    runner = MagicMock(
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=fail_out, stderr="")
+    )
+    with pytest.raises(MetadataBridgeError, match="denied"):
+        run_photokit_removals(ops, config=cfg, ledger=ledger, runner=runner, helper_path=helper)
+    assert ledger._load_bridge_removals() == {}
 
 
 def test_refresh_photos_snapshot_tracks_sha_change(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path.resolve())
-    payload = json.dumps(
+    payload1 = json.dumps(
         {
             U1: {
                 "uuid": U1,
@@ -135,8 +196,23 @@ def test_refresh_photos_snapshot_tracks_sha_change(tmp_path: Path) -> None:
             }
         }
     )
+    payload2 = json.dumps(
+        {
+            U1: {
+                "uuid": U1,
+                "original_filename": "a.heic",
+                "date": "2026-12-23",
+                "albums": ["Immich/Trips"],
+                "keywords": [],
+                "favorite": True,
+            }
+        }
+    )
     runner = MagicMock(
-        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=payload, stderr="")
+        side_effect=[
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=payload1, stderr=""),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout=payload2, stderr=""),
+        ]
     )
     with (
         patch(
@@ -150,5 +226,7 @@ def test_refresh_photos_snapshot_tracks_sha_change(tmp_path: Path) -> None:
     ):
         snap1, ref1, chg1 = refresh_photos_snapshot(cfg, now_ts=100.0, runner=runner)
         snap2, ref2, chg2 = refresh_photos_snapshot(cfg, now_ts=110.0, runner=runner)
+        snap3, ref3, chg3 = refresh_photos_snapshot(cfg, force=True, now_ts=120.0, runner=runner)
     assert U1 in snap1 and ref1 is True and chg1 is True
     assert U1 in snap2 and ref2 is False and chg2 is False
+    assert snap3[U1].favorite is True and ref3 is True and chg3 is True

@@ -10,12 +10,18 @@ useDefault = true
 # Add repo-specific allowlists below.
 # Common false-positive paths:
 #   '''_bmad/'''  — BMAD knowledge/config files (not application secrets)
-[allowlist]
+[[allowlists]]
 description = "Allowlisted paths"
 paths = [
-  '''_bmad/''',
+  '''^_bmad/''',
 ]
-# Synthetic redaction fixture in tests/test_sanitizers.py (not a real credential).
+
+[[allowlists]]
+description = "Synthetic redaction fixture in tests/test_sanitizers.py (not a real credential)"
+condition = "AND"
+paths = [
+  '''^tests/test_sanitizers\.py$''',
+]
 regexes = [
-  '''abcdef123456''',
+  '''^abcdef123456$''',
 ]

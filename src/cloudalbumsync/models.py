@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 
@@ -149,13 +151,27 @@ class WritebackOperation:
     op_hash: str
     albums_to_add: tuple[str, ...] = ()
     albums_to_remove: tuple[str, ...] = ()
-    album_ids_to_remove: dict[str, str] = field(default_factory=dict)
+    album_ids_to_remove: Mapping[str, str] = field(default_factory=dict)
     keywords_to_add: tuple[str, ...] = ()
     favorite: bool | None = None
     source_assets: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "album_ids_to_remove", MappingProxyType(dict(self.album_ids_to_remove))
+        )
+
     def to_dict(self) -> dict[str, Any]:
-        return _jsonify_dict(asdict(self))
+        return {
+            "uuid": self.uuid,
+            "op_hash": self.op_hash,
+            "albums_to_add": list(self.albums_to_add),
+            "albums_to_remove": list(self.albums_to_remove),
+            "album_ids_to_remove": dict(self.album_ids_to_remove),
+            "keywords_to_add": list(self.keywords_to_add),
+            "favorite": self.favorite,
+            "source_assets": list(self.source_assets),
+        }
 
 
 @dataclass(frozen=True)
@@ -277,6 +293,6 @@ def _jsonify(value: Any) -> Any:
         return [_jsonify(item) for item in value]
     if isinstance(value, list):
         return [_jsonify(item) for item in value]
-    if isinstance(value, dict):
-        return _jsonify_dict(value)
+    if isinstance(value, Mapping):
+        return _jsonify_dict(dict(value))
     return value

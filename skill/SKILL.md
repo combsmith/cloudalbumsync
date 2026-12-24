@@ -16,7 +16,7 @@ Walk the user through each gate in order without asking them to paste API keys o
    - Keep `spool.filename_template` set to `{original_name}_{uuid|slice(0:8)}`.
 3. **Configure SSH key auth (`BatchMode=yes`):**
    - Verify the NAS host key is already recorded in `~/.ssh/known_hosts` (`StrictHostKeyChecking=yes` is mandatory).
-   - Confirm each macOS Photos library targets its own `nas.remote_path`.
+   - Each configuration and LaunchAgent pair manages one macOS System Photo Library; for a secondary export-only library (with `photos.writeback_enabled: false`), use a separate config file, `state_dir`, `spool.dir`, and `nas.remote_path`.
 4. **Configure Immich `:ro` External Library & credentials:**
    - Mount the NAS folder read-only (`:ro`) in Immich and set `immich.external_root` to the container mount path.
    - Have the user create `~/.config/cloudalbumsync/secrets.env` (mode `0600`) containing `CLOUDALBUMSYNC_IMMICH_API_KEY=<key>` for unattended `launchd` runs.

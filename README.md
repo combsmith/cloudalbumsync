@@ -44,6 +44,8 @@
    ```bash
    pipx install osxphotos
    pip install "cloudalbumsync[mcp]"
+   # Or, from a local source checkout prior to the 0.1.0 release:
+   pip install -e ".[mcp]"
    ```
 
 2. Create a mode `0600` starter configuration:

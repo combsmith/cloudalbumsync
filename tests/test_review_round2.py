@@ -178,10 +178,11 @@ def test_bridge_initiated_removal_is_not_recorded_as_user_tombstone(tmp_path: Pa
     added, _ = ledger.reconcile_snapshot_confirmation(after, watermark=2.0, now_ts=11.0)
     assert added == 1  # only u2 (a genuine user deletion) is tombstoned
     assert ledger.load_tombstones() == {(u2, "album", "Immich/Trips")}
-    # The marker was consumed, and expired markers are dropped.
-    assert ledger._load_bridge_removals(12.0) == {}
+    # The marker was consumed by the transition, while unobserved markers persist across downtime.
+    assert ledger._load_bridge_removals() == {}
     ledger.record_bridge_removals([(u1, "Immich/Trips")], now_ts=0.0)
-    assert ledger._load_bridge_removals(10**9) == {}
+    assert (u1, "Immich/Trips") in ledger._load_bridge_removals()
+    assert ledger._load_bridge_removals()[(u1, "Immich/Trips")]["status"] == "completed"
 
 
 def test_manifest_excludes_exactly_what_rsync_excludes(tmp_path: Path) -> None:

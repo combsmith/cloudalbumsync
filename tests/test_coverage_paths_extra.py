@@ -25,6 +25,7 @@ from cloudalbumsync.exceptions import (
     CloudAlbumSyncError,
     ConfigError,
     CredentialError,
+    MetadataBridgeError,
     UnsafePathError,
 )
 from cloudalbumsync.models import AppConfig, ImmichConfig, NasConfig, PhotosConfig, SpoolConfig
@@ -296,7 +297,7 @@ def test_spool_notify_canary_and_jxa_extra_branches(tmp_path: Path) -> None:
 
     (cfg.state_dir / "photos_snapshot.json").write_text("{}", encoding="utf-8")
     assert _load_snapshot_file(cfg.state_dir) == {}
-    with pytest.raises(Exception, match="Invalid JSON"):
+    with pytest.raises(MetadataBridgeError, match="Invalid JSON"):
         _process_jxa_results(
             [], "not-json", applied_state={}, missing_state={}, watermark=0.0, now=0.0
         )

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import plistlib
-import shutil
 import stat
 import subprocess
 import sys
@@ -20,10 +19,10 @@ LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
 
 
 def _resolve_cas_binary() -> str:
-    found = shutil.which("cas")
-    if found:
-        return str(Path(found).resolve())
-    return str(Path(sys.executable).resolve())
+    try:
+        return resolve_trusted_binary("cas")
+    except UnsafePathError:
+        return str(Path(sys.executable).resolve())
 
 
 def build_plist_dict(

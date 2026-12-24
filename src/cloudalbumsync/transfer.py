@@ -8,12 +8,14 @@ import os
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 from ._safe_io import (
     PinnedDir,
@@ -30,7 +32,13 @@ from .exceptions import (
     UnsafePathError,
 )
 from .models import AppConfig, FileStatStamp, SyncedAssetRecord, TransferRunResult
-from .sync_db import SyncStateStore, is_valid_uuid, load_current_signatures
+from .sync_db import (
+    SyncStateStore,
+    is_valid_uuid,
+    load_current_signatures,
+    load_export_signatures,
+    save_export_signatures,
+)
 
 MARKER_FILENAME = ".cas-library.json"
 LAST_BACKUP_STAMP = ".last_db_backup"
@@ -195,11 +203,51 @@ def verify_remote_library_marker(
         raise TransferError(f"Failed to initialize remote marker {MARKER_FILENAME}")
 
 
+def _resolve_bound_signature(
+    uid: str,
+    relpaths: set[str],
+    *,
+    pre_manifest: dict[str, FileStatStamp],
+    export_signatures: dict[str, dict[str, Any]],
+) -> tuple[float, str]:
+    bound: tuple[float, str] | None = None
+    for rel in relpaths:
+        stamp = pre_manifest.get(rel)
+        entry = export_signatures.get(rel)
+        if stamp is None or entry is None:
+            return -1.0, ""
+        if (
+            str(entry.get("uuid", "")).upper() != uid
+            or entry.get("st_ino") != stamp.st_ino
+            or entry.get("st_size") != stamp.st_size
+            or entry.get("st_mtime_ns") != stamp.st_mtime_ns
+        ):
+            return -1.0, ""
+        sig = str(entry.get("metadata_sig", ""))
+        if not sig:
+            return -1.0, ""
+        try:
+            mod_ts = float(entry.get("apple_mod_ts", -1.0))
+        except (TypeError, ValueError):
+            return -1.0, ""
+        if mod_ts < 0.0:
+            return -1.0, ""
+        candidate = (mod_ts, sig)
+        if bound is None:
+            bound = candidate
+        elif bound != candidate:
+            return -1.0, ""
+    return bound if bound is not None else (-1.0, "")
+
+
 def load_completed_export_records(
     export_db_path: Path,
     spool_dir: Path,
     transferred_relpaths: set[str],
     current_signatures: dict[str, tuple[float, str]] | None = None,
+    *,
+    pre_manifest: dict[str, FileStatStamp] | None = None,
+    export_signatures: dict[str, dict[str, Any]] | None = None,
 ) -> list[SyncedAssetRecord]:
     """Read `export.db` read-only and return records only when every component is accounted for."""
     if not export_db_path.exists():
@@ -218,8 +266,6 @@ def load_completed_export_records(
         raise SkipListAbortError("export.db returned zero rows; aborting spool prune")
 
     grouped: dict[str, set[str]] = {}
-    mod_times: dict[str, float] = {}
-    sigs: dict[str, str] = {}
     spool_resolved = spool_dir.resolve()
     for raw_uuid, raw_path in rows:
         uid = str(raw_uuid).strip().upper()
@@ -229,28 +275,30 @@ def load_completed_export_records(
         if rel is None:
             continue
         grouped.setdefault(uid, set()).add(rel)
-        # osxphotos' export.db has no Apple signature; take it from the Photos snapshot.
-        mod_ts, sig = (current_signatures or {}).get(uid, (0.0, ""))
-        mod_times[uid] = mod_ts
-        sigs[uid] = sig
 
     now = time.time()
     records: list[SyncedAssetRecord] = []
     for uid, relpaths in grouped.items():
-        if not relpaths.issubset(transferred_relpaths) and not any(
-            r in transferred_relpaths for r in relpaths
-        ):
+        if not relpaths.issubset(transferred_relpaths):
             continue
-        if relpaths.issubset(transferred_relpaths):
-            records.append(
-                SyncedAssetRecord(
-                    uuid=uid,
-                    apple_mod_ts=mod_times.get(uid, 0.0),
-                    metadata_sig=sigs.get(uid, ""),
-                    exported_relpaths=tuple(sorted(relpaths)),
-                    synced_at=now,
-                )
+        if export_signatures is not None and pre_manifest is not None:
+            mod_ts, sig = _resolve_bound_signature(
+                uid,
+                relpaths,
+                pre_manifest=pre_manifest,
+                export_signatures=export_signatures,
             )
+        else:
+            mod_ts, sig = (current_signatures or {}).get(uid, (0.0, ""))
+        records.append(
+            SyncedAssetRecord(
+                uuid=uid,
+                apple_mod_ts=mod_ts,
+                metadata_sig=sig,
+                exported_relpaths=tuple(sorted(relpaths)),
+                synced_at=now,
+            )
+        )
     return records
 
 
@@ -281,41 +329,69 @@ def changed_since_manifest(spool_dir: Path, pre_manifest: dict[str, FileStatStam
     return changed
 
 
+def _prune_verified_spool_files(
+    spool_dir: Path, pre_manifest: dict[str, FileStatStamp]
+) -> tuple[set[str], int]:
+    """Unlink verified files through O_NOFOLLOW-pinned directory descriptors."""
+    pruned: set[str] = set()
+    kept_changed = 0
+    spool_resolved = spool_dir.resolve()
+    if not spool_resolved.exists():
+        return pruned, kept_changed
+    with PinnedDir(spool_resolved) as root_pinned:
+        for relpath, stamp in pre_manifest.items():
+            parts = PurePosixPath(relpath).parts
+            if not parts or any(p in ("", ".", "..", "/") for p in parts):
+                kept_changed += 1
+                continue
+            handles: list[PinnedDir] = []
+            try:
+                cur = root_pinned
+                for part in parts[:-1]:
+                    nxt = cur.subdir(part, create=False)
+                    handles.append(nxt)
+                    cur = nxt
+                filename = parts[-1]
+                st = cur.lstat(filename)
+                if st is None:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or (
+                    st.st_ino != stamp.st_ino
+                    or st.st_size != stamp.st_size
+                    or st.st_mtime_ns != stamp.st_mtime_ns
+                ):
+                    kept_changed += 1
+                    continue
+                cur.unlink(filename, missing_ok=True)
+                pruned.add(relpath)
+            except (UnsafePathError, FileNotFoundError, OSError):
+                kept_changed += 1
+            finally:
+                for handle in reversed(handles):
+                    handle.close()
+    _remove_empty_dirs(spool_resolved)
+    return pruned, kept_changed
+
+
 def prune_verified_spool_files(
     spool_dir: Path, pre_manifest: dict[str, FileStatStamp]
 ) -> tuple[int, int]:
     """Unlink only files whose current lstat still matches `(st_ino, st_size, st_mtime_ns)`."""
-    pruned = 0
-    kept_changed = 0
-    for relpath, stamp in pre_manifest.items():
-        target = spool_dir / relpath
-        try:
-            st = os.lstat(target)
-        except FileNotFoundError:
-            continue
-        if os.path.islink(target) or (
-            st.st_ino != stamp.st_ino
-            or st.st_size != stamp.st_size
-            or st.st_mtime_ns != stamp.st_mtime_ns
-        ):
-            kept_changed += 1
-            continue
-        os.unlink(target)
-        pruned += 1
-    _remove_empty_dirs(spool_dir)
-    return pruned, kept_changed
+    pruned, kept_changed = _prune_verified_spool_files(spool_dir, pre_manifest)
+    return len(pruned), kept_changed
 
 
 def _remove_empty_dirs(root_dir: Path) -> None:
     if not root_dir.exists():
         return
-    for current, _dirs, _files in os.walk(root_dir, topdown=False):
+    for current, _dirs, _files in os.walk(root_dir, topdown=False, followlinks=False):
         path = Path(current)
-        if path == root_dir:
+        if path == root_dir or os.path.islink(path):
             continue
         try:
-            path.rmdir()
-        except OSError:
+            with PinnedDir(path.parent) as parent_pinned:
+                parent_pinned.rmdir(path.name)
+        except (OSError, UnsafePathError):
             continue
 
 
@@ -435,10 +511,17 @@ def run_transfer(
 
     export_db = config.state_dir / "export.db"
     signatures = load_current_signatures(config.state_dir)
+    export_sigs = load_export_signatures(config.state_dir)
     records = load_completed_export_records(
-        export_db, config.spool.dir, set(pre_manifest.keys()), signatures
+        export_db,
+        config.spool.dir,
+        set(pre_manifest.keys()),
+        signatures,
+        pre_manifest=pre_manifest,
+        export_signatures=export_sigs,
     )
     changed = changed_since_manifest(config.spool.dir, pre_manifest)
+    pre_prune_changed = len(changed)
     records = [r for r in records if not changed.intersection(r.exported_relpaths)]
     prior_count = store.synced_count()
     updated = store.upsert_synced_assets(records)
@@ -447,13 +530,16 @@ def run_transfer(
     # Only prune files accounted for by a completed export record; the rest wait for a later run.
     accounted = {rel for rec in records for rel in rec.exported_relpaths}
     prune_manifest = {rel: st for rel, st in pre_manifest.items() if rel in accounted}
-    pruned, kept_changed = prune_verified_spool_files(config.spool.dir, prune_manifest)
+    pruned_rels, kept_changed = _prune_verified_spool_files(config.spool.dir, prune_manifest)
+    if pruned_rels and export_sigs:
+        remaining = {rel: ent for rel, ent in export_sigs.items() if rel not in pruned_rels}
+        save_export_signatures(config.state_dir, remaining)
     bak_status = maybe_backup_export_db(config, library_uuid, runner=runner, sleeper=sleeper)
     return TransferRunResult(
         status="ok",
         files_transferred=len(pre_manifest),
-        files_pruned=pruned,
-        files_kept_changed=kept_changed,
+        files_pruned=len(pruned_rels),
+        files_kept_changed=pre_prune_changed + kept_changed,
         synced_uuids_updated=updated,
         db_backup_status=bak_status,
     )

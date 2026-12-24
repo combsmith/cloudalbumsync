@@ -365,6 +365,19 @@ def _process_jxa_results(
     return entries, applied, missing
 
 
+HELPER_INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.combsmith.cloudalbumsync.album-remove</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>CloudAlbumSync removes bridge-managed album memberships in Apple Photos.</string>
+</dict>
+</plist>
+"""
+
+
 def compile_album_remove_helper(state_dir: Path) -> Path:
     """Compile the bundled PhotoKit Swift helper into a SHA-keyed 0700 cache dir."""
     swift_src = (
@@ -372,7 +385,7 @@ def compile_album_remove_helper(state_dir: Path) -> Path:
         .joinpath("AlbumRemoveHelper.swift")
         .read_text(encoding="utf-8")
     )
-    digest = hashlib.sha256(swift_src.encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha256(f"{swift_src}\n{HELPER_INFO_PLIST}".encode()).hexdigest()[:12]
     bin_dir = state_dir.resolve() / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(bin_dir, 0o700)
@@ -380,17 +393,38 @@ def compile_album_remove_helper(state_dir: Path) -> Path:
     if helper_bin.exists():
         return helper_bin
     swiftc = resolve_trusted_binary("swiftc")
+    src_name = f"AlbumRemoveHelper-{digest}.swift"
+    plist_name = f"AlbumRemoveHelper-{digest}.Info.plist"
     with PinnedDir(bin_dir) as pinned:
-        src_path = pinned.write_atomic(f"AlbumRemoveHelper-{digest}.swift", swift_src, mode=0o600)
-        proc = subprocess.run(
-            [swiftc, "-warnings-as-errors", str(src_path), "-o", str(helper_bin)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        pinned.unlink(f"AlbumRemoveHelper-{digest}.swift", missing_ok=True)
+        src_path = pinned.write_atomic(src_name, swift_src, mode=0o600)
+        plist_path = pinned.write_atomic(plist_name, HELPER_INFO_PLIST, mode=0o600)
+        cmd = [swiftc, "-warnings-as-errors", str(src_path)]
+        if sys.platform == "darwin":
+            cmd.extend(
+                [
+                    "-Xlinker",
+                    "-sectcreate",
+                    "-Xlinker",
+                    "__TEXT",
+                    "-Xlinker",
+                    "__info_plist",
+                    "-Xlinker",
+                    str(plist_path),
+                ]
+            )
+        cmd.extend(["-o", str(helper_bin)])
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        finally:
+            pinned.unlink(src_name, missing_ok=True)
+            pinned.unlink(plist_name, missing_ok=True)
     if proc.returncode != 0:
         raise MetadataBridgeError(
             f"swiftc failed compiling AlbumRemoveHelper: {proc.stderr.strip()[:400]}"
@@ -422,40 +456,96 @@ def run_photokit_removals(
             )
     if not requests:
         return 0
-    # Persist provenance before mutating so a later snapshot diff is not mistaken for a user edit.
-    ledger.record_bridge_removals([(r["uuid"], r["album_title"]) for r in requests])
+    pairs = [(r["uuid"], r["album_title"]) for r in requests]
+    # Persist crash-safe removal intent before mutating; finalize per request after execution.
+    ledger.record_bridge_removals(pairs, status="intent")
 
-    binary = (
-        helper_path if helper_path is not None else compile_album_remove_helper(config.state_dir)
-    )
-    payload = {
-        "ledger_path": str(config.state_dir / LEDGER_FILE),
-        "managed_album_prefixes": list(config.photos.managed_album_prefixes),
-        "protected_albums": list(config.photos.protected_albums),
-        "removals": requests,
-    }
-    req_name = f".remove-req-{os.getpid()}.json"
-    with PinnedDir(config.state_dir, create=True) as pinned:
-        req_path = pinned.write_atomic(req_name, json.dumps(payload, sort_keys=True), mode=0o600)
-        try:
-            proc = runner(
-                [str(binary), str(req_path)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
+    try:
+        binary = (
+            helper_path
+            if helper_path is not None
+            else compile_album_remove_helper(config.state_dir)
+        )
+        payload = {
+            "ledger_path": str(config.state_dir / LEDGER_FILE),
+            "managed_album_prefixes": list(config.photos.managed_album_prefixes),
+            "protected_albums": list(config.photos.protected_albums),
+            "removals": requests,
+        }
+        req_name = f".remove-req-{os.getpid()}.json"
+        with PinnedDir(config.state_dir, create=True) as pinned:
+            req_path = pinned.write_atomic(
+                req_name, json.dumps(payload, sort_keys=True), mode=0o600
             )
-        finally:
-            pinned.unlink(req_name, missing_ok=True)
+            try:
+                proc = runner(
+                    [str(binary), str(req_path)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+            finally:
+                pinned.unlink(req_name, missing_ok=True)
+    except Exception:
+        ledger.clear_bridge_removal_intents(pairs)
+        raise
+
     if proc.returncode != 0:
+        ledger.clear_bridge_removal_intents(pairs)
         raise MetadataBridgeError(
             f"AlbumRemoveHelper failed (exit={proc.returncode}): {proc.stderr.strip()[:300]}"
         )
-    result = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    try:
+        result = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except json.JSONDecodeError as exc:
+        ledger.clear_bridge_removal_intents(pairs)
+        raise MetadataBridgeError(f"Invalid JSON returned by AlbumRemoveHelper: {exc}") from exc
+    if not isinstance(result, dict):
+        ledger.clear_bridge_removal_intents(pairs)
+        raise MetadataBridgeError("AlbumRemoveHelper returned a non-object JSON payload")
+
     removed = int(result.get("removed_count", 0))
+    skipped = int(result.get("skipped_count", 0))
+    raw_removed = result.get("removed")
+    raw_failures = result.get("failures")
+    failure_msgs: list[str] = []
+
+    if isinstance(raw_removed, list) or isinstance(raw_failures, list):
+        completed_pairs = [
+            (str(item["uuid"]).upper(), str(item["album_title"]))
+            for item in (raw_removed or [])
+            if isinstance(item, dict) and "uuid" in item and "album_title" in item
+        ]
+        failed_pairs: list[tuple[str, str]] = []
+        for item in raw_failures or []:
+            if isinstance(item, dict) and "uuid" in item and "album_title" in item:
+                uid = str(item["uuid"]).upper()
+                title = str(item["album_title"])
+                failed_pairs.append((uid, title))
+                failure_msgs.append(f"{uid}:{title} ({str(item.get('reason', 'failed'))[:120]})")
+        unaccounted = set(pairs) - set(completed_pairs) - set(failed_pairs)
+        if unaccounted and (skipped > 0 or len(completed_pairs) < len(pairs)):
+            failed_pairs.extend(sorted(unaccounted))
+    elif skipped == 0 and removed == len(pairs):
+        completed_pairs = list(pairs)
+        failed_pairs = []
+    else:
+        completed_pairs = []
+        failed_pairs = list(pairs)
+        if skipped > 0 or removed != len(pairs):
+            failure_msgs.append(f"removed={removed}, skipped={skipped}, expected={len(pairs)}")
+
+    ledger.finalize_bridge_removals(completed=completed_pairs, failed=failed_pairs)
     removed_state: dict[str, Any] = ledger.load_json_state(REMOVED_STATE_FILE, {})
     removed_state["last_removed_count"] = removed
+    removed_state["last_skipped_count"] = skipped
     removed_state["last_run_at"] = time.time()
     ledger.save_json_state(REMOVED_STATE_FILE, removed_state)
+    if skipped > 0 or failure_msgs:
+        summary = "; ".join(failure_msgs[:5]) or f"skipped={skipped}"
+        raise MetadataBridgeError(
+            f"PhotoKit failed/skipped {max(skipped, len(failure_msgs))} album removal(s): {summary}"
+        )
     return removed

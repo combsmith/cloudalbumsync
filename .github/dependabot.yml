@@ -15,6 +15,16 @@ updates:
       - "security"
       - "dependencies"
 
+  # pip hash-locked manifests under /requirements
+  - package-ecosystem: "pip"
+    directory: "/requirements"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    labels:
+      - "security"
+      - "dependencies"
+
   # GitHub Actions — version updates (keep actions current)
   - package-ecosystem: "github-actions"
     directory: "/"

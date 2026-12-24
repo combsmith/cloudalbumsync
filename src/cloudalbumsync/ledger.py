@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,6 @@ REMOVED_STATE_FILE = "removed_state.json"
 TOMBSTONES_FILE = "tombstones.json"
 CONFIRMED_SNAPSHOT_FILE = "confirmed_snapshot.json"
 BRIDGE_REMOVALS_FILE = "bridge_removals.json"
-BRIDGE_REMOVAL_TTL_SECONDS = 3 * 86400.0
 MAX_PENDING_MISSED_CYCLES = 2
 
 
@@ -31,9 +31,11 @@ class ProvenanceLedger:
         managed_album_prefixes: tuple[str, ...] = ("Immich/",),
         managed_keyword_prefixes: tuple[str, ...] = ("immich:",),
         protected_albums: tuple[str, ...] = (),
+        create: bool = True,
     ) -> None:
         self.state_dir = state_dir.resolve()
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
         self.managed_album_prefixes = managed_album_prefixes
         self.managed_keyword_prefixes = managed_keyword_prefixes
         self.protected_albums = frozenset(protected_albums)
@@ -64,23 +66,19 @@ class ProvenanceLedger:
         entries: list[LedgerEntry] = []
         with PinnedDir(self.state_dir) as pinned, pinned.open_text(LEDGER_FILE) as stream:
             for raw in bounded_iter_jsonl(stream, source=LEDGER_FILE):
-                entries.append(
-                    LedgerEntry(
-                        uuid=str(raw["uuid"]).upper(),
-                        op_hash=str(raw["op_hash"]),
-                        status=str(raw["status"]),
-                        timestamp=float(raw.get("timestamp", 0.0)),
-                        albums_added=tuple(str(x) for x in raw.get("albums_added", [])),
-                        album_ids={
-                            str(k): str(v) for k, v in dict(raw.get("album_ids", {})).items()
-                        },
-                        keywords_added=tuple(str(x) for x in raw.get("keywords_added", [])),
-                        favorite=raw.get("favorite"),
-                        watermark=float(raw.get("watermark", 0.0)),
-                        missed_cycles=int(raw.get("missed_cycles", 0)),
-                    )
-                )
+                entries.append(_parse_ledger_entry(raw))
         return entries
+
+    def read_recent_entries(self, limit: int) -> list[LedgerEntry]:
+        """Stream `bridge_writes.jsonl` through a bounded deque returning the last `limit` rows."""
+        path = self.state_dir / LEDGER_FILE
+        if not path.exists():
+            return []
+        tail: deque[LedgerEntry] = deque(maxlen=max(1, limit))
+        with PinnedDir(self.state_dir) as pinned, pinned.open_text(LEDGER_FILE) as stream:
+            for raw in bounded_iter_jsonl(stream, source=LEDGER_FILE):
+                tail.append(_parse_ledger_entry(raw))
+        return list(tail)
 
     def bridge_written_albums(self) -> dict[str, dict[str, str]]:
         """Return `{uuid: {album_name: album_local_id}}` for bridge-created album memberships."""
@@ -113,25 +111,78 @@ class ProvenanceLedger:
             pinned.write_atomic(filename, json.dumps(data, indent=2, sort_keys=True), mode=0o600)
 
     def record_bridge_removals(
-        self, pairs: list[tuple[str, str]], *, now_ts: float | None = None
+        self,
+        pairs: list[tuple[str, str]],
+        *,
+        status: str = "completed",
+        now_ts: float | None = None,
     ) -> None:
-        """Remember `(uuid, album)` removals the bridge itself requested via PhotoKit."""
+        """Remember `(uuid, album)` removals the bridge requested or completed via PhotoKit."""
         now = time.time() if now_ts is None else now_ts
-        live = self._load_bridge_removals(now)
+        live = self._load_bridge_removals()
         for uid, album in pairs:
-            live[(uid.upper(), album)] = now
+            key = (uid.upper(), album)
+            existing = live.get(key)
+            # Never downgrade a completed marker back to an unconfirmed intent.
+            if existing is not None and existing["status"] == "completed" and status == "intent":
+                continue
+            live[key] = {"at": now, "status": status}
+        self._save_bridge_removals(live)
+
+    def clear_bridge_removal_intents(self, pairs: list[tuple[str, str]]) -> None:
+        """Clear unconfirmed removal intents after pre-mutation failure; keep completed rows."""
+        live = self._load_bridge_removals()
+        changed = False
+        for uid, album in pairs:
+            key = (uid.upper(), album)
+            entry = live.get(key)
+            if entry is not None and entry["status"] == "intent":
+                live.pop(key, None)
+                changed = True
+        if changed:
+            self._save_bridge_removals(live)
+
+    def finalize_bridge_removals(
+        self,
+        *,
+        completed: list[tuple[str, str]],
+        failed: list[tuple[str, str]],
+        now_ts: float | None = None,
+    ) -> None:
+        """Promote succeeded removals to completed and clear known failed/skipped intents."""
+        now = time.time() if now_ts is None else now_ts
+        live = self._load_bridge_removals()
+        for uid, album in completed:
+            live[(uid.upper(), album)] = {"at": now, "status": "completed"}
+        for uid, album in failed:
+            key = (uid.upper(), album)
+            entry = live.get(key)
+            if entry is not None and entry["status"] == "intent":
+                live.pop(key, None)
+        self._save_bridge_removals(live)
+
+    def _save_bridge_removals(self, live: dict[tuple[str, str], dict[str, Any]]) -> None:
         self.save_json_state(
             BRIDGE_REMOVALS_FILE,
-            [{"uuid": u, "album": a, "at": t} for (u, a), t in sorted(live.items())],
+            [
+                {"uuid": u, "album": a, "at": meta["at"], "status": meta["status"]}
+                for (u, a), meta in sorted(live.items())
+            ],
         )
 
-    def _load_bridge_removals(self, now: float) -> dict[tuple[str, str], float]:
+    def _load_bridge_removals(self) -> dict[tuple[str, str], dict[str, Any]]:
+        """Load all unobserved bridge removal markers without wall-clock expiration."""
         raw = self.load_json_state(BRIDGE_REMOVALS_FILE, [])
-        return {
-            (str(i["uuid"]).upper(), str(i["album"])): float(i["at"])
-            for i in raw
-            if now - float(i["at"]) < BRIDGE_REMOVAL_TTL_SECONDS
-        }
+        out: dict[tuple[str, str], dict[str, Any]] = {}
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            key = (str(item["uuid"]).upper(), str(item["album"]))
+            out[key] = {
+                "at": float(item.get("at", 0.0)),
+                "status": str(item.get("status", "completed")),
+            }
+        return out
 
     def load_tombstones(self) -> set[tuple[str, str, str]]:
         raw = self.load_json_state(TOMBSTONES_FILE, [])
@@ -151,6 +202,10 @@ class ProvenanceLedger:
         raw = self.load_json_state(CONFIRMED_SNAPSHOT_FILE, {})
         items: dict[str, PhotoSnapshotItem] = {}
         for uid, data in dict(raw).items():
+            try:
+                mod_ts = float(data.get("mod_ts", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                mod_ts = 0.0
             items[uid.upper()] = PhotoSnapshotItem(
                 uuid=uid.upper(),
                 original_filename=str(data.get("original_filename", "")),
@@ -158,6 +213,7 @@ class ProvenanceLedger:
                 albums=tuple(str(x) for x in data.get("albums", [])),
                 keywords=tuple(str(x) for x in data.get("keywords", [])),
                 favorite=bool(data.get("favorite", False)),
+                mod_ts=mod_ts,
             )
         return items
 
@@ -184,7 +240,19 @@ class ProvenanceLedger:
         prev_confirmed = self.load_confirmed_snapshot()
         tombstones = self.load_tombstones()
         added_tombstones = 0
-        bridge_removed = self._load_bridge_removals(now)
+        bridge_removed = self._load_bridge_removals()
+
+        # Retry parked JXA operations when a temporarily absent asset reappears in Photos.
+        missing_state = self.load_json_state(MISSING_STATE_FILE, {})
+        if isinstance(missing_state, dict) and missing_state:
+            present_upper = {uid.upper() for uid in current_snapshot}
+            kept_missing = {
+                str(uid).upper(): val
+                for uid, val in missing_state.items()
+                if str(uid).upper() not in present_upper
+            }
+            if len(kept_missing) != len(missing_state):
+                self.save_json_state(MISSING_STATE_FILE, kept_missing)
 
         for uid, prev_item in prev_confirmed.items():
             cur_item = current_snapshot.get(uid)
@@ -200,6 +268,18 @@ class ProvenanceLedger:
                 if self.is_managed_keyword(kw) and (uid, "keyword", kw) not in tombstones:
                     tombstones.add((uid, "keyword", kw))
                     added_tombstones += 1
+
+        # Drop markers already absent from a snapshot taken after the removal completed.
+        for key in list(bridge_removed):
+            uid, album = key
+            meta = bridge_removed[key]
+            cur_item = current_snapshot.get(uid)
+            if (
+                cur_item is not None
+                and album not in cur_item.albums
+                and watermark > float(meta["at"])
+            ):
+                bridge_removed.pop(key, None)
 
         quarantined_ops: set[str] = set()
         new_events: list[LedgerEntry] = []
@@ -255,11 +335,23 @@ class ProvenanceLedger:
             self.append_entries(new_events)
         self.save_tombstones(tombstones, now_ts=now)
         self.save_confirmed_snapshot(current_snapshot)
-        self.save_json_state(
-            BRIDGE_REMOVALS_FILE,
-            [{"uuid": u, "album": a, "at": t} for (u, a), t in sorted(bridge_removed.items())],
-        )
+        self._save_bridge_removals(bridge_removed)
         return added_tombstones, quarantined_ops
+
+
+def _parse_ledger_entry(raw: dict[str, Any]) -> LedgerEntry:
+    return LedgerEntry(
+        uuid=str(raw["uuid"]).upper(),
+        op_hash=str(raw["op_hash"]),
+        status=str(raw["status"]),
+        timestamp=float(raw.get("timestamp", 0.0)),
+        albums_added=tuple(str(x) for x in raw.get("albums_added", [])),
+        album_ids={str(k): str(v) for k, v in dict(raw.get("album_ids", {})).items()},
+        keywords_added=tuple(str(x) for x in raw.get("keywords_added", [])),
+        favorite=raw.get("favorite"),
+        watermark=float(raw.get("watermark", 0.0)),
+        missed_cycles=int(raw.get("missed_cycles", 0)),
+    )
 
 
 def _latest_entries_by_op(entries: list[LedgerEntry]) -> dict[tuple[str, str], LedgerEntry]:

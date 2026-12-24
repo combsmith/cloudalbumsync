@@ -10,13 +10,15 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from packaging.requirements import Requirement
+from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
 REQUIREMENTS_DIR = ROOT / "requirements"
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 LOCK_EXTRAS = {
-    "ci.txt": ["mcp", "test"],
+    "ci.txt": ["mcp", "test", "keyring", "build"],
     "copilot.txt": ["all"],
     "build.txt": ["build"],
 }
@@ -30,6 +32,8 @@ def _normalize(name: str) -> str:
 
 
 def _pip_args(tokens: list[str]) -> list[str]:
+    while tokens and tokens[0] in ("if", "elif", "then", "do", "!"):
+        tokens = tokens[1:]
     if not tokens:
         return []
     exe = tokens[0].rsplit("/", 1)[-1]
@@ -150,11 +154,11 @@ def test_locks_cover_pyproject_dependencies() -> None:
     optional = PYPROJECT["project"]["optional-dependencies"]
     requires = PYPROJECT["build-system"]["requires"]
     for lock, extras in LOCK_EXTRAS.items():
-        locked = set()
+        locked_versions: dict[str, Version] = {}
         for entry in _lock_entries(REQUIREMENTS_DIR / lock):
-            match = _NAME.match(entry)
-            assert match is not None
-            locked.add(_normalize(match.group(1)))
+            match = re.match(r"^([A-Za-z0-9._-]+)(?:\[[^\]]*\])?==([^\s;\\]+)", entry)
+            assert match is not None, entry
+            locked_versions[_normalize(match.group(1))] = Version(match.group(2))
         declared = (
             list(requires)
             if lock == "build.txt"
@@ -163,6 +167,9 @@ def test_locks_cover_pyproject_dependencies() -> None:
         for extra in extras:
             declared.extend(optional[extra])
         for spec in declared:
-            match = _NAME.match(spec)
-            assert match is not None
-            assert _normalize(match.group(1)) in locked, f"{lock} missing {spec}"
+            req = Requirement(spec)
+            key = _normalize(req.name)
+            assert key in locked_versions, f"{lock} missing {spec}"
+            assert locked_versions[key] in req.specifier, (
+                f"{lock} pins {key}=={locked_versions[key]}, violating {spec}"
+            )

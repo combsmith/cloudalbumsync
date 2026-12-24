@@ -244,6 +244,7 @@ class PinnedDir:
         """Append one UTF-8 line to an owner-only regular file without following symlinks."""
         _check_name(name)
         dir_fd = self._require_fd()
+        existed = self.lstat(name) is not None
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
         try:
             fd = os.open(name, flags, mode & 0o600, dir_fd=dir_fd)
@@ -269,6 +270,12 @@ class PinnedDir:
             _flush_and_sync_fd(fd)
         finally:
             os.close(fd)
+        if not existed:
+            sync_fd = os.open(".", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC, dir_fd=dir_fd)
+            try:
+                os.fsync(sync_fd)
+            finally:
+                os.close(sync_fd)
         return self.path / name
 
 

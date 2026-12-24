@@ -7,21 +7,27 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from ._safe_io import resolve_trusted_binary
+from ._safe_io import resolve_trusted_binary, sqlite_ro_uri
 from .exceptions import SpoolError, UnsafePathError
-from .models import AppConfig, SpoolRunResult
+from .models import AppConfig, FileStatStamp, SpoolRunResult
 from .sync_db import (
     PROBLEM_UUIDS_FILE,
     SKIP_UUIDS_FILE,
     SyncStateStore,
+    is_valid_uuid,
     load_current_signatures,
+    load_export_signatures,
+    save_export_signatures,
 )
+from .transfer import _normalize_export_relpath, capture_spool_manifest
 
 _UUID_LOG_RE = re.compile(
     r"\b([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\b"
@@ -211,6 +217,72 @@ def _read_tail_info(log_path: Path, offset: int) -> tuple[str, str]:
     return tail, (matches[-1].upper() if matches else "")
 
 
+def _load_export_db_relpath_map(export_db_path: Path, spool_dir: Path) -> dict[str, str]:
+    if not export_db_path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(sqlite_ro_uri(export_db_path), uri=True, timeout=10.0)
+        conn.execute("PRAGMA query_only = ON;")
+        try:
+            rows = conn.execute("SELECT uuid, filepath FROM export_data").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    spool_resolved = spool_dir.resolve()
+    rel_to_uuid: dict[str, str] = {}
+    for raw_uuid, raw_path in rows:
+        uid = str(raw_uuid).strip().upper()
+        if not is_valid_uuid(uid):
+            continue
+        rel = _normalize_export_relpath(str(raw_path), spool_resolved)
+        if rel is not None:
+            rel_to_uuid[rel] = uid
+    return rel_to_uuid
+
+
+def record_export_signatures(
+    state_dir: Path,
+    spool_dir: Path,
+    *,
+    pre_manifest: dict[str, FileStatStamp],
+    pre_signatures: dict[str, tuple[float, str]],
+) -> dict[str, dict[str, Any]]:
+    """Bind Photos signatures to files created or updated during this export generation."""
+    post_manifest = capture_spool_manifest(spool_dir)
+    existing = load_export_signatures(state_dir)
+    rel_to_uuid = _load_export_db_relpath_map(state_dir / "export.db", spool_dir)
+    updated: dict[str, dict[str, Any]] = {}
+    for relpath, stamp in post_manifest.items():
+        if relpath in pre_manifest and pre_manifest[relpath] == stamp:
+            prev = existing.get(relpath)
+            if (
+                prev is not None
+                and prev.get("st_ino") == stamp.st_ino
+                and prev.get("st_size") == stamp.st_size
+                and prev.get("st_mtime_ns") == stamp.st_mtime_ns
+                and prev.get("metadata_sig")
+            ):
+                updated[relpath] = prev
+            continue
+        uid = rel_to_uuid.get(relpath)
+        if uid is None or uid not in pre_signatures:
+            continue
+        mod_ts, sig = pre_signatures[uid]
+        if not sig:
+            continue
+        updated[relpath] = {
+            "uuid": uid,
+            "apple_mod_ts": mod_ts,
+            "metadata_sig": sig,
+            "st_ino": stamp.st_ino,
+            "st_size": stamp.st_size,
+            "st_mtime_ns": stamp.st_mtime_ns,
+        }
+    save_export_signatures(state_dir, updated)
+    return updated
+
+
 def run_spool_export(
     config: AppConfig,
     store: SyncStateStore,
@@ -224,69 +296,80 @@ def run_spool_export(
     if not ok:
         return SpoolRunResult(status="paused_disk_guard", detail=detail)
 
-    skip_count, problem_count = store.write_skip_and_problem_files(
-        current_signatures=load_current_signatures(config.state_dir)
-    )
+    pre_sigs = load_current_signatures(config.state_dir)
+    pre_manifest = capture_spool_manifest(config.spool.dir)
+    skip_count, problem_count = store.write_skip_and_problem_files(current_signatures=pre_sigs)
     log_path = config.state_dir / "export.log"
     deadline = time.monotonic() + config.spool.max_runtime_seconds
     quarantined: list[str] = []
 
-    for attempt in range(1, config.spool.max_attempts + 1):
-        cmd = build_osxphotos_command(config, dry_run=dry_run)
-        outcome, info = _run_watched_attempt(
-            cmd,
-            log_path,
-            config=config,
-            deadline=deadline,
-            poll_interval=poll_interval,
-            network_probe=network_probe,
-        )
-        if outcome == "ok":
-            return SpoolRunResult(
-                status="ok",
-                attempts=attempt,
-                quarantined_uuids=tuple(quarantined),
-                skipped_count=skip_count,
-                problem_count=problem_count,
-                detail=detail,
+    try:
+        for attempt in range(1, config.spool.max_attempts + 1):
+            cmd = build_osxphotos_command(config, dry_run=dry_run)
+            outcome, info = _run_watched_attempt(
+                cmd,
+                log_path,
+                config=config,
+                deadline=deadline,
+                poll_interval=poll_interval,
+                network_probe=network_probe,
             )
-        if outcome == "paused_disk_guard":
-            return SpoolRunResult(
-                status="paused_disk_guard",
-                attempts=attempt,
-                quarantined_uuids=tuple(quarantined),
-                skipped_count=skip_count,
-                problem_count=problem_count,
-                detail=info,
-            )
-        if outcome == "timeout_cap":
-            return SpoolRunResult(
-                status="capped_runtime",
-                attempts=attempt,
-                quarantined_uuids=tuple(quarantined),
-                skipped_count=skip_count,
-                problem_count=problem_count,
-                detail=info,
-            )
-        if outcome == "stalled_offline":
-            return SpoolRunResult(
-                status="paused_offline",
-                attempts=attempt,
-                quarantined_uuids=tuple(quarantined),
-                skipped_count=skip_count,
-                problem_count=problem_count,
-                detail=info,
-            )
-        if outcome == "stalled_online":
-            if info:
-                rec = store.record_problem_strike(info, error="osxphotos stall watchdog timeout")
-                if rec.quarantined:
-                    quarantined.append(rec.uuid)
-                skip_count, problem_count = store.write_skip_and_problem_files(
-                    current_signatures=load_current_signatures(config.state_dir)
+            if outcome == "ok":
+                return SpoolRunResult(
+                    status="ok",
+                    attempts=attempt,
+                    quarantined_uuids=tuple(quarantined),
+                    skipped_count=skip_count,
+                    problem_count=problem_count,
+                    detail=detail,
                 )
-            continue
-        raise SpoolError(f"osxphotos export failed on attempt {attempt}: {info}")
+            if outcome == "paused_disk_guard":
+                return SpoolRunResult(
+                    status="paused_disk_guard",
+                    attempts=attempt,
+                    quarantined_uuids=tuple(quarantined),
+                    skipped_count=skip_count,
+                    problem_count=problem_count,
+                    detail=info,
+                )
+            if outcome == "timeout_cap":
+                return SpoolRunResult(
+                    status="capped_runtime",
+                    attempts=attempt,
+                    quarantined_uuids=tuple(quarantined),
+                    skipped_count=skip_count,
+                    problem_count=problem_count,
+                    detail=info,
+                )
+            if outcome == "stalled_offline":
+                return SpoolRunResult(
+                    status="paused_offline",
+                    attempts=attempt,
+                    quarantined_uuids=tuple(quarantined),
+                    skipped_count=skip_count,
+                    problem_count=problem_count,
+                    detail=info,
+                )
+            if outcome == "stalled_online":
+                if info:
+                    rec = store.record_problem_strike(
+                        info, error="osxphotos stall watchdog timeout"
+                    )
+                    if rec.quarantined:
+                        quarantined.append(rec.uuid)
+                    skip_count, problem_count = store.write_skip_and_problem_files(
+                        current_signatures=load_current_signatures(config.state_dir)
+                    )
+                continue
+            raise SpoolError(f"osxphotos export failed on attempt {attempt}: {info}")
+    finally:
+        if not dry_run:
+            record_export_signatures(
+                config.state_dir,
+                config.spool.dir,
+                pre_manifest=pre_manifest,
+                pre_signatures=pre_sigs,
+            )
 
     return SpoolRunResult(
         status="exhausted_attempts",

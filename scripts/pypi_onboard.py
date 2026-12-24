@@ -8,6 +8,7 @@ OIDC Trusted Publishing directly in the existing project's Publishing settings.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import shutil
@@ -91,7 +92,13 @@ def check_pypi_status(package_name: str = PACKAGE_NAME) -> tuple[str, str]:
         if err.code == 404:
             return "AVAILABLE", "available for registration"
         return "UNKNOWN", f"HTTP {err.code}: {err.reason}"
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (
+        urllib.error.URLError,
+        http.client.IncompleteRead,
+        TimeoutError,
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+    ) as exc:
         return "ERROR", str(exc)
 
 

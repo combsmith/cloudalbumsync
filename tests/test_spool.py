@@ -48,9 +48,10 @@ def test_build_osxphotos_command_uses_collision_proof_template(tmp_path: Path) -
 
 
 def test_sync_db_exponential_backoff_and_quarantine(tmp_path: Path) -> None:
+    assert BACKOFF_SECONDS == (3600, 21600, 86400)
     store = SyncStateStore(tmp_path.resolve() / "state")
     t0 = 1_000_000.0
-    for idx, expected_delay in enumerate(BACKOFF_SECONDS, start=1):
+    for idx, expected_delay in enumerate((3600, 21600, 86400), start=1):
         rec = store.record_problem_strike(U1, error="stall", now_ts=t0)
         assert rec.strikes == idx
         assert rec.quarantined is False

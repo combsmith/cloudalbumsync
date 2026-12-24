@@ -54,7 +54,7 @@ def _run_credential_helper(command: str, timeout: float = 10.0) -> str:
         binary = binary.resolve(strict=True)
         verify_owner_only_file(binary)
         verify_owner_only_file_parent(binary.parent)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise CredentialError(f"credential_helper is not usable: {exc}") from exc
     try:
         proc = subprocess.run(

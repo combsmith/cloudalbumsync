@@ -5,7 +5,7 @@ It follows the [AGENTS.md convention](https://agents.md/) and inherits organizat
 
 ### Agent Instruction Files & Topic Docs
 
-This file is the single source of agent instructions. `CLAUDE.md` and `GEMINI.md` are exactly the one line `@AGENTS.md`, and `.github/copilot-instructions.md` is the verbatim org pointer file. Do not add rules to them; place guidance here or under `docs/`.
+This file is the single source of project-specific agent instructions, complemented by organization path-scoped rules under `.github/instructions/`. `CLAUDE.md` and `GEMINI.md` are exactly the one line `@AGENTS.md`, and `.github/copilot-instructions.md` is the verbatim org pointer file. Do not add rules to them; place guidance here or under `docs/`.
 
 - Read [docs/developer-quick-reference.md](docs/developer-quick-reference.md) before running local commands, editing modules, or regenerating dependency locks.
 - Read [docs/claude-code-settings.md](docs/claude-code-settings.md) before modifying `.claude/settings.json`.

@@ -81,7 +81,11 @@ def _pid_alive(pid: int) -> bool:
 def owner_identity_stale(owner: dict[str, Any], boot_time: str) -> tuple[bool, str]:
     """Judge a lock owner stale by boot session, pid liveness and pid recycling."""
     owner_boot = str(owner.get("boot_time", ""))
-    if owner_boot and boot_time != "unknown" and owner_boot != boot_time:
+    if (
+        owner_boot not in ("", "unknown")
+        and boot_time not in ("", "unknown")
+        and owner_boot != boot_time
+    ):
         return True, "lock belongs to a previous OS boot"
     try:
         pid = int(owner.get("pid", 0) or 0)

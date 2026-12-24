@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # <bitbar.title>CloudAlbumSync</bitbar.title>
 # <bitbar.version>0.1.0</bitbar.version>
 # <bitbar.desc>Four-layer health monitor for CloudAlbumSync.</bitbar.desc>

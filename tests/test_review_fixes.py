@@ -16,7 +16,7 @@ from cloudalbumsync.exceptions import ConfigError, RemoteLibraryMismatchError
 from cloudalbumsync.immich import strip_external_root
 from cloudalbumsync.launchd import SYNC_LABEL, render_launchd_plists
 from cloudalbumsync.mcp_server import _clean_payload
-from cloudalbumsync.models import FileStatStamp
+from cloudalbumsync.models import AppConfig, FileStatStamp
 from cloudalbumsync.transfer import (
     _normalize_export_relpath,
     changed_since_manifest,
@@ -148,9 +148,8 @@ def _mode(octal_digits: str) -> int:
     return int(octal_digits, 8)
 
 
-def _spool_cfg(root: Path):  # type: ignore[no-untyped-def]
+def _spool_cfg(root: Path) -> AppConfig:
     from cloudalbumsync.models import (
-        AppConfig,
         ImmichConfig,
         NasConfig,
         PhotosConfig,

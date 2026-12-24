@@ -9,12 +9,22 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from cloudalbumsync.exceptions import RemoteLibraryMismatchError, SkipListAbortError
-from cloudalbumsync.models import AppConfig, ImmichConfig, NasConfig, PhotosConfig, SpoolConfig
+from cloudalbumsync.models import (
+    AppConfig,
+    ImmichConfig,
+    NasConfig,
+    PhotosConfig,
+    SpoolConfig,
+    SyncedAssetRecord,
+)
+from cloudalbumsync.spool import record_export_signatures
 from cloudalbumsync.sync_db import (
     SKIP_UUIDS_FILE,
     SyncStateStore,
     asset_signature,
     load_current_signatures,
+    load_export_signatures,
+    save_export_signatures,
 )
 from cloudalbumsync.transfer import (
     build_rsync_cmd,
@@ -78,9 +88,21 @@ def test_build_rsync_cmd_uses_openrsync_flags_only(tmp_path: Path) -> None:
 def test_skip_list_abort_leaves_spool_untouched(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path.resolve())
     store = SyncStateStore(cfg.state_dir)
+    store.upsert_synced_assets(
+        [
+            SyncedAssetRecord(
+                uuid=U1,
+                apple_mod_ts=10.0,
+                metadata_sig="sig-1",
+                exported_relpaths=("2026/12/IMG_0001_11111111.heic",),
+                synced_at=10.0,
+            )
+        ]
+    )
     media = cfg.spool.dir / "2026" / "12" / "IMG_0001_11111111.heic"
     media.parent.mkdir(parents=True)
     media.write_bytes(b"photo-bytes")
+    _create_export_db(cfg.state_dir / "export.db", [])
 
     def ok_runner(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
@@ -89,7 +111,7 @@ def test_skip_list_abort_leaves_spool_untouched(tmp_path: Path) -> None:
         patch(
             "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
         ),
-        pytest.raises(SkipListAbortError),
+        pytest.raises(SkipListAbortError, match="zero rows"),
     ):
         run_transfer(cfg, store, library_uuid=LIB_UUID, runner=ok_runner)
     assert media.exists()
@@ -128,6 +150,13 @@ def test_transfer_updates_dynamic_skip_list_and_prunes_then_backs_up_db(tmp_path
         ),
         encoding="utf-8",
     )
+    sig = asset_signature("IMG_0001.heic", "2026-01-01")
+    record_export_signatures(
+        cfg.state_dir,
+        cfg.spool.dir,
+        pre_manifest={},
+        pre_signatures={U1: (100.0, sig)},
+    )
     ok_runner = MagicMock(
         return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
     )
@@ -143,10 +172,10 @@ def test_transfer_updates_dynamic_skip_list_and_prunes_then_backs_up_db(tmp_path
     assert res.synced_uuids_updated == 1
     assert res.db_backup_status == "ok"
     assert not media.exists()
+    assert load_export_signatures(cfg.state_dir) == {}
     assert U1 in (cfg.state_dir / SKIP_UUIDS_FILE).read_text(encoding="utf-8")
 
     # Signature change automatically drops UUID out of dynamic skip list for re-export!
-    sig = asset_signature("IMG_0001.heic", "2026-01-01")
     assert store.compute_skip_uuids({U1: (100.0, sig)}) == [U1]
     assert store.compute_skip_uuids({U1: (101.0, sig)}) == []
     # Fail closed: no current signature (or none supplied) means nothing is skipped.
@@ -157,6 +186,71 @@ def test_transfer_updates_dynamic_skip_list_and_prunes_then_backs_up_db(tmp_path
     assert load_current_signatures(cfg.state_dir) == {}
     (cfg.state_dir / "photos_snapshot.json").write_text("{bad", encoding="utf-8")
     assert load_current_signatures(cfg.state_dir) == {}
+
+
+def test_transfer_binds_export_time_signature_and_counts_mid_rsync_change(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    store = SyncStateStore(cfg.state_dir)
+    media = cfg.spool.dir / "2026" / "IMG_0001_11111111.heic"
+    media.parent.mkdir(parents=True)
+    media.write_bytes(b"v1")
+    _create_export_db(cfg.state_dir / "export.db", [(U1, str(media), "{}")])
+    sig_a = asset_signature("IMG_0001.heic", "2026-01-01")
+    record_export_signatures(
+        cfg.state_dir, cfg.spool.dir, pre_manifest={}, pre_signatures={U1: (100.0, sig_a)}
+    )
+    # Photos is edited to version B before transfer runs.
+    (cfg.state_dir / "photos_snapshot.json").write_text(
+        json.dumps(
+            {U1: {"original_filename": "IMG_0001.heic", "date": "2026-01-01", "mod_ts": 200.0}}
+        ),
+        encoding="utf-8",
+    )
+    ok_runner = MagicMock(
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    )
+    with patch(
+        "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
+    ):
+        res = run_transfer(
+            cfg, store, library_uuid=LIB_UUID, runner=ok_runner, sleeper=lambda _: None
+        )
+    assert res.files_pruned == 1
+    assert store.list_synced()[U1].apple_mod_ts == 100.0
+    assert (cfg.state_dir / SKIP_UUIDS_FILE).read_text(encoding="utf-8").strip() == ""
+
+    # Unbound spool file transfers and prunes without becoming skip-eligible.
+    media.parent.mkdir(parents=True, exist_ok=True)
+    media.write_bytes(b"unbound")
+    save_export_signatures(cfg.state_dir, {})
+    with patch(
+        "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
+    ):
+        res_unbound = run_transfer(
+            cfg, store, library_uuid=LIB_UUID, runner=ok_runner, sleeper=lambda _: None
+        )
+    assert res_unbound.files_pruned == 1
+    assert store.list_synced()[U1].metadata_sig == ""
+    assert store.compute_skip_uuids({U1: (200.0, sig_a)}) == []
+
+    # Mid-rsync mutation is counted in files_kept_changed and retained on disk.
+    media.parent.mkdir(parents=True, exist_ok=True)
+    media.write_bytes(b"orig")
+
+    def mutate_during_rsync(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd[0].endswith("rsync"):
+            media.write_bytes(b"mutated-mid-transfer")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    with patch(
+        "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
+    ):
+        res_changed = run_transfer(
+            cfg, store, library_uuid=LIB_UUID, runner=mutate_during_rsync, sleeper=lambda _: None
+        )
+    assert res_changed.files_pruned == 0
+    assert res_changed.files_kept_changed == 1
+    assert media.exists()
 
 
 def test_export_records_use_real_osxphotos_columns(tmp_path: Path) -> None:

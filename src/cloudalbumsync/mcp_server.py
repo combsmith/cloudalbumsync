@@ -24,7 +24,16 @@ def _clean_payload(value: Any) -> Any:
     if isinstance(value, list):
         return [_clean_payload(item) for item in value]
     if isinstance(value, dict):
-        return {_clean_payload(str(k)): _clean_payload(v) for k, v in value.items()}
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            base_key = str(_clean_payload(str(k)))
+            key = base_key
+            suffix = 2
+            while key in cleaned:
+                key = f"{base_key}#{suffix}"
+                suffix += 1
+            cleaned[key] = _clean_payload(v)
+        return cleaned
     return value
 
 
@@ -58,7 +67,7 @@ def get_problem_assets() -> list[dict[str, Any]]:
     if _is_sandbox():
         return _clean_payload(list(SANDBOX_PROBLEMS))  # type: ignore[no-any-return]
     cfg = load_config()
-    store = SyncStateStore(cfg.state_dir)
+    store = SyncStateStore(cfg.state_dir, read_only=True)
     return _clean_payload([p.to_dict() for p in store.list_problem_assets()])  # type: ignore[no-any-return]
 
 
@@ -68,8 +77,8 @@ def get_recent_ledger_entries(limit: int = 20) -> list[dict[str, Any]]:
     if _is_sandbox():
         return _clean_payload(list(SANDBOX_LEDGER)[-bounded:])  # type: ignore[no-any-return]
     cfg = load_config()
-    ledger = ProvenanceLedger(cfg.state_dir)
-    entries = ledger.read_entries()[-bounded:]
+    ledger = ProvenanceLedger(cfg.state_dir, create=False)
+    entries = ledger.read_recent_entries(bounded)
     return _clean_payload([e.to_dict() for e in entries])  # type: ignore[no-any-return]
 
 

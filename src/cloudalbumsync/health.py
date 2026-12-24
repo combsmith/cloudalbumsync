@@ -6,6 +6,7 @@ import html
 import shutil
 import time
 from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 from .canary import check_osxphotos_cli, verify_photos_library_schema
@@ -31,20 +32,24 @@ def evaluate_health(
     if sandbox or config is None:
         return sandbox_health_report(now)
 
-    store = SyncStateStore(config.state_dir)
+    store = SyncStateStore(config.state_dir, read_only=True)
     ledger = ProvenanceLedger(
         config.state_dir,
         managed_album_prefixes=config.photos.managed_album_prefixes,
         managed_keyword_prefixes=config.photos.managed_keyword_prefixes,
         protected_albums=config.photos.protected_albums,
+        create=False,
     )
     lock_info = inspect_lock(config.state_dir)
     summary = store.summary()
 
     spool_gb = dir_size_bytes(config.spool.dir) / (1024**3)
-    free_gb = shutil.disk_usage(
-        config.spool.dir if config.spool.dir.exists() else config.state_dir
-    ).free / (1024**3)
+    usage_target = (
+        config.spool.dir
+        if config.spool.dir.exists()
+        else (config.state_dir if config.state_dir.exists() else Path.home())
+    )
+    free_gb = shutil.disk_usage(usage_target).free / (1024**3)
     spool_status = (
         "warn"
         if (

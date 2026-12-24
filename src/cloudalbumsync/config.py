@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from ._safe_io import (
+    PinnedDir,
     validate_remote_posix_path,
     validate_ssh_host,
     validate_ssh_user,
@@ -33,6 +34,15 @@ def _expand_path(raw: Any, label: str) -> Path:
     if not isinstance(raw, str) or not raw.strip():
         raise ConfigError(f"{label} must be a non-empty path string")
     return Path(os.path.expanduser(raw.strip())).resolve()
+
+
+def _expand_lexical_file(raw: Any, label: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"{label} must be a non-empty path string")
+    expanded = Path(os.path.expanduser(raw.strip()))
+    if not expanded.name or expanded.name in (".", ".."):
+        raise ConfigError(f"{label} must refer to a file")
+    return expanded.parent.resolve() / expanded.name
 
 
 def _as_bool(val: Any, label: str) -> bool:
@@ -58,11 +68,7 @@ def _as_str_tuple(val: Any, label: str) -> tuple[str, ...]:
 
 def _parse_spool(raw: dict[str, Any], state_dir: Path) -> SpoolConfig:
     spool_dir = _expand_path(raw.get("dir", str(DEFAULT_SPOOL_DIR)), "spool.dir")
-    if (
-        spool_dir == state_dir
-        or spool_dir.is_relative_to(state_dir)
-        or state_dir.is_relative_to(spool_dir)
-    ):
+    if _paths_overlap(spool_dir, state_dir):
         raise ConfigError(
             "spool.dir and state_dir must be strictly disjoint so export.db is never "
             "synced to Immich or deleted during spool pruning"
@@ -166,13 +172,18 @@ def _parse_photos(raw: dict[str, Any]) -> PhotosConfig:
 
 def load_config(path: Path | None = None, *, verify_permissions: bool = True) -> AppConfig:
     """Load and validate configuration from XDG config path (never implicitly from CWD)."""
-    cfg_path = (path or DEFAULT_CONFIG_PATH).expanduser().resolve()
-    if not cfg_path.exists():
+    raw_path = (path or DEFAULT_CONFIG_PATH).expanduser()
+    cfg_path = raw_path.parent.resolve() / raw_path.name
+    if not os.path.lexists(cfg_path):
         raise ConfigError(f"Configuration file not found: {cfg_path}. Run 'cas init' first.")
     if verify_permissions:
         verify_owner_only_file(cfg_path, allow_root=True, require_private=True)
+        with PinnedDir(cfg_path.parent) as pinned:
+            cfg_text = pinned.read_text(cfg_path.name)
+    else:
+        cfg_text = cfg_path.resolve().read_text(encoding="utf-8")
     try:
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        raw = yaml.safe_load(cfg_text)
     except yaml.YAMLError as exc:
         raise ConfigError(f"Invalid YAML in {cfg_path}: {exc}") from exc
     if not isinstance(raw, dict):
@@ -197,7 +208,7 @@ def _paths_overlap(a: Path, b: Path) -> bool:
 def _build_config(raw: dict[str, Any], cfg_path: Path) -> AppConfig:
     state_dir = _expand_path(raw.get("state_dir", str(DEFAULT_STATE_DIR)), "state_dir")
     secrets_raw = raw.get("secrets_file", str(DEFAULT_SECRETS_PATH))
-    secrets_file = _expand_path(secrets_raw, "secrets_file") if secrets_raw else None
+    secrets_file = _expand_lexical_file(secrets_raw, "secrets_file") if secrets_raw else None
     spool = _parse_spool(_as_dict(raw, "spool"), state_dir)
     photos = _parse_photos(_as_dict(raw, "photos"))
     lib = photos.library_path

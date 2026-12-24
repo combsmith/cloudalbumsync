@@ -30,6 +30,7 @@ from .launchd import (
 from .ledger import ProvenanceLedger
 from .lock import RunLock
 from .models import AppConfig, BridgeRunResult
+from .notify import send_notification
 from .photos_jxa import (
     apply_jxa_batches,
     refresh_photos_snapshot,
@@ -37,6 +38,7 @@ from .photos_jxa import (
     snapshot_watermark,
 )
 from .reconciler import reconcile_operations
+from .sanitizers import redact_sensitive_text
 from .spool import run_spool_export
 from .sync_db import SyncStateStore, load_current_signatures
 from .transfer import run_transfer
@@ -182,6 +184,7 @@ def _fetch_bridge_records(config: AppConfig) -> list[dict[str, object]]:
                     "albums": sorted(membership.get(asset_id, set())),
                     "keywords": _asset_keywords(asset),
                     "favorite": asset.get("isFavorite"),
+                    "isEdited": bool(asset.get("isEdited", False)),
                 }
             )
     return records
@@ -307,16 +310,25 @@ def main(argv: list[str] | None = None) -> int:
                 check_osxphotos_cli()
                 meta = verify_photos_library_schema(cfg.photos.library_path)
                 if not args.dry_run:
-                    refresh_photos_snapshot(cfg)  # current Apple signatures for the skip list
+                    refresh_photos_snapshot(cfg, force=True)  # live signatures for skip list
                 spool_res = run_spool_export(cfg, store, dry_run=args.dry_run)
                 print(json.dumps({"spool": spool_res.to_dict()}, indent=2, sort_keys=True))
                 lock.heartbeat()
+                if not args.dry_run and spool_res.quarantined_uuids:
+                    send_notification(
+                        "CloudAlbumSync",
+                        f"Quarantined {len(spool_res.quarantined_uuids)} stalling asset(s).",
+                    )
                 if spool_res.status == "exhausted_attempts":
                     print("ERROR: export attempts exhausted", file=sys.stderr)
                     return 1
                 if args.command == "export":
                     return 0
                 lib_uuid = str(meta["library_uuid"])
+            elif args.command == "bridge" and (
+                cfg.immich.mode == "disabled" or not cfg.photos.writeback_enabled
+            ):
+                lib_uuid = ""
             else:
                 meta = verify_photos_library_schema(cfg.photos.library_path)
                 lib_uuid = str(meta["library_uuid"])
@@ -333,5 +345,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"bridge": br_res.to_dict()}, indent=2, sort_keys=True))
         return 0
     except CloudAlbumSyncError as exc:
+        msg = redact_sensitive_text(str(exc))
+        if args.command in ("sync", "export", "transfer", "flush", "bridge") and not getattr(
+            args, "dry_run", False
+        ):
+            send_notification("CloudAlbumSync", f"{args.command} failed: {msg[:160]}")
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

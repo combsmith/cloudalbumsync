@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import plistlib
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -69,11 +70,14 @@ def test_launchd_plist_aqua_and_lifecycle(tmp_path: Path) -> None:
     written = install_launchd_agents(root / "state", agents_dir=agents, load=False)
     assert len(written) == 2
     assert launchd_status(agents_dir=agents) == {SYNC_LABEL: True, FLUSH_LABEL: True}
-    removed = uninstall_launchd_agents(agents_dir=agents)
+    with patch("cloudalbumsync.launchd.sys.platform", "linux"):
+        removed = uninstall_launchd_agents(agents_dir=agents)
     assert set(removed) == {f"{SYNC_LABEL}.plist", f"{FLUSH_LABEL}.plist"}
 
 
 def test_doctor_redacts_sensitive_fields(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
     cfg = AppConfig(
         state_dir=tmp_path.resolve() / "state",
         spool=SpoolConfig(dir=tmp_path.resolve() / "spool"),
@@ -81,12 +85,31 @@ def test_doctor_redacts_sensitive_fields(tmp_path: Path) -> None:
         immich=ImmichConfig(mode="disabled"),
         photos=PhotosConfig(library_path=tmp_path.resolve() / "Photos.photoslibrary"),
     )
-    report = run_doctor(cfg, redact=True)
-    assert "checks" in report
+    fake_health = HealthReport(
+        overall="warn",
+        generated_at=1.0,
+        layers=(
+            HealthLayerStatus(
+                layer="spool",
+                status="warn",
+                summary="failed for " + "/Users/" + "alice/Pictures at 192.0.2.5",
+            ),
+        ),
+    )
+    with patch("cloudalbumsync.health.evaluate_health", return_value=fake_health):
+        report = run_doctor(cfg, redact=True)
+    serialized = json.dumps(report)
+    assert "alice" not in serialized
+    assert "192.0.2.5" not in serialized
+    assert "/Users/<USER>" in serialized
+    assert "<IP>" in serialized
     assert evaluate_health(sandbox=True).overall == "ok"
 
 
 def test_cli_init_status_and_problems(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import subprocess
+    from unittest.mock import patch
+
     root = tmp_path.resolve()
     cfg_path = root / "config.yaml"
     assert main(["init", "--output", str(cfg_path)]) == 0
@@ -112,7 +135,14 @@ def test_cli_init_status_and_problems(tmp_path: Path, capsys: pytest.CaptureFixt
 
     assert main(["--config", str(cfg_path), "problems", "list"]) == 0
     assert main(["--config", str(cfg_path), "launchd", "render"]) == 0
-    assert send_notification("t", "b") in (True, False)
+    ok_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    with (
+        patch("cloudalbumsync.notify.sys.platform", "darwin"),
+        patch("cloudalbumsync.notify.resolve_trusted_binary", return_value="/usr/bin/osascript"),
+        patch("cloudalbumsync.notify.subprocess.run", return_value=ok_proc) as run_mock,
+    ):
+        assert send_notification("t", "b") is True
+    assert run_mock.call_args.args[0][0] == "/usr/bin/osascript"
 
 
 def test_uninstall_keeps_plist_when_agent_still_loaded(tmp_path: Path) -> None:
@@ -125,6 +155,11 @@ def test_uninstall_keeps_plist_when_agent_still_loaded(tmp_path: Path) -> None:
 
     def _still_loaded(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    def _unloaded(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=1 if cmd[1] == "list" else 0, stdout="", stderr=""
+        )
 
     with (
         patch("cloudalbumsync.launchd.sys.platform", "darwin"),
@@ -140,6 +175,11 @@ def test_uninstall_keeps_plist_when_agent_still_loaded(tmp_path: Path) -> None:
     link = agents / f"{FLUSH_LABEL}.plist"
     link.unlink()
     link.symlink_to(target)
-    assert uninstall_launchd_agents(agents_dir=agents) == [f"{SYNC_LABEL}.plist"]
+    with (
+        patch("cloudalbumsync.launchd.sys.platform", "darwin"),
+        patch("cloudalbumsync.launchd.resolve_trusted_binary", return_value="/bin/launchctl"),
+        patch("cloudalbumsync.launchd.subprocess.run", side_effect=_unloaded),
+    ):
+        assert uninstall_launchd_agents(agents_dir=agents) == [f"{SYNC_LABEL}.plist"]
     assert link.is_symlink()
     assert target.exists()

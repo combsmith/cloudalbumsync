@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -63,6 +64,14 @@ def open_photos_sqlite_readonly(
         conn.close()
 
 
+def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 @contextmanager
 def _open_wal_copy(
     db_path: Path, *, scratch_root: Path | None = None
@@ -70,14 +79,47 @@ def _open_wal_copy(
     base_dir = str(scratch_root) if scratch_root is not None else None
     tmp = Path(tempfile.mkdtemp(prefix="cas-photos-ro-", dir=base_dir))
     os.chmod(tmp, 0o700)
+    dst_db = tmp / "Photos.sqlite"
+    dst_wal = tmp / "Photos.sqlite-wal"
+    wal = db_path.with_name("Photos.sqlite-wal")
+    conn: sqlite3.Connection | None = None
     try:
-        dst_db = tmp / "Photos.sqlite"
-        shutil.copy2(db_path, dst_db)
-        wal = db_path.with_name("Photos.sqlite-wal")
-        if wal.exists():
-            shutil.copy2(wal, tmp / "Photos.sqlite-wal")
-        conn = sqlite3.connect(sqlite_ro_uri(dst_db), uri=True, timeout=10.0)
-        conn.execute("PRAGMA query_only = ON;")
+        last_err: Exception | None = None
+        for attempt in range(3):
+            pre_db = _stat_sig(db_path)
+            pre_wal = _stat_sig(wal)
+            shutil.copy2(db_path, dst_db)
+            if pre_wal is not None and wal.exists():
+                shutil.copy2(wal, dst_wal)
+            elif dst_wal.exists():
+                dst_wal.unlink()
+            post_db = _stat_sig(db_path)
+            post_wal = _stat_sig(wal)
+            if pre_db != post_db or pre_wal != post_wal:
+                last_err = None
+                if attempt < 2:
+                    time.sleep(0.05)
+                continue
+            try:
+                candidate = sqlite3.connect(sqlite_ro_uri(dst_db), uri=True, timeout=10.0)
+                candidate.execute("PRAGMA query_only = ON;")
+                check_row = candidate.execute("PRAGMA quick_check(1);").fetchone()
+                if check_row is None or str(check_row[0]).lower() != "ok":
+                    candidate.close()
+                    raise sqlite3.DatabaseError(f"quick_check failed: {check_row}")
+                candidate.execute("SELECT 1 FROM Z_METADATA LIMIT 1;")
+                conn = candidate
+                break
+            except sqlite3.DatabaseError as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.05)
+        if conn is None:
+            detail = f" ({last_err})" if last_err is not None else ""
+            raise CanaryFailedError(
+                "Photos.sqlite changed concurrently during WAL snapshot copy"
+                f"{detail}; retry when Photos is idle"
+            )
         try:
             yield conn
         finally:

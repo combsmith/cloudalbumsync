@@ -2,34 +2,44 @@
 
 from __future__ import annotations
 
-from .models import HealthLayerStatus, HealthReport
+from .models import HealthLayerStatus, HealthReport, LedgerEntry, ProblemAssetRecord
 
 SANDBOX_PROBLEMS: tuple[dict[str, object], ...] = (
-    {
-        "uuid": "00000000-0000-4000-8000-000000000101",
-        "strikes": 2,
-        "quarantined": False,
-        "last_error": "simulated network timeout on large video download",
-    },
+    ProblemAssetRecord(
+        uuid="00000000-0000-4000-8000-000000000101",
+        strikes=2,
+        first_failed_at=1_700_000_000.0,
+        next_retry_at=1_700_021_600.0,
+        quarantined=False,
+        last_error="simulated network timeout on large video download",
+    ).to_dict(),
 )
 
 SANDBOX_LEDGER: tuple[dict[str, object], ...] = (
-    {
-        "uuid": "00000000-0000-4000-8000-000000000001",
-        "op_hash": "a1b2c3d4e5f60718",
-        "status": "confirmed_in_sqlite",
-        "albums_added": ["Immich/Trips"],
-        "keywords_added": ["immich:landscape"],
-        "favorite": True,
-    },
-    {
-        "uuid": "00000000-0000-4000-8000-000000000002",
-        "op_hash": "18f6e5d4c3b2a107",
-        "status": "pending_sqlite_visibility",
-        "albums_added": ["Immich/Favorites"],
-        "keywords_added": [],
-        "favorite": False,
-    },
+    LedgerEntry(
+        uuid="00000000-0000-4000-8000-000000000001",
+        op_hash="a1b2c3d4e5f60718",
+        status="confirmed_in_sqlite",
+        timestamp=1_700_000_100.0,
+        albums_added=("Immich/Trips",),
+        album_ids={"Immich/Trips": "ALBUM-ID-1"},
+        keywords_added=("immich:landscape",),
+        favorite=True,
+        watermark=1_700_000_200.0,
+        missed_cycles=0,
+    ).to_dict(),
+    LedgerEntry(
+        uuid="00000000-0000-4000-8000-000000000002",
+        op_hash="18f6e5d4c3b2a107",
+        status="pending_sqlite_visibility",
+        timestamp=1_700_000_300.0,
+        albums_added=("Immich/Favorites",),
+        album_ids={"Immich/Favorites": "ALBUM-ID-2"},
+        keywords_added=(),
+        favorite=False,
+        watermark=1_700_000_200.0,
+        missed_cycles=0,
+    ).to_dict(),
 )
 
 

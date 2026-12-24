@@ -9,6 +9,8 @@ import tomllib
 import zipfile
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT_PATH = ROOT / "pyproject.toml"
 README_PATH = ROOT / "README.md"
@@ -38,7 +40,15 @@ def test_readme_apple_trademark_and_clean_commercial_notice() -> None:
 
 def test_publish_workflow_sha_pinned_and_oidc_isolated() -> None:
     text = PUBLISH_WORKFLOW.read_text(encoding="utf-8")
-    assert "id-token: write" in text
+    data = yaml.safe_load(text)
+    assert data["permissions"].get("id-token") is None
+    jobs = data["jobs"]
+    for job_id, job in jobs.items():
+        perms = job.get("permissions") or {}
+        if job_id == "publish":
+            assert perms.get("id-token") == "write"
+        else:
+            assert perms.get("id-token") is None, f"{job_id} must not receive id-token"
     assert "RELEASE_TAG" in text
     assert "python -m build --no-isolation" in text
     assert "url: https://pypi.org/p/cloudalbumsync" in text
@@ -79,7 +89,10 @@ def test_pypi_onboard_helpers() -> None:
         should_release_version,
     )
 
-    assert get_package_version() == "0.1.0"
+    expected_version = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))["project"][
+        "version"
+    ]
+    assert get_package_version() == expected_version
     assert (
         _project_version_from_text('[tool.x]\nversion="9.9"\n[project]\nversion = "0.1.0"\n')
         == "0.1.0"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -12,13 +13,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ._safe_io import PinnedDir
+from ._safe_io import PinnedDir, sqlite_ro_uri
 from .exceptions import SkipListAbortError, UnsafePathError
 from .models import ProblemAssetRecord, SyncedAssetRecord
 
 SYNC_STATE_DB_NAME = "sync_state.db"
 SKIP_UUIDS_FILE = "skip_uuids.txt"
 PROBLEM_UUIDS_FILE = "problem_uuids.txt"
+EXPORT_SIGNATURES_FILE = "export_signatures.json"
 BACKOFF_SECONDS: tuple[int, ...] = (3600, 21600, 86400)  # 1h -> 6h -> 24h -> quarantine
 _UUID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
@@ -49,11 +51,39 @@ def load_current_signatures(state_dir: Path) -> dict[str, tuple[float, str]]:
     for uid, row in raw.items():
         if not isinstance(row, dict):
             continue
+        try:
+            mod_ts = float(row.get("mod_ts", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(mod_ts):
+            continue
         out[str(uid).upper()] = (
-            float(row.get("mod_ts", 0.0) or 0.0),
+            mod_ts,
             asset_signature(str(row.get("original_filename", "")), str(row.get("date", ""))),
         )
     return out
+
+
+def load_export_signatures(state_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load export-generation signature bindings keyed by spool-relative file path."""
+    try:
+        with PinnedDir(state_dir) as pinned:
+            raw = json.loads(pinned.read_text(EXPORT_SIGNATURES_FILE))
+    except (OSError, ValueError, UnsafePathError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+
+
+def save_export_signatures(state_dir: Path, mapping: dict[str, dict[str, Any]]) -> None:
+    """Atomically persist export-generation signature bindings inside `state_dir`."""
+    with PinnedDir(state_dir, create=True) as pinned:
+        pinned.write_atomic(
+            EXPORT_SIGNATURES_FILE,
+            json.dumps(mapping, indent=2, sort_keys=True),
+            mode=0o600,
+        )
 
 
 SNAPSHOT_FILE_NAME = "photos_snapshot.json"
@@ -62,14 +92,21 @@ SNAPSHOT_FILE_NAME = "photos_snapshot.json"
 class SyncStateStore:
     """WAL-mode local state DB tracking synced asset signatures and stalling UUID backoff."""
 
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, *, read_only: bool = False) -> None:
         self.state_dir = state_dir.resolve()
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.state_dir, 0o700)
+        self.read_only = read_only
         self.db_path = self.state_dir / SYNC_STATE_DB_NAME
-        self._init_schema()
+        if not read_only:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.state_dir, 0o700)
+            self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            conn = sqlite3.connect(sqlite_ro_uri(self.db_path), uri=True, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON;")
+            return conn
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -131,11 +168,15 @@ class SyncStateStore:
         return len(records)
 
     def synced_count(self) -> int:
+        if self.read_only and not self.db_path.is_file():
+            return 0
         with contextlib.closing(self._connect()) as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM synced_assets").fetchone()
             return int(row["cnt"]) if row else 0
 
     def list_synced(self) -> dict[str, SyncedAssetRecord]:
+        if self.read_only and not self.db_path.is_file():
+            return {}
         with contextlib.closing(self._connect()) as conn:
             rows = conn.execute("SELECT * FROM synced_assets").fetchall()
         return {
@@ -164,9 +205,11 @@ class SyncStateStore:
                 "refusing to shrink skip list or prune spool."
             )
         skip: set[str] = set()
-        # Fail closed: without a current Photos signature nothing is skipped, so edited
-        # assets are re-exported rather than silently frozen at their first export.
+        # Fail closed: without a current Photos signature or bound export signature nothing is
+        # skipped, so edited or unbound assets are re-exported rather than silently frozen.
         for asset_uuid, rec in synced.items():
+            if not rec.metadata_sig or rec.apple_mod_ts < 0.0:
+                continue
             cur = (current_signatures or {}).get(asset_uuid)
             if cur is None:
                 continue
@@ -250,6 +293,8 @@ class SyncStateStore:
         )
 
     def active_problem_uuids(self, *, now_ts: float | None = None) -> list[str]:
+        if self.read_only and not self.db_path.is_file():
+            return []
         now = time.time() if now_ts is None else now_ts
         with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
@@ -260,6 +305,8 @@ class SyncStateStore:
         return [str(r["uuid"]) for r in rows]
 
     def list_problem_assets(self) -> list[ProblemAssetRecord]:
+        if self.read_only and not self.db_path.is_file():
+            return []
         with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM problem_assets ORDER BY quarantined DESC, strikes DESC, uuid"

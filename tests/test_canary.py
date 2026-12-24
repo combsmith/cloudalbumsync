@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from cloudalbumsync.canary import (
+    _open_wal_copy,
     check_osxphotos_cli,
     check_photos_automation_tcc,
     open_photos_sqlite_readonly,
@@ -53,24 +54,47 @@ def test_verify_photos_library_schema(tmp_path: Path) -> None:
 
 def test_wal_copy_fallback_when_direct_ro_fails(tmp_path: Path) -> None:
     lib = tmp_path.resolve() / "Photos Library.photoslibrary"
-    _make_photos_db(lib)
-    real_connect = sqlite3.connect
-    calls = {"n": 0}
+    db_file = _make_photos_db(lib)
+    # Keep a live writer connection open so a second uncheckpointed row lives in -wal only.
+    writer = sqlite3.connect(db_file)
+    writer.execute("PRAGMA wal_autocheckpoint = 0;")
+    writer.execute(
+        "INSERT INTO ZASSET (ZUUID) VALUES (?)", ("11111111-1111-4111-8111-111111111111",)
+    )
+    writer.commit()
+    try:
+        real_connect = sqlite3.connect
+        calls = {"n": 0}
 
-    def flaky_connect(
-        database: str | Path, timeout: float = 5.0, uri: bool = False
-    ) -> sqlite3.Connection:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise sqlite3.OperationalError("unable to open database file")
-        return real_connect(database, timeout=timeout, uri=uri)
+        def flaky_connect(
+            database: str | Path, timeout: float = 5.0, uri: bool = False
+        ) -> sqlite3.Connection:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise sqlite3.OperationalError("unable to open database file")
+            return real_connect(database, timeout=timeout, uri=uri)
 
+        with (
+            patch("cloudalbumsync.canary.sqlite3.connect", side_effect=flaky_connect),
+            open_photos_sqlite_readonly(lib, scratch_root=tmp_path.resolve()) as conn,
+        ):
+            assert conn.execute("SELECT COUNT(*) FROM ZASSET").fetchone()[0] == 2
+        assert calls["n"] == 2
+    finally:
+        writer.close()
+
+
+def test_wal_copy_rejects_concurrent_mutation(tmp_path: Path) -> None:
+    lib = tmp_path.resolve() / "Photos Library.photoslibrary"
+    db_file = _make_photos_db(lib)
+    seq = iter([(1, 1, 1), (1, 1, 1), (1, 2, 2), (1, 1, 1)] * 3)
     with (
-        patch("cloudalbumsync.canary.sqlite3.connect", side_effect=flaky_connect),
-        open_photos_sqlite_readonly(lib, scratch_root=tmp_path.resolve()) as conn,
+        patch("cloudalbumsync.canary._stat_sig", side_effect=lambda _p: next(seq)),
+        patch("cloudalbumsync.canary.time.sleep"),
+        pytest.raises(CanaryFailedError, match="changed concurrently"),
+        _open_wal_copy(db_file, scratch_root=tmp_path.resolve()),
     ):
-        assert conn.execute("SELECT COUNT(*) FROM ZASSET").fetchone()[0] == 1
-    assert calls["n"] == 2
+        pass
 
 
 def test_tcc_permission_error_message_mentions_reauthorize(tmp_path: Path) -> None:

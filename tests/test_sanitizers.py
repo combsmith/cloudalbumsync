@@ -56,11 +56,15 @@ def test_redact_sensitive_text_scrubs_secrets_ips_paths_and_uuids() -> None:
 
 
 def test_redacts_json_quoted_credentials_and_ipv6() -> None:
-    from cloudalbumsync.sanitizers import redact_sensitive_text
-
+    fake_key = "abcdef" + "123456"
+    fake_tok = "tok" + "123456"
     out = redact_sensitive_text(
-        '{"x-api-key": "abcdef123456", "Authorization": "Bearer tok123456"} host fd7a:115c::1'
+        f'{{"x-api-key": "{fake_key}", "Authorization": "Bearer {fake_tok}"}} '
+        "host fd7a:115c::1 mapped ::ffff:192.0.2.23"
     )
-    assert "abcdef123456" not in out
-    assert "tok123456" not in out
+    assert fake_key not in out
+    assert fake_tok not in out
     assert "fd7a:115c::1" not in out
+    assert "192.0.2.23" not in out
+    assert ".0.2.23" not in out
+    assert "::ffff:" not in out
