@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import shlex
@@ -94,6 +95,11 @@ def build_rsync_cmd(
     return cmd
 
 
+def _rsync_excluded(name: str) -> bool:
+    """True when rsync skips this basename, so it must never enter the prune manifest."""
+    return any(fnmatch.fnmatchcase(name, ex.removeprefix("--exclude=")) for ex in RSYNC_EXCLUDES)
+
+
 def capture_spool_manifest(spool_dir: Path) -> dict[str, FileStatStamp]:
     """Snapshot transferable spool files before rsync for TOCTOU-safe post-transfer pruning."""
     manifest: dict[str, FileStatStamp] = {}
@@ -102,11 +108,7 @@ def capture_spool_manifest(spool_dir: Path) -> dict[str, FileStatStamp]:
     for root, dirs, files in os.walk(spool_dir, followlinks=False):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for name in sorted(files):
-            if (
-                name in (".DS_Store", ".osxphotos_export.db")
-                or name.startswith("._")
-                or name.endswith(".tmp")
-            ):
+            if _rsync_excluded(name):
                 continue
             full = Path(root) / name
             try:

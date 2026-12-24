@@ -182,3 +182,21 @@ def test_bridge_initiated_removal_is_not_recorded_as_user_tombstone(tmp_path: Pa
     assert ledger._load_bridge_removals(12.0) == {}
     ledger.record_bridge_removals([(u1, "Immich/Trips")], now_ts=0.0)
     assert ledger._load_bridge_removals(10**9) == {}
+
+
+def test_manifest_excludes_exactly_what_rsync_excludes(tmp_path: Path) -> None:
+    from cloudalbumsync.transfer import RSYNC_EXCLUDES, capture_spool_manifest
+
+    spool = tmp_path.resolve()
+    skipped = [
+        ".DS_Store",
+        "._a.heic",
+        ".osxphotos_export.db",
+        ".osxphotos_export.db-wal",
+        ".x.tmp",
+    ]
+    kept = ["a.heic", "b.tmp"]
+    for name in [*skipped, *kept]:
+        (spool / name).write_bytes(b"x")
+    assert set(capture_spool_manifest(spool)) == set(kept)
+    assert "--exclude=.osxphotos_export.db*" in RSYNC_EXCLUDES
