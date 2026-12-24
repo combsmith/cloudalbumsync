@@ -1,0 +1,298 @@
+"""Typed immutable data models for CloudAlbumSync."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+
+@dataclass(frozen=True)
+class SpoolConfig:
+    """Phase 1 local APFS spool settings."""
+
+    dir: Path
+    max_gb: float = 25.0
+    free_min_gb: float = 15.0
+    filename_template: str = "{original_name}_{uuid|slice(0:8)}"
+    stall_timeout_seconds: int = 600
+    large_video_stall_seconds: int = 3600
+    large_video_threshold_bytes: int = 2_000_000_000
+    max_runtime_seconds: int = 14400
+    max_attempts: int = 4
+    sidecar_xmp: bool = True
+
+
+@dataclass(frozen=True)
+class NasConfig:
+    """Phase 2 SSH/openrsync NAS destination settings."""
+
+    host: str
+    user: str
+    remote_path: str
+    port: int = 22
+    transfer_timeout_seconds: int = 7200
+    db_backup_interval_days: int = 7
+    db_backup_retries: int = 3
+    db_backup_retry_delay_seconds: int = 30
+    min_free_backup_bytes: int = 5 * 1024 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ImmichConfig:
+    """Metadata bridge source settings (`immich_api` or `jsonl_queue`)."""
+
+    mode: str = "immich_api"
+    url: str = ""
+    external_root: str = ""
+    queue_path: Path | None = None
+    keychain_account: str = "immich"
+    credential_helper: str = ""
+    request_timeout_seconds: float = 30.0
+    expect_readonly_mount: bool = True
+
+
+@dataclass(frozen=True)
+class PhotosConfig:
+    """Apple Photos library and namespace safety settings."""
+
+    library_path: Path
+    managed_album_prefixes: tuple[str, ...] = ("Immich/",)
+    managed_keyword_prefixes: tuple[str, ...] = ("immich:",)
+    protected_albums: tuple[str, ...] = ()
+    conflict_policy: str = "fill_empty_only"
+    batch_size: int = 50
+    snapshot_max_age_hours: int = 20
+    writeback_enabled: bool = True
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Validated top-level application configuration."""
+
+    state_dir: Path
+    spool: SpoolConfig
+    nas: NasConfig
+    immich: ImmichConfig
+    photos: PhotosConfig
+    secrets_file: Path | None = None
+    config_path: Path | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize configuration to plain JSON-safe primitives."""
+        return _jsonify_dict(asdict(self))
+
+
+@dataclass(frozen=True)
+class FileStatStamp:
+    """Inode/size/mtime stamp captured pre-rsync for TOCTOU-safe pruning."""
+
+    relpath: str
+    st_ino: int
+    st_size: int
+    st_mtime_ns: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class SyncedAssetRecord:
+    """Signature-aware record of a UUID fully transferred to the NAS."""
+
+    uuid: str
+    apple_mod_ts: float
+    metadata_sig: str
+    exported_relpaths: tuple[str, ...]
+    synced_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify_dict(asdict(self))
+
+
+@dataclass(frozen=True)
+class ProblemAssetRecord:
+    """Backoff/quarantine tracking entry for repeatedly stalling UUIDs."""
+
+    uuid: str
+    strikes: int
+    first_failed_at: float
+    next_retry_at: float
+    quarantined: bool
+    last_error: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class PhotoSnapshotItem:
+    """Six-field fast PhotosDB snapshot record."""
+
+    uuid: str
+    original_filename: str
+    date: str
+    albums: tuple[str, ...] = ()
+    keywords: tuple[str, ...] = ()
+    favorite: bool = False
+    mod_ts: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify_dict(asdict(self))
+
+
+@dataclass(frozen=True)
+class WritebackOperation:
+    """Collapsed, deterministic write-back instruction for one Apple UUID."""
+
+    uuid: str
+    op_hash: str
+    albums_to_add: tuple[str, ...] = ()
+    albums_to_remove: tuple[str, ...] = ()
+    album_ids_to_remove: Mapping[str, str] = field(default_factory=dict)
+    keywords_to_add: tuple[str, ...] = ()
+    favorite: bool | None = None
+    source_assets: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "album_ids_to_remove", MappingProxyType(dict(self.album_ids_to_remove))
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "uuid": self.uuid,
+            "op_hash": self.op_hash,
+            "albums_to_add": list(self.albums_to_add),
+            "albums_to_remove": list(self.albums_to_remove),
+            "album_ids_to_remove": dict(self.album_ids_to_remove),
+            "keywords_to_add": list(self.keywords_to_add),
+            "favorite": self.favorite,
+            "source_assets": list(self.source_assets),
+        }
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    """Append-only provenance entry in `bridge_writes.jsonl`."""
+
+    uuid: str
+    op_hash: str
+    status: str
+    timestamp: float
+    albums_added: tuple[str, ...] = ()
+    album_ids: dict[str, str] = field(default_factory=dict)
+    keywords_added: tuple[str, ...] = ()
+    favorite: bool | None = None
+    watermark: float = 0.0
+    missed_cycles: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify_dict(asdict(self))
+
+
+@dataclass(frozen=True)
+class TombstoneRecord:
+    """User-confirmed removal preventing Immich from re-adding deleted metadata."""
+
+    uuid: str
+    field: str
+    value: str
+    recorded_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class SpoolRunResult:
+    """Outcome summary from Phase 1 local spool export."""
+
+    status: str
+    attempts: int = 0
+    quarantined_uuids: tuple[str, ...] = ()
+    skipped_count: int = 0
+    problem_count: int = 0
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify_dict(asdict(self))
+
+
+@dataclass(frozen=True)
+class TransferRunResult:
+    """Outcome summary from Phase 2 NAS transfer & pruning."""
+
+    status: str
+    files_transferred: int = 0
+    files_pruned: int = 0
+    files_kept_changed: int = 0
+    synced_uuids_updated: int = 0
+    db_backup_status: str = "skipped"
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify_dict(asdict(self))
+
+
+@dataclass(frozen=True)
+class BridgeRunResult:
+    """Outcome summary from Phase 3 metadata reconciliation & write-back."""
+
+    status: str
+    ops_planned: int = 0
+    ops_applied: int = 0
+    ops_missing: int = 0
+    albums_removed: int = 0
+    tombstones_added: int = 0
+    snapshot_refreshed: bool = False
+    warnings: tuple[str, ...] = ()
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify_dict(asdict(self))
+
+
+@dataclass(frozen=True)
+class HealthLayerStatus:
+    """Status row for one of the four observability layers."""
+
+    layer: str
+    status: str
+    summary: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify_dict(asdict(self))
+
+
+@dataclass(frozen=True)
+class HealthReport:
+    """Aggregated four-layer status and diagnostic output."""
+
+    overall: str
+    generated_at: float
+    layers: tuple[HealthLayerStatus, ...]
+    checks: dict[str, Any] = field(default_factory=dict)
+    sandbox: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify_dict(asdict(self))
+
+
+def _jsonify_dict(value: dict[str, Any]) -> dict[str, Any]:
+    return {str(k): _jsonify(v) for k, v in value.items()}
+
+
+def _jsonify(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, tuple):
+        return [_jsonify(item) for item in value]
+    if isinstance(value, list):
+        return [_jsonify(item) for item in value]
+    if isinstance(value, Mapping):
+        return _jsonify_dict(dict(value))
+    return value

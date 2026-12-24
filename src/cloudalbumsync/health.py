@@ -1,0 +1,202 @@
+"""Four-layer health evaluation, redacted diagnostics, SwiftBar, and static HTML dashboard."""
+
+from __future__ import annotations
+
+import html
+import shutil
+import time
+from importlib.resources import files
+from pathlib import Path
+from typing import Any
+
+from .canary import check_osxphotos_cli, verify_photos_library_schema
+from .exceptions import CanaryFailedError
+from .ledger import ProvenanceLedger
+from .lock import inspect_lock
+from .models import AppConfig, HealthLayerStatus, HealthReport
+from .sandbox import sandbox_health_report
+from .sanitizers import redact_sensitive_text, swiftbar_safe_text
+from .spool import dir_size_bytes
+from .sync_db import SyncStateStore
+from .transfer import LAST_BACKUP_STAMP
+
+
+def evaluate_health(
+    config: AppConfig | None = None,
+    *,
+    sandbox: bool = False,
+    now_ts: float | None = None,
+) -> HealthReport:
+    """Evaluate all four CloudAlbumSync observability layers."""
+    now = time.time() if now_ts is None else now_ts
+    if sandbox or config is None:
+        return sandbox_health_report(now)
+
+    store = SyncStateStore(config.state_dir, read_only=True)
+    ledger = ProvenanceLedger(
+        config.state_dir,
+        managed_album_prefixes=config.photos.managed_album_prefixes,
+        managed_keyword_prefixes=config.photos.managed_keyword_prefixes,
+        protected_albums=config.photos.protected_albums,
+        create=False,
+    )
+    lock_info = inspect_lock(config.state_dir)
+    summary = store.summary()
+
+    spool_gb = dir_size_bytes(config.spool.dir) / (1024**3)
+    usage_target = (
+        config.spool.dir
+        if config.spool.dir.exists()
+        else next((p for p in config.spool.dir.parents if p.exists()), Path("/"))
+    )
+    free_gb = shutil.disk_usage(usage_target).free / (1024**3)
+    spool_status = (
+        "warn"
+        if (
+            free_gb < config.spool.free_min_gb
+            or spool_gb >= config.spool.max_gb
+            or summary["quarantined_count"] > 0
+        )
+        else "ok"
+    )
+
+    backup_stamp = config.state_dir / LAST_BACKUP_STAMP
+    backup_age_days: float | None = None
+    if backup_stamp.exists():
+        try:
+            backup_age_days = (now - float(backup_stamp.read_text().strip())) / 86400
+        except ValueError:
+            backup_age_days = 36500.0  # unreadable stamp: report as stale, keep JSON finite
+    transfer_status = (
+        "ok"
+        if (
+            (backup_age_days is None and summary["synced_count"] == 0)
+            or (
+                backup_age_days is not None
+                and backup_age_days < config.nas.db_backup_interval_days * 2
+            )
+        )
+        else "warn"
+    )
+
+    entries = ledger.read_entries()
+    quarantined_ops = sum(1 for e in entries if e.status == "quarantined_unwritable")
+    bridge_status = "warn" if quarantined_ops > 0 else "ok"
+
+    freshness_status = "warn" if lock_info.get("stale") or lock_info.get("long_running") else "ok"
+
+    layers = (
+        HealthLayerStatus(
+            layer="spool",
+            status=spool_status,
+            summary=f"Spool {spool_gb:.1f}/{config.spool.max_gb:.1f} GiB, free {free_gb:.1f} GiB, "
+            f"{summary['problem_count']} problem ({summary['quarantined_count']} quarantined)",
+            details={"spool_gb": round(spool_gb, 2), "free_gb": round(free_gb, 2), **summary},
+        ),
+        HealthLayerStatus(
+            layer="transfer",
+            status=transfer_status,
+            summary=(
+                f"{summary['synced_count']} synced UUIDs; "
+                f"DR backup age={_fmt_days(backup_age_days)}"
+            ),
+            details={
+                "synced_count": summary["synced_count"],
+                "db_backup_age_days": backup_age_days,
+            },
+        ),
+        HealthLayerStatus(
+            layer="bridge",
+            status=bridge_status,
+            summary=(
+                f"mode={config.immich.mode}; {len(entries)} ledger rows; "
+                f"{quarantined_ops} quarantined ops"
+            ),
+            details={
+                "mode": config.immich.mode,
+                "ledger_entries": len(entries),
+                "quarantined_ops": quarantined_ops,
+            },
+        ),
+        HealthLayerStatus(
+            layer="freshness",
+            status=freshness_status,
+            summary=(
+                f"lock_held={lock_info['held']} stale={lock_info['stale']} "
+                f"long_running={lock_info['long_running']}"
+            ),
+            details=lock_info,
+        ),
+    )
+    overall = "warn" if any(layer.status != "ok" for layer in layers) else "ok"
+    return HealthReport(
+        overall=overall, generated_at=now, layers=layers, checks={"lock": lock_info}
+    )
+
+
+def _fmt_days(days: float | None) -> str:
+    return "never" if days is None else f"{days:.1f}d"
+
+
+def run_doctor(config: AppConfig, *, redact: bool = False) -> dict[str, Any]:
+    """Run local diagnostic checks and optionally scrub identifiers/secrets/UUIDs."""
+    report = evaluate_health(config).to_dict()
+    checks: dict[str, Any] = {}
+    try:
+        checks["osxphotos_version"] = check_osxphotos_cli()
+    except CanaryFailedError as exc:
+        checks["osxphotos_version"] = f"ERROR: {exc}"
+    try:
+        meta = verify_photos_library_schema(config.photos.library_path)
+        checks["photos_sqlite"] = f"ok (assets={meta['asset_count']})"
+    except CanaryFailedError as exc:
+        checks["photos_sqlite"] = f"ERROR: {exc}"
+    existing = report.get("checks")
+    report["checks"] = {**(existing if isinstance(existing, dict) else {}), **checks}
+    if redact:
+        return dict(_redact_obj(report))
+    return report
+
+
+def _redact_obj(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact_sensitive_text(value)
+    if isinstance(value, list):
+        return [_redact_obj(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _redact_obj(v) for k, v in value.items()}
+    return value
+
+
+def render_swiftbar(report: HealthReport) -> str:
+    """Render SwiftBar menu output with `|` and control characters neutralized."""
+    badge = "CAS OK" if report.overall == "ok" else "CAS !"
+    lines = [badge, "---"]
+    for layer in report.layers:
+        icon = "OK" if layer.status == "ok" else "WARN"
+        summary = swiftbar_safe_text(layer.summary)
+        lines.append(f"[{icon}] {swiftbar_safe_text(layer.layer.title())}: {summary}")
+    return "\n".join(lines) + "\n"
+
+
+def render_dashboard_html(report: HealthReport) -> str:
+    """Render a static CSP-protected HTML dashboard with full escaping and zero inline JS."""
+    template = (
+        files("cloudalbumsync.templates").joinpath("dashboard.html").read_text(encoding="utf-8")
+    )
+    rows = []
+    for layer in report.layers:
+        status_cls = "ok" if layer.status == "ok" else "warn"
+        rows.append(
+            f'<tr class="{status_cls}">'
+            f"<td>{html.escape(layer.layer.title(), quote=True)}</td>"
+            f"<td>{html.escape(layer.status.upper(), quote=True)}</td>"
+            f"<td>{html.escape(layer.summary, quote=True)}</td>"
+            "</tr>"
+        )
+    return (
+        template.replace("{{OVERALL}}", html.escape(report.overall.upper(), quote=True))
+        .replace("{{OVERALL_CLASS}}", "ok" if report.overall == "ok" else "warn")
+        .replace("{{MODE_LABEL}}", "SANDBOX DEMO" if report.sandbox else "LIVE STATUS")
+        .replace("{{ROWS}}", "\n".join(rows))
+    )

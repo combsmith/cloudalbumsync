@@ -1,0 +1,552 @@
+"""Phase 2 NAS transfer using macOS openrsync flags, skip-list-before-prune, and TOCTOU safety."""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import os
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from ._safe_io import (
+    PinnedDir,
+    resolve_trusted_binary,
+    sqlite_ro_uri,
+    validate_remote_posix_path,
+    validate_ssh_host,
+    validate_ssh_user,
+)
+from .exceptions import (
+    RemoteLibraryMismatchError,
+    SkipListAbortError,
+    TransferError,
+    UnsafePathError,
+)
+from .models import AppConfig, FileStatStamp, SyncedAssetRecord, TransferRunResult
+from .sync_db import (
+    SyncStateStore,
+    is_valid_uuid,
+    load_current_signatures,
+    load_export_signatures,
+    save_export_signatures,
+)
+
+MARKER_FILENAME = ".cas-library.json"
+LAST_BACKUP_STAMP = ".last_db_backup"
+RSYNC_EXCLUDES: tuple[str, ...] = (
+    "--exclude=.DS_Store",
+    "--exclude=._*",
+    "--exclude=.osxphotos_export.db*",
+    "--exclude=.*.tmp",
+)
+
+
+def _ssh_options(port: int) -> list[str]:
+    return [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-p",
+        str(port),
+    ]
+
+
+def build_ssh_cmd(config: AppConfig, remote_argv: list[str]) -> list[str]:
+    """Build a hardened SSH command without shell interpolation of operands."""
+    ssh_bin = resolve_trusted_binary("ssh")
+    user = validate_ssh_user(config.nas.user)
+    host = validate_ssh_host(config.nas.host)
+    remote_cmd = " ".join(shlex.quote(arg) for arg in remote_argv)
+    return [ssh_bin, *_ssh_options(config.nas.port), "--", f"{user}@{host}", remote_cmd]
+
+
+def build_rsync_cmd(
+    config: AppConfig,
+    src_dir: Path,
+    remote_dest: str,
+    *,
+    whole_file: bool = False,
+) -> list[str]:
+    """Build an openrsync-compatible command (no GNU `--info` or `--no-perms` flags)."""
+    rsync_bin = resolve_trusted_binary("rsync")
+    ssh_bin = resolve_trusted_binary("ssh")
+    user = validate_ssh_user(config.nas.user)
+    host = validate_ssh_host(config.nas.host)
+    dest_path = validate_remote_posix_path(remote_dest)
+    rsh = " ".join(shlex.quote(tok) for tok in [ssh_bin, *_ssh_options(config.nas.port)])
+    flags = (
+        ["-a", "--whole-file"] if whole_file else ["-a", "--stats", "--partial", *RSYNC_EXCLUDES]
+    )
+    src = f"{src_dir}/" if src_dir.is_dir() else str(src_dir)
+    cmd = [rsync_bin, *flags, "-e", rsh, "--", src, f"{user}@{host}:{dest_path}"]
+    if whole_file and sys.platform == "darwin":
+        try:
+            return [resolve_trusted_binary("caffeinate"), "-i", *cmd]
+        except UnsafePathError:
+            pass
+    return cmd
+
+
+def _rsync_excluded(name: str) -> bool:
+    """True when rsync skips this basename, so it must never enter the prune manifest."""
+    return any(fnmatch.fnmatchcase(name, ex.removeprefix("--exclude=")) for ex in RSYNC_EXCLUDES)
+
+
+def capture_spool_manifest(spool_dir: Path) -> dict[str, FileStatStamp]:
+    """Snapshot transferable spool files before rsync for TOCTOU-safe post-transfer pruning."""
+    manifest: dict[str, FileStatStamp] = {}
+    if not spool_dir.exists():
+        return manifest
+    for root, dirs, files in os.walk(spool_dir, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for name in sorted(files):
+            if _rsync_excluded(name):
+                continue
+            full = Path(root) / name
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            rel = full.relative_to(spool_dir).as_posix()
+            manifest[rel] = FileStatStamp(
+                relpath=rel,
+                st_ino=st.st_ino,
+                st_size=st.st_size,
+                st_mtime_ns=st.st_mtime_ns,
+            )
+    return manifest
+
+
+def verify_remote_library_marker(
+    config: AppConfig,
+    library_uuid: str,
+    *,
+    dry_run: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Confirm the remote NAS destination belongs to this Photos library UUID."""
+    remote_dir = validate_remote_posix_path(config.nas.remote_path)
+    marker_path = validate_remote_posix_path(f"{remote_dir.rstrip('/')}/{MARKER_FILENAME}")
+    check_cmd = build_ssh_cmd(config, ["test", "-d", remote_dir])
+    res = runner(
+        check_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False
+    )
+    if res.returncode != 0:
+        raise TransferError(f"Remote NAS path unavailable or SSH failed: {remote_dir}")
+
+    cat_cmd = build_ssh_cmd(config, ["cat", marker_path])
+    cat_res = runner(
+        cat_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False
+    )
+    if cat_res.returncode == 0 and cat_res.stdout.strip():
+        try:
+            payload = json.loads(cat_res.stdout)
+        except json.JSONDecodeError as exc:
+            raise RemoteLibraryMismatchError(
+                f"Corrupt remote marker {MARKER_FILENAME}: {exc}"
+            ) from exc
+        remote_uuid = payload.get("library_uuid") if isinstance(payload, dict) else None
+        if not isinstance(remote_uuid, str) or not remote_uuid.strip():
+            raise RemoteLibraryMismatchError(
+                f"Remote marker {MARKER_FILENAME} does not identify a library."
+            )
+        if remote_uuid != library_uuid:
+            raise RemoteLibraryMismatchError(
+                f"Remote NAS directory belongs to library {remote_uuid}, not {library_uuid}. "
+                "Configure a dedicated remote_path per macOS Photos library."
+            )
+        return
+
+    stderr = (cat_res.stderr or "").strip()
+    if cat_res.returncode != 0 and stderr and "no such file" not in stderr.lower():
+        raise TransferError(
+            f"Cannot read remote marker {MARKER_FILENAME} (exit={cat_res.returncode}); "
+            "refusing to overwrite it"
+        )
+    if cat_res.returncode not in (0, 1):
+        raise TransferError(
+            f"Cannot read remote marker {MARKER_FILENAME} (exit={cat_res.returncode}); "
+            "refusing to overwrite it"
+        )
+
+    if dry_run:
+        return
+    marker_json = json.dumps({"library_uuid": library_uuid, "created_at": time.time()})
+    write_cmd = build_ssh_cmd(config, ["tee", marker_path])
+    wres = runner(
+        write_cmd,
+        input=marker_json + "\n",
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if wres.returncode != 0:
+        raise TransferError(f"Failed to initialize remote marker {MARKER_FILENAME}")
+
+
+def _resolve_bound_signature(
+    uid: str,
+    relpaths: set[str],
+    *,
+    pre_manifest: dict[str, FileStatStamp],
+    export_signatures: dict[str, dict[str, Any]],
+) -> tuple[float, str]:
+    bound: tuple[float, str] | None = None
+    for rel in relpaths:
+        stamp = pre_manifest.get(rel)
+        entry = export_signatures.get(rel)
+        if stamp is None or entry is None:
+            return -1.0, ""
+        if (
+            str(entry.get("uuid", "")).upper() != uid
+            or entry.get("st_ino") != stamp.st_ino
+            or entry.get("st_size") != stamp.st_size
+            or entry.get("st_mtime_ns") != stamp.st_mtime_ns
+        ):
+            return -1.0, ""
+        sig = str(entry.get("metadata_sig", ""))
+        if not sig:
+            return -1.0, ""
+        try:
+            mod_ts = float(entry.get("apple_mod_ts", -1.0))
+        except (TypeError, ValueError):
+            return -1.0, ""
+        if mod_ts < 0.0:
+            return -1.0, ""
+        candidate = (mod_ts, sig)
+        if bound is None:
+            bound = candidate
+        elif bound != candidate:
+            return -1.0, ""
+    return bound if bound is not None else (-1.0, "")
+
+
+def load_completed_export_records(
+    export_db_path: Path,
+    spool_dir: Path,
+    transferred_relpaths: set[str],
+    current_signatures: dict[str, tuple[float, str]] | None = None,
+    *,
+    pre_manifest: dict[str, FileStatStamp] | None = None,
+    export_signatures: dict[str, dict[str, Any]] | None = None,
+) -> list[SyncedAssetRecord]:
+    """Read `export.db` read-only and return records only when every component is accounted for."""
+    if not export_db_path.exists():
+        raise SkipListAbortError(f"export.db missing at {export_db_path}; aborting spool prune")
+    try:
+        conn = sqlite3.connect(sqlite_ro_uri(export_db_path), uri=True, timeout=10.0)
+        conn.execute("PRAGMA query_only = ON;")
+        try:
+            rows = conn.execute("SELECT uuid, filepath FROM export_data").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise SkipListAbortError(f"Failed reading export.db ({exc}); aborting spool prune") from exc
+
+    if not rows:
+        raise SkipListAbortError("export.db returned zero rows; aborting spool prune")
+
+    grouped: dict[str, set[str]] = {}
+    spool_resolved = spool_dir.resolve()
+    for raw_uuid, raw_path in rows:
+        uid = str(raw_uuid).strip().upper()
+        if not is_valid_uuid(uid):
+            continue
+        rel = _normalize_export_relpath(str(raw_path), spool_resolved)
+        if rel is None:
+            continue
+        grouped.setdefault(uid, set()).add(rel)
+
+    now = time.time()
+    records: list[SyncedAssetRecord] = []
+    for uid, relpaths in grouped.items():
+        if not relpaths.issubset(transferred_relpaths):
+            continue
+        if export_signatures is not None and pre_manifest is not None:
+            mod_ts, sig = _resolve_bound_signature(
+                uid,
+                relpaths,
+                pre_manifest=pre_manifest,
+                export_signatures=export_signatures,
+            )
+        else:
+            mod_ts, sig = (current_signatures or {}).get(uid, (0.0, ""))
+        records.append(
+            SyncedAssetRecord(
+                uuid=uid,
+                apple_mod_ts=mod_ts,
+                metadata_sig=sig,
+                exported_relpaths=tuple(sorted(relpaths)),
+                synced_at=now,
+            )
+        )
+    return records
+
+
+def _normalize_export_relpath(raw_path: str, spool_resolved: Path) -> str | None:
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        try:
+            return candidate.resolve().relative_to(spool_resolved).as_posix()
+        except ValueError:
+            return None
+    posix = candidate.as_posix()
+    while posix.startswith("./"):
+        posix = posix[2:]
+    return posix
+
+
+def changed_since_manifest(spool_dir: Path, pre_manifest: dict[str, FileStatStamp]) -> set[str]:
+    """Return relpaths whose stat no longer matches the pre-rsync stamp (modified mid-transfer)."""
+    changed: set[str] = set()
+    for relpath, stamp in pre_manifest.items():
+        try:
+            st = os.lstat(spool_dir / relpath)
+        except OSError:
+            continue
+        if (st.st_ino, st.st_size, st.st_mtime_ns) != (
+            stamp.st_ino,
+            stamp.st_size,
+            stamp.st_mtime_ns,
+        ):
+            changed.add(relpath)
+    return changed
+
+
+def _stamp_matcher(stamp: FileStatStamp) -> Callable[[os.stat_result], bool]:
+    def _match(st: os.stat_result) -> bool:
+        return (st.st_ino, st.st_size, st.st_mtime_ns) == (
+            stamp.st_ino,
+            stamp.st_size,
+            stamp.st_mtime_ns,
+        )
+
+    return _match
+
+
+def _prune_verified_spool_files(
+    spool_dir: Path, pre_manifest: dict[str, FileStatStamp]
+) -> tuple[set[str], int]:
+    """Unlink verified files through O_NOFOLLOW-pinned directory descriptors."""
+    pruned: set[str] = set()
+    kept_changed = 0
+    spool_resolved = spool_dir.resolve()
+    if not spool_resolved.exists():
+        return pruned, kept_changed
+    with PinnedDir(spool_resolved) as root_pinned:
+        for relpath, stamp in pre_manifest.items():
+            parts = PurePosixPath(relpath).parts
+            if not parts or any(p in ("", ".", "..", "/") for p in parts):
+                kept_changed += 1
+                continue
+            handles: list[PinnedDir] = []
+            try:
+                cur = root_pinned
+                for part in parts[:-1]:
+                    nxt = cur.subdir(part, create=False)
+                    handles.append(nxt)
+                    cur = nxt
+                filename = parts[-1]
+                if cur.lstat(filename) is None:
+                    continue
+                if not cur.unlink_if_matches(filename, _stamp_matcher(stamp)):
+                    kept_changed += 1
+                    continue
+                pruned.add(relpath)
+            except (UnsafePathError, FileNotFoundError, OSError):
+                kept_changed += 1
+            finally:
+                for handle in reversed(handles):
+                    handle.close()
+    _remove_empty_dirs(spool_resolved)
+    return pruned, kept_changed
+
+
+def prune_verified_spool_files(
+    spool_dir: Path, pre_manifest: dict[str, FileStatStamp]
+) -> tuple[int, int]:
+    """Unlink only files whose current lstat still matches `(st_ino, st_size, st_mtime_ns)`."""
+    pruned, kept_changed = _prune_verified_spool_files(spool_dir, pre_manifest)
+    return len(pruned), kept_changed
+
+
+def _remove_empty_dirs(root_dir: Path) -> None:
+    if not root_dir.exists():
+        return
+    for current, _dirs, _files in os.walk(root_dir, topdown=False, followlinks=False):
+        path = Path(current)
+        if path == root_dir or os.path.islink(path):
+            continue
+        try:
+            with PinnedDir(path.parent) as parent_pinned:
+                parent_pinned.rmdir(path.name)
+        except (OSError, UnsafePathError):
+            continue
+
+
+def maybe_backup_export_db(
+    config: AppConfig,
+    library_uuid: str,
+    *,
+    now_ts: float | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> str:
+    """Create a consistent sqlite3 backup snapshot and rsync `--whole-file` after pruning."""
+    export_db = config.state_dir / "export.db"
+    if not export_db.exists():
+        return "skipped_no_db"
+    now = time.time() if now_ts is None else now_ts
+    stamp_path = config.state_dir / LAST_BACKUP_STAMP
+    if stamp_path.exists():
+        try:
+            last_ts = float(stamp_path.read_text(encoding="utf-8").strip())
+            if now - last_ts < config.nas.db_backup_interval_days * 86400:
+                return "skipped_fresh"
+        except ValueError:
+            pass
+
+    db_size = export_db.stat().st_size
+    free_bytes = shutil.disk_usage(config.state_dir).free
+    required_free = max(2 * db_size, config.nas.min_free_backup_bytes)
+    if free_bytes < required_free:
+        return "deferred_low_disk"
+
+    remote_dr_dir = validate_remote_posix_path(
+        f"{config.nas.remote_path.rstrip('/')}/.cas-dr/{library_uuid}"
+    )
+    remote_dr_file = validate_remote_posix_path(f"{remote_dr_dir}/export.db")
+    tmp_dir = Path(tempfile.mkdtemp(prefix="cas-db-bak-", dir=str(config.state_dir)))
+    os.chmod(tmp_dir, 0o700)
+    snapshot = tmp_dir / "export.db"
+    try:
+        src = sqlite3.connect(sqlite_ro_uri(export_db), uri=True, timeout=15.0)
+        dst = sqlite3.connect(snapshot)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+
+        mkdir_cmd = build_ssh_cmd(config, ["mkdir", "-p", remote_dr_dir])
+        runner(
+            mkdir_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        rsync_cmd = build_rsync_cmd(config, snapshot, remote_dr_file, whole_file=True)
+        for attempt in range(1, config.nas.db_backup_retries + 1):
+            try:
+                res = runner(
+                    rsync_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=config.nas.transfer_timeout_seconds,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                res = None
+            if res is not None and res.returncode == 0:
+                with PinnedDir(config.state_dir) as pinned:
+                    pinned.write_atomic(LAST_BACKUP_STAMP, f"{now:.3f}\n", mode=0o600)
+                return "ok"
+            if attempt < config.nas.db_backup_retries:
+                sleeper(config.nas.db_backup_retry_delay_seconds)
+        return "failed_retries"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def run_transfer(
+    config: AppConfig,
+    store: SyncStateStore,
+    *,
+    library_uuid: str,
+    dry_run: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> TransferRunResult:
+    """Execute Phase 2 transfer enforcing skip-list-before-prune and TOCTOU-safe cleanup."""
+    verify_remote_library_marker(config, library_uuid, dry_run=dry_run, runner=runner)
+    pre_manifest = capture_spool_manifest(config.spool.dir)
+    if not pre_manifest:
+        bak_status = (
+            "dry_run"
+            if dry_run
+            else maybe_backup_export_db(config, library_uuid, runner=runner, sleeper=sleeper)
+        )
+        return TransferRunResult(status="empty_spool", db_backup_status=bak_status)
+
+    if dry_run:
+        return TransferRunResult(status="dry_run", files_transferred=len(pre_manifest))
+
+    rsync_cmd = build_rsync_cmd(config, config.spool.dir, config.nas.remote_path.rstrip("/") + "/")
+    res = runner(
+        rsync_cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=config.nas.transfer_timeout_seconds,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise TransferError(
+            f"rsync failed (exit={res.returncode}): {(res.stderr or res.stdout).strip()[:400]}"
+        )
+
+    export_db = config.state_dir / "export.db"
+    signatures = load_current_signatures(config.state_dir)
+    export_sigs = load_export_signatures(config.state_dir)
+    records = load_completed_export_records(
+        export_db,
+        config.spool.dir,
+        set(pre_manifest.keys()),
+        signatures,
+        pre_manifest=pre_manifest,
+        export_signatures=export_sigs,
+    )
+    changed = changed_since_manifest(config.spool.dir, pre_manifest)
+    pre_prune_changed = len(changed)
+    records = [r for r in records if not changed.intersection(r.exported_relpaths)]
+    prior_count = store.synced_count()
+    updated = store.upsert_synced_assets(records)
+    store.write_skip_and_problem_files(current_signatures=signatures, min_floor=prior_count)
+
+    # Only prune files accounted for by a completed export record; the rest wait for a later run.
+    accounted = {rel for rec in records for rel in rec.exported_relpaths}
+    prune_manifest = {rel: st for rel, st in pre_manifest.items() if rel in accounted}
+    pruned_rels, kept_changed = _prune_verified_spool_files(config.spool.dir, prune_manifest)
+    if pruned_rels and export_sigs:
+        remaining = {rel: ent for rel, ent in export_sigs.items() if rel not in pruned_rels}
+        save_export_signatures(config.state_dir, remaining)
+    bak_status = maybe_backup_export_db(config, library_uuid, runner=runner, sleeper=sleeper)
+    return TransferRunResult(
+        status="ok",
+        files_transferred=len(pre_manifest),
+        files_pruned=len(pruned_rels),
+        files_kept_changed=pre_prune_changed + kept_changed,
+        synced_uuids_updated=updated,
+        db_backup_status=bak_status,
+    )

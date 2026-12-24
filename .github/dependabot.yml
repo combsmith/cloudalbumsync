@@ -1,26 +1,36 @@
-# Dependabot configuration for frontend (npm) repositories
+# Dependabot configuration for Python backend repositories
 # Copy to .github/dependabot.yml and adjust directory paths as needed
 #
-# npm uses open-pull-requests-limit: 0 to suppress version update PRs.
+# pip uses open-pull-requests-limit: 0 to suppress version update PRs.
 # Dependabot security updates bypass this limit, so security PRs still open.
 version: 2
 updates:
-  # GitHub Actions — version updates (SHA-pinned; CI catches breaking changes)
+  # pip — security updates only (limit 0 suppresses version updates)
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    labels:
+      - "security"
+      - "dependencies"
+
+  # pip hash-locked manifests under /requirements
+  - package-ecosystem: "pip"
+    directory: "/requirements"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    labels:
+      - "security"
+      - "dependencies"
+
+  # GitHub Actions — version updates (keep actions current)
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
-    labels:
-      - "security"
-      - "dependencies"
-
-  # npm — security updates only (limit 0 suppresses version updates)
-  - package-ecosystem: "npm"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-    open-pull-requests-limit: 0
     labels:
       - "security"
       - "dependencies"

@@ -1,49 +1,120 @@
-# repo-template
+# CloudAlbumSync — macOS Photos Library to NAS & Immich Sync
 
-Org baseline scaffold for new `combsmith` repositories. Click **Use this
-template** to create a repo pre-wired with the standard workflow stubs and
-baseline files, then hand the new repo to an agent with:
+**CloudAlbumSync** (`cloudalbumsync` / `cas`) syncs a local macOS Photos library — including libraries synced via the iCloud service — to a NAS and self-hosted [Immich](https://immich.app/) External Library using a two-phase local APFS travel spool, `openrsync`-compatible transfers, and provenance-ledgered metadata write-back.
 
-> Follow `BOOTSTRAP.md` to bootstrap this repo. Stack: `<frontend | backend-go |
-> backend-python | backend-rust | fullstack | infra-terraform | none>`.
-> Description: `<one sentence>`. Project context: `<3–5 sentences>`.
+> [!NOTE]
+> Unreleased preview / waitlist: [cloudalbumsync.combsmith.com](https://cloudalbumsync.combsmith.com/).
 
-**[BOOTSTRAP.md](./BOOTSTRAP.md)** is the agent-executable runbook: the inputs
-to collect, what to do with every shipped file (keep / customize / delete), the
-verification checks, and the short list of org-admin steps a human finishes.
+## Architecture
 
-## What you get on day 0
+```text
+  macOS Photos Library (Photos.sqlite, read-only WAL canary)
+          │
+          ▼
+  ┌────────────────────────────────────────────────────────┐
+  │ Phase 1: Local APFS Spool (spool.py + osxphotos)       │
+  │  • Disk circuit-breaker (free_min_gb / max_gb)         │
+  │  • Collision-proof {original_name}_{uuid8} filenames   │
+  │  • Signature-aware dynamic skip_uuids.txt              │
+  │  • Adaptive stall watchdog + offline pause             │
+  └──────────────────────────┬─────────────────────────────┘
+                             ▼
+  ┌────────────────────────────────────────────────────────┐
+  │ Phase 2: NAS Transfer (transfer.py + openrsync/SSH)    │
+  │  • BatchMode + StrictHostKeyChecking + .cas-library.json │
+  │  • Skip-list-before-prune invariant + pre-manifest     │
+  │  • Post-prune sqlite3.backup() DR snapshot             │
+  └──────────────────────────┬─────────────────────────────┘
+                             ▼
+  ┌────────────────────────────────────────────────────────┐
+  │ Phase 3: Metadata Bridge (immich.py / reconciler.py)   │
+  │  • immich_api (default, NFC path index) or jsonl_queue │
+  │  • Two-phase WAL-lag confirmation + tombstones.json    │
+  │  • JXA argv batch applier + PhotoKit removal helper    │
+  └──────────────────────────┬─────────────────────────────┘
+                             ▼
+  Observability: `cas status`, `cas doctor --redact`,
+                 SwiftBar, static CSP HTML, stdio MCP
+```
 
-| Area | Shipped | Status in a new repo |
-|---|---|---|
-| Thin-caller workflow stubs (dev-lead, pr-auto-review, pr-review-mention, persona-mention, dependabot-automerge/rebase, dependency-audit, agent-shield, auto-rebase, add-to-project, initiative-driver, feature-ideation) | `.github/workflows/` | Working as-is; `feature-ideation.yml` needs its `project_context` set |
-| CI (`build-and-test`, `Secret scan (gitleaks)`, `coverage`) and SonarCloud | `ci.yml`, `sonarcloud.yml` | Green out of the box; replace the shell steps with your stack's |
-| Copilot cloud-agent setup | `copilot-setup-steps.yml` | Uncomment your stack block |
-| Dependabot | `.github/dependabot.yml` | `frontend` stack by default; swap for yours |
-| Baseline files | `CODEOWNERS`, `AGENTS.md`, `CLAUDE.md`, `LICENSE`, `.gitignore` (secrets baseline), `.gitleaks.toml`, `sonar-project.properties`, `copilot-instructions.md` | Docs need the project's name; the Sonar key is derived from the repo by `sonarcloud.yml` |
-| Repo settings, rulesets, labels, GHAS | not files | Applied by `bootstrap-new-repo.sh` in `combsmith/.github` (org admin) |
-| Initiatives board (`add-to-project`) | stub only | Red until an org admin both grants the repo the `INITIATIVES_APP_*` org secrets (selected visibility) and adds it to the `combsmith-planner` app installation |
+## Quick Start
 
-The workflow stubs and baseline files here are a distribution artifact of the org
-standards in [`combsmith/.github`](https://github.com/combsmith/.github)
-(`standards/`) and are regenerated from it — edit the standards, not this copy.
-`tests/` holds bats guards for the template's own `ci.yml` and `sonarcloud.yml`,
-its `.gitignore` baseline, ruleset copy and Dependabot config; stub conformance
-is enforced centrally. They are template-only and are removed during bootstrap.
+1. Install Python `>= 3.11` and the external `osxphotos` CLI:
 
----
+   ```bash
+   pipx install osxphotos
+   pip install "cloudalbumsync[mcp]"
+   # Or, from a local source checkout prior to the 0.1.0 release:
+   pip install -e ".[mcp]"
+   ```
 
-## 💼 Commercial Support & Enterprise Services
+2. Create a mode `0600` starter configuration:
 
-This project is open source and free for the community. For enterprise deployments, proprietary integration, and priority service, commercial support and custom engineering are provided through [CombSmith LLC](https://combsmith.com):
+   ```bash
+   cas init
+   chmod 600 ~/.config/cloudalbumsync/config.yaml
+   ```
 
-- **Standard SLA & Priority Support:** $199/month per organization
-  - Guaranteed 24-hour issue triage
-  - Dedicated private communications channel
-  - Upstream bug-fix and security patch prioritization
-- **Custom MCP Development & Architecture Advisory:** $250/hour
-  - Custom tool, prompt, and resource connector implementation
-  - Security audit and containerized deployment assistance
-  - Tailored agentic workflow integration
+3. Configure your Immich API key via environment variable (`CLOUDALBUMSYNC_IMMICH_API_KEY`), `~/.config/cloudalbumsync/secrets.env` (mode `0600`), or macOS Keychain (`security add-generic-password -s cloudalbumsync -a immich -w`). For unattended `launchd` jobs, prefer the `0600` secrets file so locked keychains never stall background runs.
 
-For commercial invoicing, custom service agreements, or enterprise purchase orders, contact **support@combsmith.com** or visit [combsmith.com](https://combsmith.com).
+4. Mount your NAS export directory inside Immich **read-only (`:ro`)** as an External Library so Immich never mutates exported media or `.xmp` sidecars, then set `immich.external_root` to that container path.
+
+5. Verify health and try the zero-config sandbox demo:
+
+   ```bash
+   cas status --sandbox
+   ```
+
+   After configuring a real Photos library, NAS, and Immich:
+
+   ```bash
+   cas doctor --redact
+   cas sync --dry-run
+   ```
+
+## CLI Commands
+
+| Command | Purpose |
+| --- | --- |
+| `cas init` | Write starter `~/.config/cloudalbumsync/config.yaml` (mode `0600`) |
+| `cas sync [--dry-run]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
+| `cas export [--dry-run]` | Run Phase 1 local APFS spool export only |
+| `cas transfer [--dry-run]` | Run Phase 2 `openrsync` NAS transfer and TOCTOU-safe prune |
+| `cas flush [--dry-run]` | Run one reconnect drain tick and opportune bridge tick (scheduled every 30 minutes by the LaunchAgent) |
+| `cas bridge [--dry-run]` | Run Phase 3 metadata reconciliation and Photos write-back |
+| `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
+| `cas status [--json \| --swiftbar \| --html PATH] [--sandbox]` | Render four-layer health status |
+| `cas doctor [--redact] [--json]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock) |
+| `cas launchd {render,install,uninstall,status}` | Manage `Aqua` LaunchAgents |
+
+## Read-Only MCP Server
+
+Start the `stdio`-only MCP server (no HTTP listener exposed):
+
+```bash
+CLOUDALBUMSYNC_SANDBOX=1 cloudalbumsync-mcp
+```
+
+Exposed read-only tools: `cas_health_status`, `cas_doctor_report`, `cas_spool_summary`, `cas_problem_assets`, and `cas_recent_ledger_entries`. All dynamic strings are sanitized and redacted before returning.
+
+## Privacy & Security
+
+- Secrets, local spool directories, and state databases stay on your machine and are excluded by `.gitignore`.
+- `cas doctor --redact` scrubs API keys, emails, IP addresses, usernames, and UUIDs before sharing logs.
+- Report vulnerabilities via the org-wide [Security Policy](https://github.com/combsmith/.github/blob/main/SECURITY.md).
+
+## Commercial Support
+
+CloudAlbumSync is open source under the MIT license and free for the community. For enterprise deployments, priority SLA support, and custom open-source software integrations, contact **support@combsmith.com** or visit [CombSmith LLC](https://combsmith.com).
+
+## Trademarks & Non-Affiliation
+
+Apple, macOS, Photos, and iCloud are trademarks or service marks of Apple Inc., registered in the U.S. and other countries and regions. CloudAlbumSync is an independent open-source software project by CombSmith LLC and is not affiliated with, endorsed by, or sponsored by Apple Inc.
+
+## Contributing
+
+See the [Contributing Guide](https://github.com/combsmith/.github/blob/main/CONTRIBUTING.md), [Security Policy](https://github.com/combsmith/.github/blob/main/SECURITY.md), and [Architecture Decision Records](docs/adr/README.md).
+
+## License
+
+[MIT](LICENSE) © CombSmith.

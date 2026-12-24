@@ -1,0 +1,32 @@
+---
+name: cloudalbumsync-setup
+description: Guide a macOS user through configuring, verifying, and scheduling CloudAlbumSync (macOS Photos Library to NAS & Immich Sync) safely.
+---
+
+# CloudAlbumSync Onboarding Skill
+
+Walk the user through each gate in order without asking them to paste API keys or private passwords into chat:
+
+1. **Install prerequisites:**
+   - `pipx install osxphotos` (minimum `0.68.0`)
+   - `pip install "cloudalbumsync[mcp]"`
+2. **Initialize config:**
+   - Run `cas init && chmod 600 ~/.config/cloudalbumsync/config.yaml`.
+   - Confirm `spool.dir` and `state_dir` are separate APFS directories.
+   - Keep `spool.filename_template` set to `{original_name}_{uuid|slice(0:8)}`.
+3. **Configure SSH key auth (`BatchMode=yes`):**
+   - Verify the NAS host key is already recorded in `~/.ssh/known_hosts` (`StrictHostKeyChecking=yes` is mandatory).
+   - Each configuration manages one macOS System Photo Library; for a secondary export-only library (with `photos.writeback_enabled: false`), use a separate config file, `state_dir`, `spool.dir`, and `nas.remote_path`. The built-in `cas launchd install` uses fixed agent labels and plist filenames, so it schedules only one configuration (a second install overwrites the first); run secondary libraries manually with `cas --config SECOND sync`.
+4. **Configure Immich `:ro` External Library & credentials:**
+   - Mount the NAS folder read-only (`:ro`) in Immich and set `immich.external_root` to the container mount path.
+   - Have the user create `~/.config/cloudalbumsync/secrets.env` (mode `0600`) containing `CLOUDALBUMSYNC_IMMICH_API_KEY=<key>` for unattended `launchd` runs.
+5. **Grant macOS TCC permissions:**
+   - System Settings → Privacy & Security → Full Disk Access (grant to Terminal / Python wrapper).
+   - System Settings → Privacy & Security → Automation → allow controlling `Photos.app`.
+   - Note: Homebrew Python upgrades can invalidate TCC approvals (`cdhash` change).
+6. **Verify before scheduling:**
+   - Run `cas doctor --redact` and confirm zero errors.
+   - Run `cas sync --dry-run` and review planned counts.
+7. **Schedule LaunchAgents & SwiftBar:**
+   - Run `cas launchd install` (`LimitLoadToSessionType=Aqua`).
+   - Optionally symlink `swiftbar.15m.sh` from the installed package templates into the SwiftBar plugins folder.

@@ -1,0 +1,362 @@
+"""Signature-aware SQLite state database for dynamic skip lists and backoff quarantine."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import math
+import os
+import re
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from ._safe_io import PinnedDir, sqlite_ro_uri
+from .exceptions import SkipListAbortError, UnsafePathError
+from .models import ProblemAssetRecord, SyncedAssetRecord
+
+SYNC_STATE_DB_NAME = "sync_state.db"
+SKIP_UUIDS_FILE = "skip_uuids.txt"
+PROBLEM_UUIDS_FILE = "problem_uuids.txt"
+EXPORT_SIGNATURES_FILE = "export_signatures.json"
+BACKOFF_SECONDS: tuple[int, ...] = (3600, 21600, 86400)  # 1h -> 6h -> 24h -> quarantine
+_UUID_RE = re.compile(
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+)
+
+
+def is_valid_uuid(value: str) -> bool:
+    """Return True if `value` matches canonical hyphenated UUID format."""
+    return bool(_UUID_RE.fullmatch(value.strip()))
+
+
+def asset_signature(original_filename: str, date: str) -> str:
+    """Stable content-relevant signature of an asset's Photos metadata."""
+    raw = json.dumps([original_filename, date], ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def load_current_signatures(state_dir: Path) -> dict[str, tuple[float, str]]:
+    """Read `(mod_ts, signature)` per UUID from the PhotosDB snapshot (empty if unavailable)."""
+    try:
+        with PinnedDir(state_dir) as pinned:
+            raw = json.loads(pinned.read_text(SNAPSHOT_FILE_NAME))
+    except (OSError, ValueError, UnsafePathError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[float, str]] = {}
+    for uid, row in raw.items():
+        if not isinstance(row, dict):
+            continue
+        try:
+            mod_ts = float(row.get("mod_ts", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(mod_ts):
+            continue
+        out[str(uid).upper()] = (
+            mod_ts,
+            asset_signature(str(row.get("original_filename", "")), str(row.get("date", ""))),
+        )
+    return out
+
+
+def load_export_signatures(state_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load export-generation signature bindings keyed by spool-relative file path."""
+    try:
+        with PinnedDir(state_dir) as pinned:
+            raw = json.loads(pinned.read_text(EXPORT_SIGNATURES_FILE))
+    except (OSError, ValueError, UnsafePathError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+
+
+def save_export_signatures(state_dir: Path, mapping: dict[str, dict[str, Any]]) -> None:
+    """Atomically persist export-generation signature bindings inside `state_dir`."""
+    with PinnedDir(state_dir, create=True) as pinned:
+        pinned.write_atomic(
+            EXPORT_SIGNATURES_FILE,
+            json.dumps(mapping, indent=2, sort_keys=True),
+            mode=0o600,
+        )
+
+
+SNAPSHOT_FILE_NAME = "photos_snapshot.json"
+
+
+def _is_unopenable(exc: sqlite3.OperationalError) -> bool:
+    """True only for open/readonly failures; schema errors (e.g. missing table) must surface."""
+    msg = str(exc).lower()
+    return "unable to open database" in msg or "readonly" in msg or "read-only" in msg
+
+
+class SyncStateStore:
+    """WAL-mode local state DB tracking synced asset signatures and stalling UUID backoff."""
+
+    def __init__(self, state_dir: Path, *, read_only: bool = False) -> None:
+        self.state_dir = state_dir.resolve()
+        self.read_only = read_only
+        self.db_path = self.state_dir / SYNC_STATE_DB_NAME
+        if not read_only:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.state_dir, 0o700)
+            self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            conn = sqlite3.connect(sqlite_ro_uri(self.db_path), uri=True, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON;")
+            return conn
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 10000;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS synced_assets (
+                    uuid TEXT PRIMARY KEY,
+                    apple_mod_ts REAL NOT NULL,
+                    metadata_sig TEXT NOT NULL,
+                    exported_relpaths_json TEXT NOT NULL,
+                    synced_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS problem_assets (
+                    uuid TEXT PRIMARY KEY,
+                    strikes INTEGER NOT NULL,
+                    first_failed_at REAL NOT NULL,
+                    next_retry_at REAL NOT NULL,
+                    quarantined INTEGER NOT NULL,
+                    last_error TEXT NOT NULL
+                );
+                """
+            )
+        if self.db_path.exists():
+            os.chmod(self.db_path, 0o600)
+
+    def upsert_synced_assets(self, records: list[SyncedAssetRecord]) -> int:
+        if not records:
+            return 0
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.executemany(
+                """
+                INSERT INTO synced_assets (
+                    uuid, apple_mod_ts, metadata_sig, exported_relpaths_json, synced_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(uuid) DO UPDATE SET
+                    apple_mod_ts = excluded.apple_mod_ts,
+                    metadata_sig = excluded.metadata_sig,
+                    exported_relpaths_json = excluded.exported_relpaths_json,
+                    synced_at = excluded.synced_at
+                """,
+                [
+                    (
+                        r.uuid.upper(),
+                        r.apple_mod_ts,
+                        r.metadata_sig,
+                        json.dumps(sorted(r.exported_relpaths)),
+                        r.synced_at,
+                    )
+                    for r in records
+                    if is_valid_uuid(r.uuid)
+                ],
+            )
+        return len(records)
+
+    def synced_count(self) -> int:
+        if self.read_only and not self.db_path.is_file():
+            return 0
+        try:
+            with contextlib.closing(self._connect()) as conn:
+                row = conn.execute("SELECT COUNT(*) AS cnt FROM synced_assets").fetchone()
+                return int(row["cnt"]) if row else 0
+        except sqlite3.OperationalError as exc:
+            if self.read_only and _is_unopenable(exc):
+                return 0  # unreadable read-only store (e.g. 0500 dir, no WAL sidecars)
+            raise
+
+    def list_synced(self) -> dict[str, SyncedAssetRecord]:
+        if self.read_only and not self.db_path.is_file():
+            return {}
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM synced_assets").fetchall()
+        return {
+            str(r["uuid"]): SyncedAssetRecord(
+                uuid=str(r["uuid"]),
+                apple_mod_ts=float(r["apple_mod_ts"]),
+                metadata_sig=str(r["metadata_sig"]),
+                exported_relpaths=tuple(json.loads(str(r["exported_relpaths_json"]))),
+                synced_at=float(r["synced_at"]),
+            )
+            for r in rows
+        }
+
+    def compute_skip_uuids(
+        self,
+        current_signatures: dict[str, tuple[float, str]] | None = None,
+        *,
+        extra_dedup_uuids: set[str] | None = None,
+        min_floor: int | None = None,
+    ) -> list[str]:
+        """Emit skip UUIDs only for assets whose Apple mod timestamp and metadata match."""
+        synced = self.list_synced()
+        if min_floor is not None and len(synced) < min_floor:
+            raise SkipListAbortError(
+                f"Synced asset count ({len(synced)}) dropped below safety floor ({min_floor}); "
+                "refusing to shrink skip list or prune spool."
+            )
+        skip: set[str] = set()
+        # Fail closed: without a current Photos signature or bound export signature nothing is
+        # skipped, so edited or unbound assets are re-exported rather than silently frozen.
+        for asset_uuid, rec in synced.items():
+            if not rec.metadata_sig or rec.apple_mod_ts < 0.0:
+                continue
+            cur = (current_signatures or {}).get(asset_uuid)
+            if cur is None:
+                continue
+            cur_mod, cur_sig = cur
+            if abs(cur_mod - rec.apple_mod_ts) < 1e-3 and cur_sig == rec.metadata_sig:
+                skip.add(asset_uuid)
+        if extra_dedup_uuids:
+            skip.update(u.upper() for u in extra_dedup_uuids if is_valid_uuid(u))
+        return sorted(skip)
+
+    def write_skip_and_problem_files(
+        self,
+        *,
+        current_signatures: dict[str, tuple[float, str]] | None = None,
+        extra_dedup_uuids: set[str] | None = None,
+        now_ts: float | None = None,
+        min_floor: int | None = None,
+    ) -> tuple[int, int]:
+        """Atomically write `skip_uuids.txt` and `problem_uuids.txt` inside `state_dir`."""
+        skip_uuids = self.compute_skip_uuids(
+            current_signatures=current_signatures,
+            extra_dedup_uuids=extra_dedup_uuids,
+            min_floor=min_floor,
+        )
+        active_problems = self.active_problem_uuids(now_ts=now_ts)
+        with PinnedDir(self.state_dir) as pinned:
+            pinned.write_atomic(
+                SKIP_UUIDS_FILE,
+                "\n".join(skip_uuids) + ("\n" if skip_uuids else ""),
+                mode=0o600,
+            )
+            pinned.write_atomic(
+                PROBLEM_UUIDS_FILE,
+                "\n".join(active_problems) + ("\n" if active_problems else ""),
+                mode=0o600,
+            )
+        return len(skip_uuids), len(active_problems)
+
+    def record_problem_strike(
+        self,
+        asset_uuid: str,
+        *,
+        error: str,
+        now_ts: float | None = None,
+    ) -> ProblemAssetRecord:
+        """Increment failure strikes using cooldown (`1h -> 6h -> 24h -> quarantine`)."""
+        clean_uuid = asset_uuid.strip().upper()
+        if not is_valid_uuid(clean_uuid):
+            raise ValueError(f"Invalid asset UUID: {asset_uuid!r}")
+        now = time.time() if now_ts is None else now_ts
+        with contextlib.closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT strikes, first_failed_at FROM problem_assets WHERE uuid = ?",
+                (clean_uuid,),
+            ).fetchone()
+            strikes = int(row["strikes"]) + 1 if row else 1
+            first_failed = float(row["first_failed_at"]) if row else now
+            quarantined = strikes > len(BACKOFF_SECONDS)
+            next_retry = 0.0 if quarantined else now + BACKOFF_SECONDS[strikes - 1]
+            conn.execute(
+                """
+                INSERT INTO problem_assets (
+                    uuid, strikes, first_failed_at, next_retry_at, quarantined, last_error
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(uuid) DO UPDATE SET
+                    strikes = excluded.strikes,
+                    next_retry_at = excluded.next_retry_at,
+                    quarantined = excluded.quarantined,
+                    last_error = excluded.last_error
+                """,
+                (clean_uuid, strikes, first_failed, next_retry, int(quarantined), error[:500]),
+            )
+        return ProblemAssetRecord(
+            uuid=clean_uuid,
+            strikes=strikes,
+            first_failed_at=first_failed,
+            next_retry_at=next_retry,
+            quarantined=quarantined,
+            last_error=error[:500],
+        )
+
+    def active_problem_uuids(self, *, now_ts: float | None = None) -> list[str]:
+        if self.read_only and not self.db_path.is_file():
+            return []
+        now = time.time() if now_ts is None else now_ts
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT uuid FROM problem_assets "
+                "WHERE quarantined = 1 OR next_retry_at > ? ORDER BY uuid",
+                (now,),
+            ).fetchall()
+        return [str(r["uuid"]) for r in rows]
+
+    def list_problem_assets(self) -> list[ProblemAssetRecord]:
+        if self.read_only and not self.db_path.is_file():
+            return []
+        try:
+            with contextlib.closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT * FROM problem_assets ORDER BY quarantined DESC, strikes DESC, uuid"
+                ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if self.read_only and _is_unopenable(exc):
+                return []  # unreadable read-only store (e.g. 0500 dir, no WAL sidecars)
+            raise
+        return [
+            ProblemAssetRecord(
+                uuid=str(r["uuid"]),
+                strikes=int(r["strikes"]),
+                first_failed_at=float(r["first_failed_at"]),
+                next_retry_at=float(r["next_retry_at"]),
+                quarantined=bool(r["quarantined"]),
+                last_error=str(r["last_error"]),
+            )
+            for r in rows
+        ]
+
+    def clear_problem_assets(
+        self, *, asset_uuid: str | None = None, clear_all: bool = False
+    ) -> int:
+        with contextlib.closing(self._connect()) as conn, conn:
+            if clear_all:
+                cur = conn.execute("DELETE FROM problem_assets")
+                return int(cur.rowcount or 0)
+            if asset_uuid:
+                cur = conn.execute(
+                    "DELETE FROM problem_assets WHERE uuid = ?", (asset_uuid.strip().upper(),)
+                )
+                return int(cur.rowcount or 0)
+        return 0
+
+    def summary(self) -> dict[str, Any]:
+        problems = self.list_problem_assets()
+        return {
+            "synced_count": self.synced_count(),
+            "problem_count": len(problems),
+            "quarantined_count": sum(1 for p in problems if p.quarantined),
+        }

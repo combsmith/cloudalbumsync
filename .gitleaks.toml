@@ -10,8 +10,31 @@ useDefault = true
 # Add repo-specific allowlists below.
 # Common false-positive paths:
 #   '''_bmad/'''  — BMAD knowledge/config files (not application secrets)
-[allowlist]
+[[allowlists]]
 description = "Allowlisted paths"
 paths = [
-  '''_bmad/''',
+  '''^_bmad/''',
+]
+
+[[allowlists]]
+description = "Synthetic redaction fixture in tests/test_sanitizers.py (not a real credential)"
+condition = "AND"
+paths = [
+  '''^tests/test_sanitizers\.py$''',
+]
+regexes = [
+  '''^abcdef123456$''',
+]
+
+[[allowlists]]
+description = "Historical commit 210d4a1 .gitignore SHA-256 baseline digest constant name (renamed)"
+condition = "AND"
+commits = [
+  "210d4a10a109c6be3d753b4e1f3e99d308409e29",
+]
+paths = [
+  '''^tests/test_ci_compliance\.py$''',
+]
+regexes = [
+  '''^6b1563f0c3e05a4d45d823e69aa7bbd3d950a639a8ee43cd3f56e0ada052f469$''',
 ]
