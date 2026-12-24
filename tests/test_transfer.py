@@ -10,10 +10,16 @@ import pytest
 
 from cloudalbumsync.exceptions import RemoteLibraryMismatchError, SkipListAbortError
 from cloudalbumsync.models import AppConfig, ImmichConfig, NasConfig, PhotosConfig, SpoolConfig
-from cloudalbumsync.sync_db import SKIP_UUIDS_FILE, SyncStateStore
+from cloudalbumsync.sync_db import (
+    SKIP_UUIDS_FILE,
+    SyncStateStore,
+    asset_signature,
+    load_current_signatures,
+)
 from cloudalbumsync.transfer import (
     build_rsync_cmd,
     capture_spool_manifest,
+    load_completed_export_records,
     maybe_backup_export_db,
     prune_verified_spool_files,
     run_transfer,
@@ -116,6 +122,12 @@ def test_transfer_updates_dynamic_skip_list_and_prunes_then_backs_up_db(tmp_path
         cfg.state_dir / "export.db",
         [(U1, str(media), json.dumps({"mod_ts": 100.0, "sig": "abc"}))],
     )
+    (cfg.state_dir / "photos_snapshot.json").write_text(
+        json.dumps(
+            {U1: {"original_filename": "IMG_0001.heic", "date": "2026-01-01", "mod_ts": 100.0}}
+        ),
+        encoding="utf-8",
+    )
     ok_runner = MagicMock(
         return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
     )
@@ -134,8 +146,36 @@ def test_transfer_updates_dynamic_skip_list_and_prunes_then_backs_up_db(tmp_path
     assert U1 in (cfg.state_dir / SKIP_UUIDS_FILE).read_text(encoding="utf-8")
 
     # Signature change automatically drops UUID out of dynamic skip list for re-export!
-    assert store.compute_skip_uuids({U1: (100.0, "abc")}) == [U1]
-    assert store.compute_skip_uuids({U1: (101.0, "abc")}) == []
+    sig = asset_signature("IMG_0001.heic", "2026-01-01")
+    assert store.compute_skip_uuids({U1: (100.0, sig)}) == [U1]
+    assert store.compute_skip_uuids({U1: (101.0, sig)}) == []
+    # Fail closed: no current signature (or none supplied) means nothing is skipped.
+    assert store.compute_skip_uuids() == []
+    assert store.compute_skip_uuids({}) == []
+    assert load_current_signatures(cfg.state_dir)[U1] == (100.0, sig)
+    (cfg.state_dir / "photos_snapshot.json").write_text("[]", encoding="utf-8")
+    assert load_current_signatures(cfg.state_dir) == {}
+    (cfg.state_dir / "photos_snapshot.json").write_text("{bad", encoding="utf-8")
+    assert load_current_signatures(cfg.state_dir) == {}
+
+
+def test_export_records_use_real_osxphotos_columns(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    conn = sqlite3.connect(cfg.state_dir / "export.db")
+    conn.execute(
+        "CREATE TABLE export_data (id INTEGER PRIMARY KEY, filepath_normalized TEXT, "
+        "filepath TEXT, uuid TEXT, src_mtime REAL, digest TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO export_data (filepath_normalized, filepath, uuid) VALUES (?, ?, ?)",
+        ("2026/a.heic", "2026/a.heic", U1),
+    )
+    conn.commit()
+    conn.close()
+    recs = load_completed_export_records(
+        cfg.state_dir / "export.db", cfg.spool.dir, {"2026/a.heic"}, {U1: (5.0, "s")}
+    )
+    assert [(r.uuid, r.apple_mod_ts, r.metadata_sig) for r in recs] == [(U1, 5.0, "s")]
 
 
 def test_verify_remote_library_marker_rejects_other_library(tmp_path: Path) -> None:

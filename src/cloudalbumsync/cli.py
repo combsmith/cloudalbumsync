@@ -31,7 +31,7 @@ from .models import AppConfig, BridgeRunResult
 from .photos_jxa import apply_jxa_batches, refresh_photos_snapshot, run_photokit_removals
 from .reconciler import reconcile_operations
 from .spool import run_spool_export
-from .sync_db import SyncStateStore
+from .sync_db import SyncStateStore, load_current_signatures
 from .transfer import run_transfer
 
 
@@ -225,7 +225,7 @@ def _handle_problems(args: argparse.Namespace) -> None:
         )
         return
     cleared = store.clear_problem_assets(asset_uuid=args.uuid, clear_all=args.clear_all)
-    store.write_skip_and_problem_files()
+    store.write_skip_and_problem_files(current_signatures=load_current_signatures(cfg.state_dir))
     print(f"Cleared {cleared} problem asset record(s).")
 
 
@@ -260,6 +260,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.command in ("sync", "export"):
                 check_osxphotos_cli()
                 meta = verify_photos_library_schema(cfg.photos.library_path)
+                if not args.dry_run:
+                    refresh_photos_snapshot(cfg)  # current Apple signatures for the skip list
                 spool_res = run_spool_export(cfg, store, dry_run=args.dry_run)
                 print(json.dumps({"spool": spool_res.to_dict()}, indent=2, sort_keys=True))
                 lock.heartbeat()

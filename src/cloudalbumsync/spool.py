@@ -16,7 +16,12 @@ from pathlib import Path
 from ._safe_io import resolve_trusted_binary
 from .exceptions import SpoolError, UnsafePathError
 from .models import AppConfig, SpoolRunResult
-from .sync_db import PROBLEM_UUIDS_FILE, SKIP_UUIDS_FILE, SyncStateStore
+from .sync_db import (
+    PROBLEM_UUIDS_FILE,
+    SKIP_UUIDS_FILE,
+    SyncStateStore,
+    load_current_signatures,
+)
 
 _UUID_LOG_RE = re.compile(
     r"\b([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\b"
@@ -219,7 +224,9 @@ def run_spool_export(
     if not ok:
         return SpoolRunResult(status="paused_disk_guard", detail=detail)
 
-    skip_count, problem_count = store.write_skip_and_problem_files()
+    skip_count, problem_count = store.write_skip_and_problem_files(
+        current_signatures=load_current_signatures(config.state_dir)
+    )
     log_path = config.state_dir / "export.log"
     deadline = time.monotonic() + config.spool.max_runtime_seconds
     quarantined: list[str] = []
@@ -275,7 +282,9 @@ def run_spool_export(
                 rec = store.record_problem_strike(info, error="osxphotos stall watchdog timeout")
                 if rec.quarantined:
                     quarantined.append(rec.uuid)
-                skip_count, problem_count = store.write_skip_and_problem_files()
+                skip_count, problem_count = store.write_skip_and_problem_files(
+                    current_signatures=load_current_signatures(config.state_dir)
+                )
             continue
         raise SpoolError(f"osxphotos export failed on attempt {attempt}: {info}")
 

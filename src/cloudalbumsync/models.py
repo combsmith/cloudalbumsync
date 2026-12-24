@@ -135,6 +135,7 @@ class PhotoSnapshotItem:
     albums: tuple[str, ...] = ()
     keywords: tuple[str, ...] = ()
     favorite: bool = False
+    mod_ts: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonify_dict(asdict(self))

@@ -29,7 +29,7 @@ from .exceptions import (
     UnsafePathError,
 )
 from .models import AppConfig, FileStatStamp, SyncedAssetRecord, TransferRunResult
-from .sync_db import SyncStateStore, is_valid_uuid
+from .sync_db import SyncStateStore, is_valid_uuid, load_current_signatures
 
 MARKER_FILENAME = ".cas-library.json"
 LAST_BACKUP_STAMP = ".last_db_backup"
@@ -197,6 +197,7 @@ def load_completed_export_records(
     export_db_path: Path,
     spool_dir: Path,
     transferred_relpaths: set[str],
+    current_signatures: dict[str, tuple[float, str]] | None = None,
 ) -> list[SyncedAssetRecord]:
     """Read `export.db` read-only and return records only when every component is accounted for."""
     if not export_db_path.exists():
@@ -205,7 +206,7 @@ def load_completed_export_records(
         conn = sqlite3.connect(sqlite_ro_uri(export_db_path), uri=True, timeout=10.0)
         conn.execute("PRAGMA query_only = ON;")
         try:
-            rows = conn.execute("SELECT uuid, filepath, export_info FROM export_data").fetchall()
+            rows = conn.execute("SELECT uuid, filepath FROM export_data").fetchall()
         finally:
             conn.close()
     except sqlite3.Error as exc:
@@ -218,7 +219,7 @@ def load_completed_export_records(
     mod_times: dict[str, float] = {}
     sigs: dict[str, str] = {}
     spool_resolved = spool_dir.resolve()
-    for raw_uuid, raw_path, raw_info in rows:
+    for raw_uuid, raw_path in rows:
         uid = str(raw_uuid).strip().upper()
         if not is_valid_uuid(uid):
             continue
@@ -226,10 +227,10 @@ def load_completed_export_records(
         if rel is None:
             continue
         grouped.setdefault(uid, set()).add(rel)
-        mod_ts, sig = _parse_export_info(raw_info)
-        mod_times[uid] = max(mod_times.get(uid, 0.0), mod_ts)
-        if sig:
-            sigs[uid] = sig
+        # osxphotos' export.db has no Apple signature; take it from the Photos snapshot.
+        mod_ts, sig = (current_signatures or {}).get(uid, (0.0, ""))
+        mod_times[uid] = mod_ts
+        sigs[uid] = sig
 
     now = time.time()
     records: list[SyncedAssetRecord] = []
@@ -259,20 +260,6 @@ def _normalize_export_relpath(raw_path: str, spool_resolved: Path) -> str | None
         except ValueError:
             return None
     return candidate.as_posix().lstrip("./")
-
-
-def _parse_export_info(raw_info: object) -> tuple[float, str]:
-    if not raw_info:
-        return 0.0, ""
-    try:
-        data = json.loads(str(raw_info))
-    except (ValueError, TypeError):
-        return 0.0, str(raw_info)[:128]
-    if not isinstance(data, dict):
-        return 0.0, ""
-    mod_ts = float(data.get("mod_ts", data.get("date_modified", 0.0)) or 0.0)
-    sig = str(data.get("sig", data.get("digest", "")))
-    return mod_ts, sig
 
 
 def changed_since_manifest(spool_dir: Path, pre_manifest: dict[str, FileStatStamp]) -> set[str]:
@@ -445,12 +432,15 @@ def run_transfer(
         )
 
     export_db = config.state_dir / "export.db"
-    records = load_completed_export_records(export_db, config.spool.dir, set(pre_manifest.keys()))
+    signatures = load_current_signatures(config.state_dir)
+    records = load_completed_export_records(
+        export_db, config.spool.dir, set(pre_manifest.keys()), signatures
+    )
     changed = changed_since_manifest(config.spool.dir, pre_manifest)
     records = [r for r in records if not changed.intersection(r.exported_relpaths)]
     prior_count = store.synced_count()
     updated = store.upsert_synced_assets(records)
-    store.write_skip_and_problem_files(min_floor=prior_count)
+    store.write_skip_and_problem_files(current_signatures=signatures, min_floor=prior_count)
 
     # Only prune files accounted for by a completed export record; the rest wait for a later run.
     accounted = {rel for rec in records for rel in rec.exported_relpaths}

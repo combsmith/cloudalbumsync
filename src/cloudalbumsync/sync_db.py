@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ._safe_io import PinnedDir
-from .exceptions import SkipListAbortError
+from .exceptions import SkipListAbortError, UnsafePathError
 from .models import ProblemAssetRecord, SyncedAssetRecord
 
 SYNC_STATE_DB_NAME = "sync_state.db"
@@ -27,6 +28,35 @@ _UUID_RE = re.compile(
 def is_valid_uuid(value: str) -> bool:
     """Return True if `value` matches canonical hyphenated UUID format."""
     return bool(_UUID_RE.fullmatch(value.strip()))
+
+
+def asset_signature(original_filename: str, date: str) -> str:
+    """Stable content-relevant signature of an asset's Photos metadata."""
+    raw = json.dumps([original_filename, date], ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def load_current_signatures(state_dir: Path) -> dict[str, tuple[float, str]]:
+    """Read `(mod_ts, signature)` per UUID from the PhotosDB snapshot (empty if unavailable)."""
+    try:
+        with PinnedDir(state_dir) as pinned:
+            raw = json.loads(pinned.read_text(SNAPSHOT_FILE_NAME))
+    except (OSError, ValueError, UnsafePathError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, tuple[float, str]] = {}
+    for uid, row in raw.items():
+        if not isinstance(row, dict):
+            continue
+        out[str(uid).upper()] = (
+            float(row.get("mod_ts", 0.0) or 0.0),
+            asset_signature(str(row.get("original_filename", "")), str(row.get("date", ""))),
+        )
+    return out
+
+
+SNAPSHOT_FILE_NAME = "photos_snapshot.json"
 
 
 class SyncStateStore:
@@ -134,16 +164,15 @@ class SyncStateStore:
                 "refusing to shrink skip list or prune spool."
             )
         skip: set[str] = set()
-        if current_signatures is None:
-            skip.update(synced.keys())
-        else:
-            for asset_uuid, rec in synced.items():
-                cur = current_signatures.get(asset_uuid)
-                if cur is None:
-                    continue
-                cur_mod, cur_sig = cur
-                if abs(cur_mod - rec.apple_mod_ts) < 1e-3 and cur_sig == rec.metadata_sig:
-                    skip.add(asset_uuid)
+        # Fail closed: without a current Photos signature nothing is skipped, so edited
+        # assets are re-exported rather than silently frozen at their first export.
+        for asset_uuid, rec in synced.items():
+            cur = (current_signatures or {}).get(asset_uuid)
+            if cur is None:
+                continue
+            cur_mod, cur_sig = cur
+            if abs(cur_mod - rec.apple_mod_ts) < 1e-3 and cur_sig == rec.metadata_sig:
+                skip.add(asset_uuid)
         if extra_dedup_uuids:
             skip.update(u.upper() for u in extra_dedup_uuids if is_valid_uuid(u))
         return sorted(skip)

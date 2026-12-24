@@ -110,6 +110,7 @@ for p in db.photos():
         "albums": sorted(set(p.albums or [])),
         "keywords": sorted(set(p.keywords or [])),
         "favorite": bool(p.favorite),
+        "mod_ts": p.date_modified.timestamp() if p.date_modified else 0.0,
     }
 print(json.dumps(items, sort_keys=True))
 """.strip()
@@ -190,6 +191,7 @@ def _load_snapshot_file(state_dir: Path) -> dict[str, PhotoSnapshotItem]:
             albums=tuple(str(x) for x in row.get("albums", [])),
             keywords=tuple(str(x) for x in row.get("keywords", [])),
             favorite=bool(row.get("favorite", False)),
+            mod_ts=float(row.get("mod_ts", 0.0) or 0.0),
         )
     return items
 
