@@ -19,7 +19,7 @@ Walk the user through each gate in order without asking them to paste API keys o
    - Confirm each macOS Photos library targets its own `nas.remote_path`.
 4. **Configure Immich `:ro` External Library & credentials:**
    - Mount the NAS folder read-only (`:ro`) in Immich and set `immich.external_root` to the container mount path.
-   - Have the user store the API key locally in `~/.config/cloudalbumsync/secrets.env` (mode `0600`) for unattended `launchd` runs.
+   - Have the user create `~/.config/cloudalbumsync/secrets.env` (mode `0600`) containing `CLOUDALBUMSYNC_IMMICH_API_KEY=<key>` for unattended `launchd` runs.
 5. **Grant macOS TCC permissions:**
    - System Settings → Privacy & Security → Full Disk Access (grant to Terminal / Python wrapper).
    - System Settings → Privacy & Security → Automation → allow controlling `Photos.app`.

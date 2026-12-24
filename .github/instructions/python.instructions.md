@@ -10,8 +10,8 @@ is used primarily for CI scripts, Google Apps Script companion tooling, and auto
 
 ## Code Style and Formatting
 
-- **Formatter:** `black` (line length 88) or `ruff format`. Run before committing.
-- **Linter:** `ruff` (preferred) or `flake8`. Zero errors, zero warnings.
+- **Formatter:** `ruff format` (repository line length 100). Run before committing.
+- **Linter:** `ruff check .` (repository configuration). Zero errors, zero warnings.
 - **Import sorting:** `isort` (or `ruff`'s `I` rule). Standard library → third-party →
   local imports, separated by blank lines.
 - Follow **PEP 8** for naming:

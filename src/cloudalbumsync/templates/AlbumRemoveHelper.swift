@@ -53,21 +53,26 @@ func isManagedAlbum(_ name: String, prefixes: [String], protected: Set<String>) 
 
 func fetchEditableRegularAlbum(id: String?, title: String) -> PHAssetCollection? {
     if let albumId = id, !albumId.isEmpty {
+        // The recorded album identity is authoritative; never fall back to a title match.
         let byId = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [albumId], options: nil)
         if let collection = byId.firstObject,
            collection.assetCollectionType == .album,
            collection.assetCollectionSubtype == .albumRegular,
+           collection.localizedTitle == title,
            collection.canPerform(.removeContent) {
             return collection
         }
+        return nil
     }
     let options = PHFetchOptions()
     options.predicate = NSPredicate(format: "localizedTitle == %@", title)
     let byTitle = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: options)
-    if let collection = byTitle.firstObject, collection.canPerform(.removeContent) {
-        return collection
+    guard byTitle.count == 1,
+          let collection = byTitle.firstObject,
+          collection.canPerform(.removeContent) else {
+        return nil
     }
-    return nil
+    return collection
 }
 
 guard CommandLine.arguments.count == 2 else {

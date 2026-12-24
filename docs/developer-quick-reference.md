@@ -5,7 +5,7 @@
 When changing `pyproject.toml` dependencies or optional extras, regenerate the affected locks against the default PyPI index only:
 
 ```bash
-uv pip compile pyproject.toml requirements/build-backend.in --extra mcp --extra test \
+uv pip compile pyproject.toml requirements/build-backend.in --extra mcp --extra test --extra keyring --extra build \
   --universal --python-version 3.11 --generate-hashes --no-annotate -o requirements/ci.txt
 
 uv pip compile pyproject.toml requirements/build-backend.in --extra all \

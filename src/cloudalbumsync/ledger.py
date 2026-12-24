@@ -83,7 +83,7 @@ class ProvenanceLedger:
     def bridge_written_albums(self) -> dict[str, dict[str, str]]:
         """Return `{uuid: {album_name: album_local_id}}` for bridge-created album memberships."""
         result: dict[str, dict[str, str]] = {}
-        for entry in self.read_entries():
+        for entry in _latest_entries_by_op(self.read_entries()).values():
             if entry.status not in ("pending_sqlite_visibility", "confirmed_in_sqlite"):
                 continue
             bucket = result.setdefault(entry.uuid, {})

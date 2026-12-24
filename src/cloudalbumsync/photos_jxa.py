@@ -22,6 +22,7 @@ from .ledger import (
     MISSING_STATE_FILE,
     REMOVED_STATE_FILE,
     ProvenanceLedger,
+    _latest_entries_by_op,
 )
 from .models import AppConfig, LedgerEntry, PhotoSnapshotItem, WritebackOperation
 
@@ -210,6 +211,14 @@ def apply_jxa_batches(
         return 0, 0
 
     now = time.time() if now_ts is None else now_ts
+    in_flight = {
+        key
+        for key, e in _latest_entries_by_op(ledger.read_entries()).items()
+        if e.status in ("pending_sqlite_visibility", "quarantined_unwritable")
+    }
+    add_ops = [op for op in add_ops if (op.uuid, op.op_hash) not in in_flight]
+    if not add_ops:
+        return 0, 0
     osascript = resolve_trusted_binary("osascript")
     applied_state: dict[str, str] = ledger.load_json_state(APPLIED_STATE_FILE, {})
     missing_state: dict[str, str] = ledger.load_json_state(MISSING_STATE_FILE, {})
@@ -249,21 +258,47 @@ def apply_jxa_batches(
                 )
             raise MetadataBridgeError(f"JXA batch failed (exit={proc.returncode}): {err[:300]}")
 
-        new_entries, batch_applied, batch_missing = _process_jxa_results(
-            batch,
-            proc.stdout,
-            applied_state=applied_state,
-            missing_state=missing_state,
-            watermark=watermark,
-            now=now,
-        )
+        failures: list[str] = []
+        try:
+            new_entries, batch_applied, batch_missing = _process_jxa_results(
+                batch,
+                proc.stdout,
+                applied_state=applied_state,
+                missing_state=missing_state,
+                watermark=watermark,
+                now=now,
+            )
+        except _PartialJxaFailure as partial:
+            new_entries, batch_applied, batch_missing = (
+                partial.entries,
+                partial.applied,
+                partial.missing,
+            )
+            failures = partial.errors
         applied_count += batch_applied
         missing_count += batch_missing
         ledger.append_entries(new_entries)
         ledger.save_json_state(APPLIED_STATE_FILE, applied_state)
         ledger.save_json_state(MISSING_STATE_FILE, missing_state)
+        if failures:
+            raise MetadataBridgeError(
+                f"JXA failed for {len(failures)} operation(s): " + "; ".join(failures[:5])
+            )
 
     return applied_count, missing_count
+
+
+class _PartialJxaFailure(Exception):
+    """Internal: carries successful results alongside per-asset JXA errors."""
+
+    def __init__(
+        self, entries: list[LedgerEntry], applied: int, missing: int, errors: list[str]
+    ) -> None:
+        super().__init__("; ".join(errors))
+        self.entries = entries
+        self.applied = applied
+        self.missing = missing
+        self.errors = errors
 
 
 def _process_jxa_results(
@@ -283,6 +318,7 @@ def _process_jxa_results(
     entries: list[LedgerEntry] = []
     applied = 0
     missing = 0
+    errors: list[str] = []
     for row in rows:
         uid = str(row.get("uuid", "")).upper()
         op = by_uuid.get(uid)
@@ -294,6 +330,7 @@ def _process_jxa_results(
             missing += 1
             continue
         if status != "ok":
+            errors.append(f"{uid}: {str(row.get('error', status))[:200]}")
             continue
         missing_state.pop(uid, None)
         applied_state[uid] = op.op_hash
@@ -312,6 +349,9 @@ def _process_jxa_results(
             )
         )
         applied += 1
+    if errors:
+        # Persist what succeeded first (caller), then surface the failures.
+        raise _PartialJxaFailure(entries, applied, missing, errors)
     return entries, applied, missing
 
 

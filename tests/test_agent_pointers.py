@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DOC_LINK = re.compile(r"\]\((docs/[^)#\s]+\.md)\)")
+DOC_LINK = re.compile(r"\]\((docs/[^)#?\s]+\.md)(?:[?#][^)\s]*)?\)")
 
 
 def test_claude_md_is_exact_pointer() -> None:

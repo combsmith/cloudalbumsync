@@ -53,7 +53,9 @@ def build_plist_dict(
     return plist
 
 
-def render_launchd_plists(state_dir: Path, *, cas_binary: str | None = None) -> dict[str, bytes]:
+def render_launchd_plists(
+    state_dir: Path, *, cas_binary: str | None = None, config_path: Path | None = None
+) -> dict[str, bytes]:
     """Render XML plists for daily sync and 30-minute reconnect flush agents."""
     binary = cas_binary or _resolve_cas_binary()
     args_prefix = (
@@ -61,6 +63,8 @@ def render_launchd_plists(state_dir: Path, *, cas_binary: str | None = None) -> 
         if binary == str(Path(sys.executable).resolve())
         else [binary]
     )
+    if config_path is not None:
+        args_prefix = [*args_prefix, "--config", str(config_path.resolve())]
     log_dir = state_dir.resolve() / "logs"
     sync_plist = build_plist_dict(
         SYNC_LABEL,
@@ -85,12 +89,13 @@ def install_launchd_agents(
     *,
     agents_dir: Path | None = None,
     load: bool = True,
+    config_path: Path | None = None,
 ) -> list[Path]:
     """Write LaunchAgent plists atomically and optionally register them via `launchctl`."""
     target_dir = (agents_dir or LAUNCH_AGENTS_DIR).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     (state_dir.resolve() / "logs").mkdir(parents=True, exist_ok=True)
-    rendered = render_launchd_plists(state_dir)
+    rendered = render_launchd_plists(state_dir, config_path=config_path)
     written: list[Path] = []
     with PinnedDir(target_dir, create=True, mode=0o755) as pinned:
         for name, data in rendered.items():

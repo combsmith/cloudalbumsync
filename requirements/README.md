@@ -21,7 +21,7 @@ Each lock's header records the exact [uv](https://docs.astral.sh/uv/) command
 that produced it. Run from the repository root, for example:
 
 ```bash
-uv pip compile pyproject.toml requirements/build-backend.in --extra mcp --extra test \
+uv pip compile pyproject.toml requirements/build-backend.in --extra mcp --extra test --extra keyring --extra build \
   --universal --python-version 3.11 --generate-hashes --no-annotate -o requirements/ci.txt
 ```
 

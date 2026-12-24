@@ -46,13 +46,22 @@ def evaluate_health(
         config.spool.dir if config.spool.dir.exists() else config.state_dir
     ).free / (1024**3)
     spool_status = (
-        "warn" if (free_gb < config.spool.free_min_gb or summary["quarantined_count"] > 0) else "ok"
+        "warn"
+        if (
+            free_gb < config.spool.free_min_gb
+            or spool_gb >= config.spool.max_gb
+            or summary["quarantined_count"] > 0
+        )
+        else "ok"
     )
 
     backup_stamp = config.state_dir / LAST_BACKUP_STAMP
-    backup_age_days = (
-        (now - float(backup_stamp.read_text().strip())) / 86400 if backup_stamp.exists() else None
-    )
+    backup_age_days: float | None = None
+    if backup_stamp.exists():
+        try:
+            backup_age_days = (now - float(backup_stamp.read_text().strip())) / 86400
+        except ValueError:
+            backup_age_days = 36500.0  # unreadable stamp: report as stale, keep JSON finite
     transfer_status = (
         "ok"
         if (backup_age_days is None or backup_age_days < config.nas.db_backup_interval_days * 2)
@@ -131,7 +140,8 @@ def run_doctor(config: AppConfig, *, redact: bool = False) -> dict[str, Any]:
         checks["photos_sqlite"] = f"ok (assets={meta['asset_count']})"
     except CanaryFailedError as exc:
         checks["photos_sqlite"] = f"ERROR: {exc}"
-    report["checks"] = checks
+    existing = report.get("checks")
+    report["checks"] = {**(existing if isinstance(existing, dict) else {}), **checks}
     if redact:
         return dict(_redact_obj(report))
     return report

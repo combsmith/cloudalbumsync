@@ -24,7 +24,7 @@ def _clean_payload(value: Any) -> Any:
     if isinstance(value, list):
         return [_clean_payload(item) for item in value]
     if isinstance(value, dict):
-        return {str(k): _clean_payload(v) for k, v in value.items()}
+        return {_clean_payload(str(k)): _clean_payload(v) for k, v in value.items()}
     return value
 
 

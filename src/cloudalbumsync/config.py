@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,12 @@ def _expand_path(raw: Any, label: str) -> Path:
     return Path(os.path.expanduser(raw.strip())).resolve()
 
 
+def _as_bool(val: Any, label: str) -> bool:
+    if not isinstance(val, bool):
+        raise ConfigError(f"{label} must be a YAML boolean (true/false), got {val!r}")
+    return val
+
+
 def _as_dict(data: dict[str, Any], section: str) -> dict[str, Any]:
     val = data.get(section, {})
     if not isinstance(val, dict):
@@ -61,6 +68,8 @@ def _parse_spool(raw: dict[str, Any], state_dir: Path) -> SpoolConfig:
         )
     max_gb = float(raw.get("max_gb", 25.0))
     free_min_gb = float(raw.get("free_min_gb", 15.0))
+    if not (math.isfinite(max_gb) and math.isfinite(free_min_gb)):
+        raise ConfigError("spool.max_gb and spool.free_min_gb must be finite numbers")
     if max_gb <= 0 or free_min_gb < 0:
         raise ConfigError("spool.max_gb must be > 0 and spool.free_min_gb must be >= 0")
     return SpoolConfig(
@@ -73,7 +82,7 @@ def _parse_spool(raw: dict[str, Any], state_dir: Path) -> SpoolConfig:
         large_video_threshold_bytes=int(raw.get("large_video_threshold_bytes", 2_000_000_000)),
         max_runtime_seconds=max(300, int(raw.get("max_runtime_seconds", 14400))),
         max_attempts=max(1, int(raw.get("max_attempts", 4))),
-        sidecar_xmp=bool(raw.get("sidecar_xmp", True)),
+        sidecar_xmp=_as_bool(raw.get("sidecar_xmp", True), "spool.sidecar_xmp"),
     )
 
 
@@ -93,6 +102,7 @@ def _parse_nas(raw: dict[str, Any]) -> NasConfig:
         db_backup_interval_days=max(1, int(raw.get("db_backup_interval_days", 7))),
         db_backup_retries=max(1, int(raw.get("db_backup_retries", 3))),
         db_backup_retry_delay_seconds=max(1, int(raw.get("db_backup_retry_delay_seconds", 30))),
+        min_free_backup_bytes=max(0, int(raw.get("min_free_backup_bytes", 5 * 1024 * 1024 * 1024))),
     )
 
 
@@ -121,7 +131,9 @@ def _parse_immich(raw: dict[str, Any]) -> ImmichConfig:
         keychain_account=str(raw.get("keychain_account", "immich")).strip(),
         credential_helper=str(raw.get("credential_helper", "")).strip(),
         request_timeout_seconds=max(5.0, float(raw.get("request_timeout_seconds", 30.0))),
-        expect_readonly_mount=bool(raw.get("expect_readonly_mount", True)),
+        expect_readonly_mount=_as_bool(
+            raw.get("expect_readonly_mount", True), "immich.expect_readonly_mount"
+        ),
     )
 
 
@@ -147,7 +159,7 @@ def _parse_photos(raw: dict[str, Any]) -> PhotosConfig:
         conflict_policy=conflict_policy,
         batch_size=max(1, min(200, int(raw.get("batch_size", 50)))),
         snapshot_max_age_hours=max(1, int(raw.get("snapshot_max_age_hours", 20))),
-        writeback_enabled=bool(raw.get("writeback_enabled", True)),
+        writeback_enabled=_as_bool(raw.get("writeback_enabled", True), "photos.writeback_enabled"),
     )
 
 
@@ -157,21 +169,38 @@ def load_config(path: Path | None = None, *, verify_permissions: bool = True) ->
     if not cfg_path.exists():
         raise ConfigError(f"Configuration file not found: {cfg_path}. Run 'cas init' first.")
     if verify_permissions:
-        verify_owner_only_file(cfg_path, allow_root=True)
-    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        verify_owner_only_file(cfg_path, allow_root=True, require_private=True)
+    try:
+        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"Invalid YAML in {cfg_path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"Configuration root must be a YAML mapping: {cfg_path}")
 
+    try:
+        return _build_config(raw, cfg_path)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ConfigError(f"Invalid value in {cfg_path}: {exc}") from exc
+
+
+def _build_config(raw: dict[str, Any], cfg_path: Path) -> AppConfig:
     state_dir = _expand_path(raw.get("state_dir", str(DEFAULT_STATE_DIR)), "state_dir")
     secrets_raw = raw.get("secrets_file", str(DEFAULT_SECRETS_PATH))
     secrets_file = _expand_path(secrets_raw, "secrets_file") if secrets_raw else None
-
+    spool = _parse_spool(_as_dict(raw, "spool"), state_dir)
+    photos = _parse_photos(_as_dict(raw, "photos"))
+    lib = photos.library_path
+    if spool.dir == lib or spool.dir.is_relative_to(lib) or lib.is_relative_to(spool.dir):
+        raise ConfigError(
+            "spool.dir must not overlap photos.library_path so Photos library files "
+            "are never transferred or pruned as spool files"
+        )
     return AppConfig(
         state_dir=state_dir,
-        spool=_parse_spool(_as_dict(raw, "spool"), state_dir),
+        spool=spool,
         nas=_parse_nas(_as_dict(raw, "nas")),
         immich=_parse_immich(_as_dict(raw, "immich")),
-        photos=_parse_photos(_as_dict(raw, "photos")),
+        photos=photos,
         secrets_file=secrets_file,
         config_path=cfg_path,
     )

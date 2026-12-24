@@ -260,7 +260,12 @@ class PinnedDir:
                 os.set_blocking(fd, True)
             os.fchmod(fd, st.st_mode & 0o600)
             payload = (line if line.endswith("\n") else line + "\n").encode("utf-8")
-            os.write(fd, payload)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError(errno.EIO, "append made no progress")
+                view = view[written:]
             _flush_and_sync_fd(fd)
         finally:
             os.close(fd)
@@ -373,6 +378,11 @@ def verify_owner_only_file(
     return path
 
 
+def osxphotos_extra_dirs() -> tuple[Path, ...]:
+    """Per-user install directory used by `pipx install osxphotos` (still ownership-checked)."""
+    return (Path.home() / ".local" / "bin",)
+
+
 def resolve_trusted_binary(
     name: str,
     *,
@@ -380,7 +390,8 @@ def resolve_trusted_binary(
 ) -> str:
     """Locate an executable only inside trusted root/owner-only directories."""
     _check_name(name)
-    candidates = [*extra_dirs, *DEFAULT_TRUSTED_BIN_DIRS]
+    pipx_dirs = osxphotos_extra_dirs() if name == "osxphotos" else ()
+    candidates = [*extra_dirs, *DEFAULT_TRUSTED_BIN_DIRS, *pipx_dirs]
     for raw_dir in candidates:
         directory = Path(raw_dir)
         if not directory.is_absolute():
@@ -388,7 +399,7 @@ def resolve_trusted_binary(
         candidate = directory / name
         try:
             dir_st = os.lstat(directory)
-            if not stat.S_ISDIR(dir_st.st_mode) or (dir_st.st_mode & 0o002):
+            if not stat.S_ISDIR(dir_st.st_mode) or (dir_st.st_mode & 0o022):
                 continue
             st = os.lstat(candidate)
         except OSError:

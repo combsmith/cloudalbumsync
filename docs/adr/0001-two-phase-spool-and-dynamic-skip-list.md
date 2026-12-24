@@ -13,7 +13,7 @@ Exporting a large macOS Photos library directly over SMB/SSH fails during laptop
 ## Decision
 
 1. **Disjoint `spool_dir` and `state_dir`:** `export.db` and `sync_state.db` live strictly outside `spool_dir` so databases are never rsynced into Immich or pruned.
-2. **Collision-proof filenames:** Default `osxphotos` export template is `{original_name}_{uuid|slice(0:8)}`.
+2. **Collision-resistant filenames:** Default `osxphotos` export template is `{original_name}_{uuid|slice(0:8)}`.
 3. **Signature-aware dynamic skip lists:** `sync_state.db` stores `(uuid, apple_mod_ts, metadata_sig, exported_relpaths_json)`. `skip_uuids.txt` includes only assets whose current Apple Photos timestamp and metadata signature match AND whose full component set passed transfer.
 4. **Skip-list-before-prune with pre-manifest TOCTOU guard:** Files are unlinked locally only after `rsync == 0`, `export.db` validation succeeds, `skip_uuids.txt` is atomically replaced, and each file's `(st_ino, st_size, st_mtime_ns)` still matches its pre-`rsync` snapshot.
 5. **Post-prune DR backup:** Weekly `sqlite3.Connection.backup()` snapshot transfers with `rsync --whole-file` only after spool pruning frees local disk.

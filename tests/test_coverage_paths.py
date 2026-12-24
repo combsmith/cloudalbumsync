@@ -351,12 +351,15 @@ def test_transfer_extra_error_and_backup_branches(tmp_path: Path) -> None:
         )
 
 
-def test_credentials_notify_launchd_lock_canary_branches(tmp_path: Path) -> None:
+def test_credentials_notify_launchd_lock_canary_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     root = tmp_path.resolve()
     with pytest.raises(CredentialError):
         _run_credential_helper("")
     with pytest.raises(CredentialError):
         _run_credential_helper("'unterminated")
+    monkeypatch.delenv("CLOUDALBUMSYNC_IMMICH_API_KEY", raising=False)
     assert resolve_immich_api_key(secrets_file=root / "missing.env", use_keyring=False) is None
 
     assert get_boot_time() != ""

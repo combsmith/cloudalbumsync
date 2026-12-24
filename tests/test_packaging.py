@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tomllib
@@ -45,7 +46,7 @@ def test_publish_workflow_sha_pinned_and_oidc_isolated() -> None:
         stripped = line.strip()
         if stripped.startswith("uses:"):
             ref = stripped.split("@", 1)[1].split()[0]
-            assert len(ref) == 40, f"Action not SHA-pinned: {line}"
+            assert re.fullmatch(r"[0-9a-f]{40}", ref), f"Action not SHA-pinned: {line}"
 
 
 def test_built_wheel_includes_templates_and_py_typed(tmp_path: Path) -> None:

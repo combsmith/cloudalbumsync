@@ -200,13 +200,13 @@ def _handle_status(args: argparse.Namespace) -> None:
 def _handle_launchd(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     if args.launchd_cmd == "render":
-        plists = render_launchd_plists(cfg.state_dir)
+        plists = render_launchd_plists(cfg.state_dir, config_path=cfg.config_path)
         for name, data in plists.items():
             print(f"# --- {name} ---")
             print(data.decode("utf-8"))
         return
     if args.launchd_cmd == "install":
-        for path in install_launchd_agents(cfg.state_dir):
+        for path in install_launchd_agents(cfg.state_dir, config_path=cfg.config_path):
             print(f"Installed {path}")
         return
     if args.launchd_cmd == "uninstall":

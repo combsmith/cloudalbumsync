@@ -8,7 +8,7 @@ import tokenize
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCANNED_DIRS = ("src", "tests")
+SCANNED_DIRS = ("src", "tests", "scripts")
 KEYWORD = "NO" + "SONAR"
 VALID_MARKER = re.compile(r"^#[ \t]*" + KEYWORD + r"\((?P<keys>[^)]*)\)(?P<reason>.*)$")
 BARE_RULE_ID = re.compile(r"^[A-Za-z0-9]+$")

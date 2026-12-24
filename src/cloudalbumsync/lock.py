@@ -108,7 +108,10 @@ class RunLock:
         owner_boot = str(owner.get("boot_time", ""))
         if owner_boot and self._boot_time != "unknown" and owner_boot != self._boot_time:
             return True, "lock belongs to a previous OS boot"
-        pid = int(owner.get("pid", 0) or 0)
+        try:
+            pid = int(owner.get("pid", 0) or 0)
+        except (TypeError, ValueError):
+            return True, "owner metadata has an invalid pid"
         if not _pid_alive(pid):
             return True, f"owner pid {pid} is no longer running"
         recorded_start = str(owner.get("proc_start", ""))
@@ -170,7 +173,11 @@ class RunLock:
         owner = self._read_owner(self.lock_path)
         if owner is None:
             return
-        if int(owner.get("pid", 0) or 0) != os.getpid():
+        try:
+            owner_pid = int(owner.get("pid", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if owner_pid != os.getpid():
             return
         if self._proc_start and str(owner.get("proc_start", "")) != self._proc_start:
             return

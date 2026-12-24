@@ -73,7 +73,9 @@ Run ShellCheck before committing. Common issues to fix proactively:
 
   ```bash
   cleanup() {
-    rm -f "$tmp_file"
+    if [[ -n ${tmp_file:-} ]]; then
+      rm -f -- "$tmp_file"
+    fi
   }
   trap 'cleanup' EXIT
   ```
@@ -85,7 +87,7 @@ Run ShellCheck before committing. Common issues to fix proactively:
 
   ```bash
   # Wrong — subject to word splitting:
-  run_command "$user_args"
+  run_command $user_args
 
   # Right — use an array:
   args=("--flag" "$user_value")
@@ -111,7 +113,8 @@ Run ShellCheck before committing. Common issues to fix proactively:
 - Use `readonly` for constants at the top of the script:
 
   ```bash
-  readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  readonly SCRIPT_DIR
   readonly MAX_RETRIES=3
   ```
 

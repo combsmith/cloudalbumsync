@@ -153,8 +153,12 @@ def verify_remote_library_marker(
             raise RemoteLibraryMismatchError(
                 f"Corrupt remote marker {MARKER_FILENAME}: {exc}"
             ) from exc
-        remote_uuid = str(payload.get("library_uuid", ""))
-        if remote_uuid and remote_uuid != library_uuid:
+        remote_uuid = payload.get("library_uuid") if isinstance(payload, dict) else None
+        if not isinstance(remote_uuid, str) or not remote_uuid:
+            raise RemoteLibraryMismatchError(
+                f"Remote marker {MARKER_FILENAME} does not identify a library."
+            )
+        if remote_uuid != library_uuid:
             raise RemoteLibraryMismatchError(
                 f"Remote NAS directory belongs to library {remote_uuid}, not {library_uuid}. "
                 "Configure a dedicated remote_path per macOS Photos library."
@@ -207,6 +211,8 @@ def load_completed_export_records(
         if not is_valid_uuid(uid):
             continue
         rel = _normalize_export_relpath(str(raw_path), spool_resolved)
+        if rel is None:
+            continue
         grouped.setdefault(uid, set()).add(rel)
         mod_ts, sig = _parse_export_info(raw_info)
         mod_times[uid] = max(mod_times.get(uid, 0.0), mod_ts)
@@ -233,13 +239,13 @@ def load_completed_export_records(
     return records
 
 
-def _normalize_export_relpath(raw_path: str, spool_resolved: Path) -> str:
+def _normalize_export_relpath(raw_path: str, spool_resolved: Path) -> str | None:
     candidate = Path(raw_path)
     if candidate.is_absolute():
         try:
             return candidate.resolve().relative_to(spool_resolved).as_posix()
         except ValueError:
-            return candidate.name
+            return None
     return candidate.as_posix().lstrip("./")
 
 
@@ -255,6 +261,23 @@ def _parse_export_info(raw_info: object) -> tuple[float, str]:
     mod_ts = float(data.get("mod_ts", data.get("date_modified", 0.0)) or 0.0)
     sig = str(data.get("sig", data.get("digest", "")))
     return mod_ts, sig
+
+
+def changed_since_manifest(spool_dir: Path, pre_manifest: dict[str, FileStatStamp]) -> set[str]:
+    """Return relpaths whose stat no longer matches the pre-rsync stamp (modified mid-transfer)."""
+    changed: set[str] = set()
+    for relpath, stamp in pre_manifest.items():
+        try:
+            st = os.lstat(spool_dir / relpath)
+        except OSError:
+            continue
+        if (st.st_ino, st.st_size, st.st_mtime_ns) != (
+            stamp.st_ino,
+            stamp.st_size,
+            stamp.st_mtime_ns,
+        ):
+            changed.add(relpath)
+    return changed
 
 
 def prune_verified_spool_files(
@@ -350,15 +373,18 @@ def maybe_backup_export_db(
         )
         rsync_cmd = build_rsync_cmd(config, snapshot, remote_dr_file, whole_file=True)
         for attempt in range(1, config.nas.db_backup_retries + 1):
-            res = runner(
-                rsync_cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=config.nas.transfer_timeout_seconds,
-                check=False,
-            )
-            if res.returncode == 0:
+            try:
+                res = runner(
+                    rsync_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=config.nas.transfer_timeout_seconds,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                res = None
+            if res is not None and res.returncode == 0:
                 with PinnedDir(config.state_dir) as pinned:
                     pinned.write_atomic(LAST_BACKUP_STAMP, f"{now:.3f}\n", mode=0o600)
                 return "ok"
@@ -408,11 +434,16 @@ def run_transfer(
 
     export_db = config.state_dir / "export.db"
     records = load_completed_export_records(export_db, config.spool.dir, set(pre_manifest.keys()))
+    changed = changed_since_manifest(config.spool.dir, pre_manifest)
+    records = [r for r in records if not changed.intersection(r.exported_relpaths)]
     prior_count = store.synced_count()
     updated = store.upsert_synced_assets(records)
     store.write_skip_and_problem_files(min_floor=prior_count)
 
-    pruned, kept_changed = prune_verified_spool_files(config.spool.dir, pre_manifest)
+    # Only prune files accounted for by a completed export record; the rest wait for a later run.
+    accounted = {rel for rec in records for rel in rec.exported_relpaths}
+    prune_manifest = {rel: st for rel, st in pre_manifest.items() if rel in accounted}
+    pruned, kept_changed = prune_verified_spool_files(config.spool.dir, prune_manifest)
     bak_status = maybe_backup_export_db(config, library_uuid, runner=runner, sleeper=sleeper)
     return TransferRunResult(
         status="ok",

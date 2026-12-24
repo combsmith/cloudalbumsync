@@ -21,17 +21,21 @@ _RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
 
 def normalize_nfc_relpath(raw_path: str) -> str:
     """Normalize a relative POSIX path to Unicode NFC so macOS NFD matches Linux/Immich."""
-    cleaned = raw_path.replace("\\", "/").lstrip("./")
+    cleaned = raw_path.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
     return unicodedata.normalize("NFC", cleaned)
 
 
 def strip_external_root(original_path: str, external_root: str) -> str | None:
     """Convert an Immich container `originalPath` to an NFC-normalized relative POSIX path."""
-    root = PurePosixPath(unicodedata.normalize("NFC", external_root.rstrip("/")))
+    root = PurePosixPath(unicodedata.normalize("NFC", external_root.rstrip("/") or "/"))
     asset = PurePosixPath(unicodedata.normalize("NFC", original_path))
     try:
         rel = asset.relative_to(root)
     except ValueError:
+        return None
+    if ".." in rel.parts:
         return None
     return normalize_nfc_relpath(rel.as_posix())
 
@@ -50,12 +54,15 @@ class ExportDbPathIndex:
 
     @classmethod
     def from_export_db(cls, export_db_path: Path, spool_dir: Path) -> ExportDbPathIndex:
-        conn = sqlite3.connect(sqlite_ro_uri(export_db_path), uri=True, timeout=10.0)
-        conn.execute("PRAGMA query_only = ON;")
         try:
-            rows = conn.execute("SELECT uuid, filepath FROM export_data").fetchall()
-        finally:
-            conn.close()
+            conn = sqlite3.connect(sqlite_ro_uri(export_db_path), uri=True, timeout=10.0)
+            try:
+                conn.execute("PRAGMA query_only = ON;")
+                rows = conn.execute("SELECT uuid, filepath FROM export_data").fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            raise ImmichApiError(f"Cannot read export.db at {export_db_path}: {exc}") from exc
         spool_resolved = spool_dir.resolve()
         mapping: dict[str, str] = {}
         for raw_uuid, raw_path in rows:
@@ -139,7 +146,10 @@ class ImmichClient:
                 continue
             if resp.status_code >= 400:
                 raise ImmichApiError(f"Immich returned HTTP {resp.status_code} for {method} {path}")
-            return resp.json()
+            try:
+                return resp.json()
+            except ValueError as exc:
+                raise ImmichApiError(f"Immich returned invalid JSON for {method} {path}") from exc
         raise ImmichApiError(f"Immich request exhausted retries: {last_err}")
 
     def list_albums(self) -> list[dict[str, Any]]:

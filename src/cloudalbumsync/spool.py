@@ -22,6 +22,7 @@ _UUID_LOG_RE = re.compile(
     r"\b([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\b"
 )
 _SIZE_BYTES_RE = re.compile(r"size[=:]\s*(\d+)")
+DISK_RECHECK_SECONDS = 30.0
 DEFAULT_NETWORK_HOST = "www.icloud.com"
 
 
@@ -138,7 +139,7 @@ def _run_watched_attempt(
     """Run one export attempt with `PYTHONUNBUFFERED=1` and zero-progress watchdog.
 
     Returns `(outcome, uuid_or_reason)` where outcome is one of:
-    `ok`, `timeout_cap`, `stalled_online`, `stalled_offline`, `failed`.
+    `ok`, `timeout_cap`, `paused_disk_guard`, `stalled_online`, `stalled_offline`, `failed`.
     """
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
@@ -158,26 +159,37 @@ def _run_watched_attempt(
             text=True,
             start_new_session=True,
         )
-        while proc.poll() is None:
-            now = time.monotonic()
-            if now >= deadline:
-                _terminate_process_group(proc)
-                return "timeout_cap", "max runtime cap reached"
-            cur_size = log_path.stat().st_size if log_path.exists() else last_size
-            if cur_size > last_size:
-                last_line, found_uuid = _read_tail_info(log_path, last_size)
-                if found_uuid:
-                    last_uuid = found_uuid
-                last_size = cur_size
-                last_progress = now
-            else:
-                stall_limit = _adaptive_stall_timeout(last_line, config)
-                if now - last_progress >= stall_limit:
+        last_disk_check = time.monotonic()
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now >= deadline:
                     _terminate_process_group(proc)
-                    if not network_probe():
-                        return "stalled_offline", "network offline during download"
-                    return "stalled_online", last_uuid
-            time.sleep(poll_interval)
+                    return "timeout_cap", "max runtime cap reached"
+                if now - last_disk_check >= DISK_RECHECK_SECONDS:
+                    last_disk_check = now
+                    disk_ok, disk_detail = check_disk_guard(config)
+                    if not disk_ok:
+                        _terminate_process_group(proc)
+                        return "paused_disk_guard", disk_detail
+                cur_size = log_path.stat().st_size if log_path.exists() else last_size
+                if cur_size > last_size:
+                    last_line, found_uuid = _read_tail_info(log_path, last_size)
+                    if found_uuid:
+                        last_uuid = found_uuid
+                    last_size = cur_size
+                    last_progress = now
+                else:
+                    stall_limit = _adaptive_stall_timeout(last_line, config)
+                    if now - last_progress >= stall_limit:
+                        _terminate_process_group(proc)
+                        if not network_probe():
+                            return "stalled_offline", "network offline during download"
+                        return "stalled_online", last_uuid
+                time.sleep(poll_interval)
+        finally:
+            if proc.poll() is None:
+                _terminate_process_group(proc)
         return ("ok", "") if proc.returncode == 0 else ("failed", f"exit={proc.returncode}")
 
 
@@ -231,6 +243,15 @@ def run_spool_export(
                 problem_count=problem_count,
                 detail=detail,
             )
+        if outcome == "paused_disk_guard":
+            return SpoolRunResult(
+                status="paused_disk_guard",
+                attempts=attempt,
+                quarantined_uuids=tuple(quarantined),
+                skipped_count=skip_count,
+                problem_count=problem_count,
+                detail=info,
+            )
         if outcome == "timeout_cap":
             return SpoolRunResult(
                 status="capped_runtime",
@@ -249,11 +270,12 @@ def run_spool_export(
                 problem_count=problem_count,
                 detail=info,
             )
-        if outcome == "stalled_online" and info:
-            rec = store.record_problem_strike(info, error="osxphotos stall watchdog timeout")
-            if rec.quarantined:
-                quarantined.append(rec.uuid)
-            skip_count, problem_count = store.write_skip_and_problem_files()
+        if outcome == "stalled_online":
+            if info:
+                rec = store.record_problem_strike(info, error="osxphotos stall watchdog timeout")
+                if rec.quarantined:
+                    quarantined.append(rec.uuid)
+                skip_count, problem_count = store.write_skip_and_problem_files()
             continue
         raise SpoolError(f"osxphotos export failed on attempt {attempt}: {info}")
 
