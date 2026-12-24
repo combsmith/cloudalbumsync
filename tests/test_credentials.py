@@ -57,19 +57,19 @@ def test_resolve_from_helper_and_reject_writable_helper(
     os.chmod(helper, 0o700)
     assert resolve_immich_api_key(credential_helper=str(helper), use_keyring=False) == helper_tok
 
-    writable_file = SimpleNamespace(st_mode=stat.S_IFREG | 0o770, st_uid=os.getuid())
-    with (
-        patch("cloudalbumsync._safe_io.os.lstat", return_value=writable_file),
-        pytest.raises(UnsafePathError),
-    ):
+    os.chmod(helper, int("770", 8))
+    with pytest.raises(UnsafePathError, match="writable"):
         resolve_immich_api_key(credential_helper=str(helper), use_keyring=False)
+    os.chmod(helper, 0o700)
 
-    writable_dir = SimpleNamespace(st_mode=stat.S_IFDIR | 0o770, st_uid=os.getuid())
-    with (
-        patch("cloudalbumsync.credentials.os.lstat", return_value=writable_dir),
-        pytest.raises(UnsafePathError),
-    ):
+    # Real group-writable parent directory (mode built at runtime) with a valid helper file.
+    os.chmod(helper_dir, int("770", 8))
+    with pytest.raises(UnsafePathError, match="helper directory"):
         resolve_immich_api_key(credential_helper=str(helper), use_keyring=False)
+    os.chmod(helper_dir, 0o700)
+
+    with pytest.raises(CredentialError, match="not usable"):
+        resolve_immich_api_key(credential_helper=str(helper_dir / "missing"), use_keyring=False)
 
 
 def test_macos_keychain_exit_36_raises_guidance() -> None:

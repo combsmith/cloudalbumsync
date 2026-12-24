@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import plistlib
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -117,19 +119,41 @@ def uninstall_launchd_agents(*, agents_dir: Path | None = None) -> list[str]:
     if not target_dir.exists():
         return removed
     with PinnedDir(target_dir) as pinned:
-        for name in (f"{SYNC_LABEL}.plist", f"{FLUSH_LABEL}.plist"):
+        for label in (SYNC_LABEL, FLUSH_LABEL):
+            name = f"{label}.plist"
             full = target_dir / name
-            if not full.exists():
+            try:
+                st = os.lstat(full)
+            except FileNotFoundError:
                 continue
-            if sys.platform == "darwin":
-                try:
-                    launchctl = resolve_trusted_binary("launchctl")
-                    subprocess.run([launchctl, "unload", str(full)], check=False, timeout=15)
-                except UnsafePathError:
-                    pass
+            if not stat.S_ISREG(st.st_mode):
+                continue  # never follow or unload via a symlinked/non-regular entry
+            if sys.platform == "darwin" and not _unload_agent(label, full):
+                continue  # still loaded: keep the plist so the agent stays manageable
             pinned.unlink(name, missing_ok=True)
             removed.append(name)
     return removed
+
+
+def _launchctl_ok(launchctl: str, *args: str) -> bool:
+    try:
+        res = subprocess.run(
+            [launchctl, *args], check=False, timeout=15, capture_output=True, text=True
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return res.returncode == 0
+
+
+def _unload_agent(label: str, plist: Path) -> bool:
+    """Unload a LaunchAgent; return True only when it is verifiably no longer loaded."""
+    try:
+        launchctl = resolve_trusted_binary("launchctl")
+    except UnsafePathError:
+        return False
+    if not _launchctl_ok(launchctl, "unload", str(plist)):
+        _launchctl_ok(launchctl, "remove", label)
+    return not _launchctl_ok(launchctl, "list", label)
 
 
 def launchd_status(*, agents_dir: Path | None = None) -> dict[str, bool]:

@@ -14,6 +14,15 @@ _VIDEO_EXTS = frozenset({".mov", ".mp4", ".m4v"})
 _RAW_EXTS = frozenset({".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2"})
 
 
+def _as_bool(value: object) -> bool | None:
+    """Accept real booleans and explicit "true"/"false" strings; anything else is unknown."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    return None
+
+
 def _media_priority(item: dict[str, Any]) -> int:
     """Tie-breaker priority: edited still (4) > original still (3) > RAW (2) > Live video (1)."""
     path = str(item.get("originalPath", "")).lower()
@@ -166,14 +175,14 @@ def _resolve_scalar_favorite(
     existing: PhotoSnapshotItem | None,
     conflict_policy: str,
 ) -> bool | None:
-    candidates = [rec for rec in records if "favorite" in rec and rec["favorite"] is not None]
+    candidates = [rec for rec in records if _as_bool(rec.get("favorite")) is not None]
     if not candidates:
         return None
     winner = max(
         candidates,
         key=lambda rec: (str(rec.get("updatedAt", "")), _media_priority(rec)),
     )
-    desired = bool(winner["favorite"])
+    desired = bool(_as_bool(winner.get("favorite")))
     if existing is not None:
         if existing.favorite == desired:
             return None

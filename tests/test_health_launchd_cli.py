@@ -113,3 +113,33 @@ def test_cli_init_status_and_problems(tmp_path: Path, capsys: pytest.CaptureFixt
     assert main(["--config", str(cfg_path), "problems", "list"]) == 0
     assert main(["--config", str(cfg_path), "launchd", "render"]) == 0
     assert send_notification("t", "b") in (True, False)
+
+
+def test_uninstall_keeps_plist_when_agent_still_loaded(tmp_path: Path) -> None:
+    import subprocess
+    from unittest.mock import patch
+
+    root = tmp_path.resolve()
+    agents = root / "LaunchAgents"
+    install_launchd_agents(root / "state", agents_dir=agents, load=False)
+
+    def _still_loaded(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    with (
+        patch("cloudalbumsync.launchd.sys.platform", "darwin"),
+        patch("cloudalbumsync.launchd.resolve_trusted_binary", return_value="/bin/launchctl"),
+        patch("cloudalbumsync.launchd.subprocess.run", side_effect=_still_loaded),
+    ):
+        assert uninstall_launchd_agents(agents_dir=agents) == []
+    assert (agents / f"{SYNC_LABEL}.plist").exists()
+
+    # Symlinked entries are never unloaded through or deleted as managed files.
+    target = root / "other.plist"
+    target.write_text("x", encoding="utf-8")
+    link = agents / f"{FLUSH_LABEL}.plist"
+    link.unlink()
+    link.symlink_to(target)
+    assert uninstall_launchd_agents(agents_dir=agents) == [f"{SYNC_LABEL}.plist"]
+    assert link.is_symlink()
+    assert target.exists()

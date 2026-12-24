@@ -49,8 +49,13 @@ def _run_credential_helper(command: str, timeout: float = 10.0) -> str:
     binary = Path(tokens[0])
     if not binary.is_absolute():
         binary = Path(resolve_trusted_binary(tokens[0]))
-    verify_owner_only_file(binary)
-    verify_owner_only_file_parent(binary.parent)
+    try:
+        # A trusted-dir symlink (e.g. /usr/local/bin/helper) is validated at its real target.
+        binary = binary.resolve(strict=True)
+        verify_owner_only_file(binary)
+        verify_owner_only_file_parent(binary.parent)
+    except OSError as exc:
+        raise CredentialError(f"credential_helper is not usable: {exc}") from exc
     try:
         proc = subprocess.run(
             [str(binary), *tokens[1:]],

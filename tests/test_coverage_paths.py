@@ -384,6 +384,17 @@ def test_credentials_notify_launchd_lock_canary_branches(
         patch("cloudalbumsync.launchd.subprocess.run", return_value=fake_ok),
     ):
         install_launchd_agents(root / "state", agents_dir=agents, load=True)
+
+    def _launchctl(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        # `launchctl list <label>` failing means the agent is no longer loaded.
+        rc = 1 if cmd[1] == "list" else 0
+        return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout="", stderr="")
+
+    with (
+        patch("cloudalbumsync.launchd.sys.platform", "darwin"),
+        patch("cloudalbumsync.launchd.resolve_trusted_binary", return_value="/bin/launchctl"),
+        patch("cloudalbumsync.launchd.subprocess.run", side_effect=_launchctl),
+    ):
         assert uninstall_launchd_agents(agents_dir=agents)
 
     prefs = root / "Library/Preferences/com.apple.photolibraryd.plist"

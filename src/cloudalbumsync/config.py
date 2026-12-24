@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -183,6 +184,16 @@ def load_config(path: Path | None = None, *, verify_permissions: bool = True) ->
         raise ConfigError(f"Invalid value in {cfg_path}: {exc}") from exc
 
 
+def _fold(path: Path) -> Path:
+    """Case/Unicode-fold a path so APFS case-insensitive aliases compare equal."""
+    return Path(unicodedata.normalize("NFC", str(path)).casefold())
+
+
+def _paths_overlap(a: Path, b: Path) -> bool:
+    fa, fb = _fold(a), _fold(b)
+    return fa == fb or fa.is_relative_to(fb) or fb.is_relative_to(fa)
+
+
 def _build_config(raw: dict[str, Any], cfg_path: Path) -> AppConfig:
     state_dir = _expand_path(raw.get("state_dir", str(DEFAULT_STATE_DIR)), "state_dir")
     secrets_raw = raw.get("secrets_file", str(DEFAULT_SECRETS_PATH))
@@ -190,7 +201,7 @@ def _build_config(raw: dict[str, Any], cfg_path: Path) -> AppConfig:
     spool = _parse_spool(_as_dict(raw, "spool"), state_dir)
     photos = _parse_photos(_as_dict(raw, "photos"))
     lib = photos.library_path
-    if spool.dir == lib or spool.dir.is_relative_to(lib) or lib.is_relative_to(spool.dir):
+    if _paths_overlap(spool.dir, lib):
         raise ConfigError(
             "spool.dir must not overlap photos.library_path so Photos library files "
             "are never transferred or pruned as spool files"
