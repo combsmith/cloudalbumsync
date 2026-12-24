@@ -12,7 +12,21 @@ PRIVATE_IP_RE = re.compile(
     r"|192\.168\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3})\b"
 )
 SCAN_SUFFIXES = frozenset(
-    {".py", ".md", ".yaml", ".yml", ".toml", ".sh", ".swift", ".html", ".properties"}
+    {
+        ".py",
+        ".md",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".sh",
+        ".swift",
+        ".html",
+        ".properties",
+        ".txt",
+        ".in",
+        ".json",
+        ".example",
+    }
 )
 
 

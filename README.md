@@ -21,7 +21,7 @@
                              ▼
   ┌────────────────────────────────────────────────────────┐
   │ Phase 2: NAS Transfer (transfer.py + openrsync/SSH)    │
-  │  • BatchMode + StrictHostKeyChecking + .cas-library    │
+  │  • BatchMode + StrictHostKeyChecking + .cas-library.json │
   │  • Skip-list-before-prune invariant + pre-manifest     │
   │  • Post-prune sqlite3.backup() DR snapshot             │
   └──────────────────────────┬─────────────────────────────┘
@@ -61,6 +61,11 @@
 
    ```bash
    cas status --sandbox
+   ```
+
+   After configuring a real Photos library, NAS, and Immich:
+
+   ```bash
    cas doctor --redact
    cas sync --dry-run
    ```
@@ -73,7 +78,7 @@
 | `cas sync [--dry-run]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
 | `cas export [--dry-run]` | Run Phase 1 local APFS spool export only |
 | `cas transfer [--dry-run]` | Run Phase 2 `openrsync` NAS transfer and TOCTOU-safe prune |
-| `cas flush [--dry-run]` | Silent 30-minute reconnect drain + opportune bridge tick |
+| `cas flush [--dry-run]` | Run one reconnect drain tick and opportune bridge tick (scheduled every 30 minutes by the LaunchAgent) |
 | `cas bridge [--dry-run]` | Run Phase 3 metadata reconciliation and Photos write-back |
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
 | `cas status [--json \| --swiftbar \| --html PATH] [--sandbox]` | Render four-layer health status |
