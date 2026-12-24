@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from ._safe_io import PinnedDir
 from .canary import (
@@ -28,7 +30,12 @@ from .launchd import (
 from .ledger import ProvenanceLedger
 from .lock import RunLock
 from .models import AppConfig, BridgeRunResult
-from .photos_jxa import apply_jxa_batches, refresh_photos_snapshot, run_photokit_removals
+from .photos_jxa import (
+    apply_jxa_batches,
+    refresh_photos_snapshot,
+    run_photokit_removals,
+    snapshot_watermark,
+)
 from .reconciler import reconcile_operations
 from .spool import run_spool_export
 from .sync_db import SyncStateStore, load_current_signatures
@@ -93,12 +100,18 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         managed_keyword_prefixes=config.photos.managed_keyword_prefixes,
         protected_albums=config.photos.protected_albums,
     )
-    snapshot, refreshed, _changed = (
-        ({}, False, False) if dry_run else refresh_photos_snapshot(config)
-    )
-    tombstones_added, quarantined = (
-        (0, set()) if dry_run else ledger.reconcile_snapshot_confirmation(snapshot, watermark=0.0)
-    )
+    if dry_run:
+        # Plan against the last confirmed snapshot; never refresh or persist state in a dry run.
+        snapshot, refreshed = ledger.load_confirmed_snapshot(), False
+        tombstones_added, quarantined = 0, set()
+        watermark = 0.0
+    else:
+        snapshot, refreshed, _changed = refresh_photos_snapshot(config)
+        # Advances only when a genuinely new snapshot is written, never on cached reuse.
+        watermark = snapshot_watermark(config.state_dir)
+        tombstones_added, quarantined = ledger.reconcile_snapshot_confirmation(
+            snapshot, watermark=watermark
+        )
     asset_records = _fetch_bridge_records(config)
     ops = reconcile_operations(
         asset_records,
@@ -120,7 +133,7 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
             snapshot_refreshed=refreshed,
             warnings=warnings,
         )
-    applied, missing = apply_jxa_batches(ops, config=config, ledger=ledger)
+    applied, missing = apply_jxa_batches(ops, config=config, ledger=ledger, watermark=watermark)
     removed = run_photokit_removals(ops, config=config, ledger=ledger)
     return BridgeRunResult(
         status="ok",
@@ -148,32 +161,64 @@ def _fetch_bridge_records(config: AppConfig) -> list[dict[str, object]]:
     if not export_db.exists():
         return []
     index = ExportDbPathIndex.from_export_db(export_db, config.spool.dir)
-    records: list[dict[str, object]] = []
     with ImmichClient(
         config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
     ) as client:
-        for album in client.list_albums():
-            album_id = str(album.get("id", ""))
-            album_name = str(album.get("albumName", ""))
-            if not album_id:
+        membership = _album_membership(client)
+        records: list[dict[str, object]] = []
+        for asset in _iter_external_assets(client):
+            uid = index.resolve(str(asset.get("originalPath", "")), config.immich.external_root)
+            if not uid:
                 continue
-            detail = client.get_album(album_id)
-            for asset in detail.get("assets", []):
-                uid = index.resolve(str(asset.get("originalPath", "")), config.immich.external_root)
-                if not uid:
-                    continue
-                records.append(
-                    {
-                        "uuid": uid,
-                        "asset_id": str(asset.get("id", "")),
-                        "originalPath": str(asset.get("originalPath", "")),
-                        "updatedAt": str(asset.get("updatedAt", "")),
-                        "albums": [album_name] if album_name else [],
-                        "keywords": [],
-                        "favorite": asset.get("isFavorite"),
-                    }
-                )
+            asset_id = str(asset.get("id", ""))
+            records.append(
+                {
+                    "uuid": uid,
+                    "asset_id": asset_id,
+                    "originalPath": str(asset.get("originalPath", "")),
+                    "updatedAt": str(asset.get("updatedAt", "")),
+                    # Albumless assets carry an explicit empty album set so removals reconcile.
+                    "albums": sorted(membership.get(asset_id, set())),
+                    "keywords": _asset_keywords(asset),
+                    "favorite": asset.get("isFavorite"),
+                }
+            )
     return records
+
+
+ASSET_PAGE_SIZE = 100
+
+
+def _album_membership(client: ImmichClient) -> dict[str, set[str]]:
+    membership: dict[str, set[str]] = {}
+    for album in client.list_albums():
+        album_id = str(album.get("id", ""))
+        album_name = str(album.get("albumName", ""))
+        if not album_id or not album_name:
+            continue
+        for asset in client.get_album(album_id).get("assets", []):
+            membership.setdefault(str(asset.get("id", "")), set()).add(album_name)
+    return membership
+
+
+def _iter_external_assets(client: ImmichClient) -> Iterator[dict[str, Any]]:
+    """Page through every external-library asset independently of album membership."""
+    page = 1
+    while True:
+        items = client.search_external_assets(page=page, size=ASSET_PAGE_SIZE)
+        yield from items
+        if len(items) < ASSET_PAGE_SIZE:
+            return
+        page += 1
+
+
+def _asset_keywords(asset: dict[str, Any]) -> list[str]:
+    keywords: set[str] = set()
+    for tag in asset.get("tags") or []:
+        value = tag.get("value") or tag.get("name") if isinstance(tag, dict) else tag
+        if isinstance(value, str) and value:
+            keywords.add(value)
+    return sorted(keywords)
 
 
 def _handle_status(args: argparse.Namespace) -> None:

@@ -171,6 +171,14 @@ def refresh_photos_snapshot(
     return _load_snapshot_file(config.state_dir), True, changed
 
 
+def snapshot_watermark(state_dir: Path) -> float:
+    """Monotonic snapshot generation: the snapshot file mtime, which only moves on refresh."""
+    try:
+        return (state_dir / SNAPSHOT_FILE).stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _read_prev_sha(state_dir: Path) -> str:
     sha_path = state_dir / SNAPSHOT_SHA_FILE
     if not sha_path.exists():

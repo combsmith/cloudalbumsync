@@ -210,22 +210,33 @@ def test_cli_immich_api_fetch_and_bridge_disabled(tmp_path: Path) -> None:
     fake_client = MagicMock()
     fake_client.__enter__.return_value = fake_client
     fake_client.list_albums.return_value = [{"id": "a1", "albumName": "Immich/Trips"}]
-    fake_client.get_album.return_value = {
-        "assets": [
-            {
-                "id": "as1",
-                "originalPath": "/ext/2026/a_11111111.heic",
-                "updatedAt": "2026-12-23",
-                "isFavorite": True,
-            }
-        ]
+    asset = {
+        "id": "as1",
+        "originalPath": "/ext/2026/a_11111111.heic",
+        "updatedAt": "2026-12-23",
+        "isFavorite": True,
+        "tags": [{"value": "immich:trip"}, {"name": "immich:x"}, "plain", {"value": ""}],
     }
+    albumless = {"id": "as2", "originalPath": "/ext/2026/unmapped.heic"}
+    fake_client.get_album.return_value = {"assets": [asset]}
+    fake_client.search_external_assets.return_value = [asset, albumless]
     with (
         patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
         patch("cloudalbumsync.cli.ImmichClient", return_value=fake_client),
     ):
         recs = _fetch_bridge_records(cfg)
     assert len(recs) == 1 and recs[0]["uuid"] == U1
+    assert recs[0]["albums"] == ["Immich/Trips"]
+    assert recs[0]["keywords"] == ["immich:trip", "immich:x", "plain"]
+
+    # An asset that left its last album is still enumerated, with an explicit empty album set.
+    fake_client.get_album.return_value = {"assets": []}
+    with (
+        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
+        patch("cloudalbumsync.cli.ImmichClient", return_value=fake_client),
+    ):
+        recs = _fetch_bridge_records(cfg)
+    assert recs[0]["albums"] == []
 
     with (
         patch("cloudalbumsync.cli.resolve_immich_api_key", return_value=None),

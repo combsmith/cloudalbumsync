@@ -138,3 +138,24 @@ def test_launchctl_helpers() -> None:
     ):
         assert _unload_agent("lbl", Path("/x.plist")) is True
     assert [c[1] for c in calls] == ["unload", "remove", "list"]
+
+
+def test_iter_external_assets_pages_until_short_page() -> None:
+    from unittest.mock import MagicMock
+
+    from cloudalbumsync.cli import ASSET_PAGE_SIZE, _iter_external_assets
+
+    client = MagicMock()
+    full = [{"id": str(i)} for i in range(ASSET_PAGE_SIZE)]
+    client.search_external_assets.side_effect = [full, [{"id": "last"}]]
+    assert len(list(_iter_external_assets(client))) == ASSET_PAGE_SIZE + 1
+    assert client.search_external_assets.call_count == 2
+
+
+def test_snapshot_watermark_tracks_snapshot_file(tmp_path: Path) -> None:
+    from cloudalbumsync.photos_jxa import SNAPSHOT_FILE, snapshot_watermark
+
+    assert snapshot_watermark(tmp_path) == 0.0
+    (tmp_path / SNAPSHOT_FILE).write_text("{}", encoding="utf-8")
+    os.utime(tmp_path / SNAPSHOT_FILE, (1234.0, 1234.0))
+    assert snapshot_watermark(tmp_path) == 1234.0
