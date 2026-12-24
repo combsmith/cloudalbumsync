@@ -178,8 +178,11 @@ def load_config(path: Path | None = None, *, verify_permissions: bool = True) ->
         raise ConfigError(f"Configuration file not found: {cfg_path}. Run 'cas init' first.")
     if verify_permissions:
         verify_owner_only_file(cfg_path, allow_root=True, require_private=True)
-        with PinnedDir(cfg_path.parent) as pinned:
-            cfg_text = pinned.read_text(cfg_path.name)
+        with (
+            PinnedDir(cfg_path.parent) as pinned,
+            pinned.open_text(cfg_path.name, check_owner=False) as handle,
+        ):
+            cfg_text = handle.read()
     else:
         cfg_text = cfg_path.resolve().read_text(encoding="utf-8")
     try:

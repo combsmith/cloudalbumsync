@@ -303,66 +303,7 @@ def run_spool_export(
     deadline = time.monotonic() + config.spool.max_runtime_seconds
     quarantined: list[str] = []
 
-    try:
-        for attempt in range(1, config.spool.max_attempts + 1):
-            cmd = build_osxphotos_command(config, dry_run=dry_run)
-            outcome, info = _run_watched_attempt(
-                cmd,
-                log_path,
-                config=config,
-                deadline=deadline,
-                poll_interval=poll_interval,
-                network_probe=network_probe,
-            )
-            if outcome == "ok":
-                return SpoolRunResult(
-                    status="ok",
-                    attempts=attempt,
-                    quarantined_uuids=tuple(quarantined),
-                    skipped_count=skip_count,
-                    problem_count=problem_count,
-                    detail=detail,
-                )
-            if outcome == "paused_disk_guard":
-                return SpoolRunResult(
-                    status="paused_disk_guard",
-                    attempts=attempt,
-                    quarantined_uuids=tuple(quarantined),
-                    skipped_count=skip_count,
-                    problem_count=problem_count,
-                    detail=info,
-                )
-            if outcome == "timeout_cap":
-                return SpoolRunResult(
-                    status="capped_runtime",
-                    attempts=attempt,
-                    quarantined_uuids=tuple(quarantined),
-                    skipped_count=skip_count,
-                    problem_count=problem_count,
-                    detail=info,
-                )
-            if outcome == "stalled_offline":
-                return SpoolRunResult(
-                    status="paused_offline",
-                    attempts=attempt,
-                    quarantined_uuids=tuple(quarantined),
-                    skipped_count=skip_count,
-                    problem_count=problem_count,
-                    detail=info,
-                )
-            if outcome == "stalled_online":
-                if info:
-                    rec = store.record_problem_strike(
-                        info, error="osxphotos stall watchdog timeout"
-                    )
-                    if rec.quarantined:
-                        quarantined.append(rec.uuid)
-                    skip_count, problem_count = store.write_skip_and_problem_files(
-                        current_signatures=load_current_signatures(config.state_dir)
-                    )
-                continue
-            raise SpoolError(f"osxphotos export failed on attempt {attempt}: {info}")
-    finally:
+    def _bind_exports() -> None:
         if not dry_run:
             record_export_signatures(
                 config.state_dir,
@@ -371,6 +312,63 @@ def run_spool_export(
                 pre_signatures=pre_sigs,
             )
 
+    for attempt in range(1, config.spool.max_attempts + 1):
+        cmd = build_osxphotos_command(config, dry_run=dry_run)
+        outcome, info = _run_watched_attempt(
+            cmd,
+            log_path,
+            config=config,
+            deadline=deadline,
+            poll_interval=poll_interval,
+            network_probe=network_probe,
+        )
+        if outcome == "ok":
+            _bind_exports()
+            return SpoolRunResult(
+                status="ok",
+                attempts=attempt,
+                quarantined_uuids=tuple(quarantined),
+                skipped_count=skip_count,
+                problem_count=problem_count,
+                detail=detail,
+            )
+        if outcome == "paused_disk_guard":
+            return SpoolRunResult(
+                status="paused_disk_guard",
+                attempts=attempt,
+                quarantined_uuids=tuple(quarantined),
+                skipped_count=skip_count,
+                problem_count=problem_count,
+                detail=info,
+            )
+        if outcome == "timeout_cap":
+            return SpoolRunResult(
+                status="capped_runtime",
+                attempts=attempt,
+                quarantined_uuids=tuple(quarantined),
+                skipped_count=skip_count,
+                problem_count=problem_count,
+                detail=info,
+            )
+        if outcome == "stalled_offline":
+            return SpoolRunResult(
+                status="paused_offline",
+                attempts=attempt,
+                quarantined_uuids=tuple(quarantined),
+                skipped_count=skip_count,
+                problem_count=problem_count,
+                detail=info,
+            )
+        if outcome == "stalled_online":
+            if info:
+                rec = store.record_problem_strike(info, error="osxphotos stall watchdog timeout")
+                if rec.quarantined:
+                    quarantined.append(rec.uuid)
+                skip_count, problem_count = store.write_skip_and_problem_files(
+                    current_signatures=load_current_signatures(config.state_dir)
+                )
+            continue
+        raise SpoolError(f"osxphotos export failed on attempt {attempt}: {info}")
     return SpoolRunResult(
         status="exhausted_attempts",
         attempts=config.spool.max_attempts,

@@ -256,3 +256,20 @@ def test_health_tolerates_malformed_backup_stamp(tmp_path: Path) -> None:
     (cfg.state_dir / ".last_db_backup").write_text("garbage", encoding="utf-8")
     report = evaluate_health(cfg)
     assert report.layers[1].status == "warn"
+
+
+def test_unlink_if_matches_keeps_replaced_entry(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    (root / "f").write_text("a", encoding="utf-8")
+    with PinnedDir(root) as pinned:
+        assert pinned.unlink_if_matches("f", lambda st: False) is False
+        assert (root / "f").read_text(encoding="utf-8") == "a"
+        assert pinned.unlink_if_matches("f", lambda st: True) is True
+        assert pinned.unlink_if_matches("f", lambda st: True) is False
+    assert not (root / "f").exists()
+
+
+def test_export_relpath_keeps_leading_dot_filenames(tmp_path: Path) -> None:
+    spool = tmp_path.resolve()
+    assert _normalize_export_relpath(".hidden.heic", spool) == ".hidden.heic"
+    assert _normalize_export_relpath("./a/b.heic", spool) == "a/b.heic"

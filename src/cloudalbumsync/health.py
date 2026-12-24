@@ -47,7 +47,7 @@ def evaluate_health(
     usage_target = (
         config.spool.dir
         if config.spool.dir.exists()
-        else (config.state_dir if config.state_dir.exists() else Path.home())
+        else next((p for p in config.spool.dir.parents if p.exists()), Path("/"))
     )
     free_gb = shutil.disk_usage(usage_target).free / (1024**3)
     spool_status = (

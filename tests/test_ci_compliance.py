@@ -85,6 +85,9 @@ def test_gitleaks_and_dev_lead_and_feature_ideation_compliant() -> None:
     assert allowlists
     for scoped in allowlists:
         assert scoped.get("paths")
+        for pattern in scoped["paths"]:
+            for probe in ("README.md", "src/cloudalbumsync/cli.py", "a/b/c.txt", ".github/x.yml"):
+                assert not re.search(pattern, probe), f"catch-all gitleaks path: {pattern}"
         if "regexes" in scoped:
             assert scoped.get("condition") == "AND"
 

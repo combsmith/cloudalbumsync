@@ -8,7 +8,6 @@ import os
 import shlex
 import shutil
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
@@ -309,7 +308,10 @@ def _normalize_export_relpath(raw_path: str, spool_resolved: Path) -> str | None
             return candidate.resolve().relative_to(spool_resolved).as_posix()
         except ValueError:
             return None
-    return candidate.as_posix().lstrip("./")
+    posix = candidate.as_posix()
+    while posix.startswith("./"):
+        posix = posix[2:]
+    return posix
 
 
 def changed_since_manifest(spool_dir: Path, pre_manifest: dict[str, FileStatStamp]) -> set[str]:
@@ -327,6 +329,17 @@ def changed_since_manifest(spool_dir: Path, pre_manifest: dict[str, FileStatStam
         ):
             changed.add(relpath)
     return changed
+
+
+def _stamp_matcher(stamp: FileStatStamp) -> Callable[[os.stat_result], bool]:
+    def _match(st: os.stat_result) -> bool:
+        return (st.st_ino, st.st_size, st.st_mtime_ns) == (
+            stamp.st_ino,
+            stamp.st_size,
+            stamp.st_mtime_ns,
+        )
+
+    return _match
 
 
 def _prune_verified_spool_files(
@@ -352,17 +365,11 @@ def _prune_verified_spool_files(
                     handles.append(nxt)
                     cur = nxt
                 filename = parts[-1]
-                st = cur.lstat(filename)
-                if st is None:
+                if cur.lstat(filename) is None:
                     continue
-                if not stat.S_ISREG(st.st_mode) or (
-                    st.st_ino != stamp.st_ino
-                    or st.st_size != stamp.st_size
-                    or st.st_mtime_ns != stamp.st_mtime_ns
-                ):
+                if not cur.unlink_if_matches(filename, _stamp_matcher(stamp)):
                     kept_changed += 1
                     continue
-                cur.unlink(filename, missing_ok=True)
                 pruned.add(relpath)
             except (UnsafePathError, FileNotFoundError, OSError):
                 kept_changed += 1

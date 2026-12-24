@@ -161,6 +161,32 @@ class PinnedDir:
             if not missing_ok:
                 raise
 
+    def unlink_if_matches(self, name: str, matches: Callable[[os.stat_result], bool]) -> bool:
+        """Atomically claim `name` by rename, then unlink it only if the claimed inode matches.
+
+        A concurrent replacement can no longer be deleted: the entry is moved aside first and
+        the check runs on the claimed inode. A non-matching claim is restored without clobbering.
+        """
+        _check_name(name)
+        dir_fd = self._require_fd()
+        claim = f".{name}.{os.getpid()}.{uuid.uuid4().hex}.claim"
+        try:
+            os.rename(name, claim, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False
+        try:
+            st = os.lstat(claim, dir_fd=dir_fd)
+            keep = not (stat.S_ISREG(st.st_mode) and matches(st))
+        except BaseException:
+            keep = True
+        if not keep:
+            os.unlink(claim, dir_fd=dir_fd)
+            return True
+        with contextlib.suppress(FileExistsError):
+            os.link(claim, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+        os.unlink(claim, dir_fd=dir_fd)
+        return False
+
     def rmdir(self, name: str) -> None:
         _check_name(name)
         dir_fd = self._require_fd()
@@ -244,7 +270,6 @@ class PinnedDir:
         """Append one UTF-8 line to an owner-only regular file without following symlinks."""
         _check_name(name)
         dir_fd = self._require_fd()
-        existed = self.lstat(name) is not None
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
         try:
             fd = os.open(name, flags, mode & 0o600, dir_fd=dir_fd)
@@ -270,12 +295,11 @@ class PinnedDir:
             _flush_and_sync_fd(fd)
         finally:
             os.close(fd)
-        if not existed:
-            sync_fd = os.open(".", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC, dir_fd=dir_fd)
-            try:
-                os.fsync(sync_fd)
-            finally:
-                os.close(sync_fd)
+        sync_fd = os.open(".", os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC, dir_fd=dir_fd)
+        try:
+            os.fsync(sync_fd)
+        finally:
+            os.close(sync_fd)
         return self.path / name
 
 
