@@ -103,7 +103,8 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
     if dry_run:
         # Plan against the last confirmed snapshot; never refresh or persist state in a dry run.
         snapshot, refreshed = ledger.load_confirmed_snapshot(), False
-        tombstones_added, quarantined = 0, set()
+        tombstones_added = 0
+        quarantined: set[str] = set()
         watermark = 0.0
     else:
         snapshot, refreshed, _changed = refresh_photos_snapshot(config)

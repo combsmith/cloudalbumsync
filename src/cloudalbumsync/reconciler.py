@@ -142,7 +142,9 @@ def _build_uuid_operation(
         sorted(
             a
             for a in (requested_remove_albums | (set(written_albums.keys()) - desired_albums))
-            if ledger.can_remove_album(uid, a) and (existing is None or a in existing_albums)
+            if ledger.is_managed_album(a)
+            and a in written_albums
+            and (existing is None or a in existing_albums)
         )
     )
     album_ids_to_remove = {a: written_albums[a] for a in albums_to_remove if written_albums.get(a)}

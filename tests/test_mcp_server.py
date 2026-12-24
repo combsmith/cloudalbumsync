@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
 from cloudalbumsync import mcp_server
@@ -36,5 +38,6 @@ def test_mcp_server_builds_stdio_fastmcp_with_zero_path_params() -> None:
         mcp_server.get_problem_assets,
         mcp_server.get_recent_ledger_entries,
     ):
-        assert "path" not in fn.__code__.co_varnames
-        assert "dir" not in fn.__code__.co_varnames
+        params = list(inspect.signature(fn).parameters)
+        expected = ["limit"] if fn is mcp_server.get_recent_ledger_entries else []
+        assert params == expected
