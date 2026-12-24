@@ -230,3 +230,34 @@ def test_refresh_photos_snapshot_tracks_sha_change(tmp_path: Path) -> None:
     assert U1 in snap1 and ref1 is True and chg1 is True
     assert U1 in snap2 and ref2 is False and chg2 is False
     assert snap3[U1].favorite is True and ref3 is True and chg3 is True
+
+
+def test_run_photokit_removals_timeout_retains_intents(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ledger.append_entries(
+        [
+            LedgerEntry(
+                uuid=U1,
+                op_hash="h1",
+                status="confirmed_in_sqlite",
+                timestamp=1.0,
+                albums_added=("Immich/Trips",),
+                album_ids={"Immich/Trips": "ID-1"},
+            )
+        ]
+    )
+    ops = [
+        WritebackOperation(
+            uuid=U1,
+            op_hash="rem1",
+            albums_to_remove=("Immich/Trips",),
+            album_ids_to_remove={"Immich/Trips": "ID-1"},
+        )
+    ]
+    helper = tmp_path.resolve() / "fake-helper"
+    helper.write_text("", encoding="utf-8")
+    runner = MagicMock(side_effect=subprocess.TimeoutExpired(cmd="h", timeout=120))
+    with pytest.raises(MetadataBridgeError, match="retained"):
+        run_photokit_removals(ops, config=cfg, ledger=ledger, runner=runner, helper_path=helper)
+    assert ledger._load_bridge_removals()[(U1, "Immich/Trips")]["status"] == "intent"

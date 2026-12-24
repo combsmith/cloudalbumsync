@@ -460,6 +460,11 @@ def run_photokit_removals(
     # Persist crash-safe removal intent before mutating; finalize per request after execution.
     ledger.record_bridge_removals(pairs, status="intent")
 
+    # Pre-mutation failures (compile / payload write) provably changed nothing: clear intents.
+    # A timeout or launch failure while the helper runs leaves per-request outcomes unknown (it
+    # may have committed some removals), so those intents are retained: clearing them would let a
+    # later snapshot misread a committed bridge removal as a user deletion.
+    req_name = f".remove-req-{os.getpid()}.json"
     try:
         binary = (
             helper_path
@@ -472,25 +477,30 @@ def run_photokit_removals(
             "protected_albums": list(config.photos.protected_albums),
             "removals": requests,
         }
-        req_name = f".remove-req-{os.getpid()}.json"
-        with PinnedDir(config.state_dir, create=True) as pinned:
-            req_path = pinned.write_atomic(
-                req_name, json.dumps(payload, sort_keys=True), mode=0o600
-            )
-            try:
-                proc = runner(
-                    [str(binary), str(req_path)],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
-                    check=False,
-                )
-            finally:
-                pinned.unlink(req_name, missing_ok=True)
+        pinned_ctx = PinnedDir(config.state_dir, create=True)
+        req_path = pinned_ctx.write_atomic(
+            req_name, json.dumps(payload, sort_keys=True), mode=0o600
+        )
     except Exception:
         ledger.clear_bridge_removal_intents(pairs)
         raise
+    try:
+        proc = runner(
+            [str(binary), str(req_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise MetadataBridgeError(
+            f"AlbumRemoveHelper did not finish ({type(exc).__name__}); removal intents retained "
+            "because some removals may have been committed"
+        ) from exc
+    finally:
+        pinned_ctx.unlink(req_name, missing_ok=True)
+        pinned_ctx.close()
 
     if proc.returncode != 0:
         ledger.clear_bridge_removal_intents(pairs)
