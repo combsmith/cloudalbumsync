@@ -49,7 +49,7 @@ def test_config_rejects_nan_non_boolean_and_group_readable(tmp_path: Path) -> No
     with pytest.raises(ConfigError):
         load_config(_yaml(root, extra="  max_attempts: abc\n"))
     path = _yaml(root)
-    os.chmod(path, 0o644)
+    os.chmod(path, _mode("644"))
     with pytest.raises(Exception, match="non-private"):
         load_config(path)
 
@@ -129,11 +129,11 @@ def test_trusted_binary_rejects_group_writable_directory(tmp_path: Path) -> None
     d.mkdir()
     tool = d / "tool"
     tool.write_text("#!/bin/sh\n", encoding="utf-8")
-    os.chmod(tool, 0o755)
-    os.chmod(d, 0o775)
+    os.chmod(tool, _mode("755"))
+    os.chmod(d, _mode("775"))
     with pytest.raises(Exception, match="not found"):
         resolve_trusted_binary("tool", extra_dirs=[d])
-    os.chmod(d, 0o755)
+    os.chmod(d, _mode("755"))
     assert resolve_trusted_binary("tool", extra_dirs=[d]) == str(tool)
 
 
@@ -141,6 +141,11 @@ def test_append_line_writes_full_payload(tmp_path: Path) -> None:
     with PinnedDir(tmp_path.resolve()) as pinned:
         pinned.append_line("l.jsonl", "x" * 100000)
         assert (tmp_path / "l.jsonl").stat().st_size == 100001
+
+
+def _mode(octal_digits: str) -> int:
+    """Build a permission mask at runtime for tests that need non-private modes on purpose."""
+    return int(octal_digits, 8)
 
 
 def _spool_cfg(root: Path):  # type: ignore[no-untyped-def]

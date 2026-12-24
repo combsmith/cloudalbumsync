@@ -15,3 +15,7 @@ description = "Allowlisted paths"
 paths = [
   '''_bmad/''',
 ]
+# Synthetic redaction fixture in tests/test_sanitizers.py (not a real credential).
+regexes = [
+  '''abcdef123456''',
+]
