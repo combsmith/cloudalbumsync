@@ -12,7 +12,7 @@ import pytest
 
 from cloudalbumsync._safe_io import PinnedDir, resolve_trusted_binary
 from cloudalbumsync.config import load_config
-from cloudalbumsync.exceptions import ConfigError, RemoteLibraryMismatchError
+from cloudalbumsync.exceptions import ConfigError, RemoteLibraryMismatchError, UnsafePathError
 from cloudalbumsync.immich import strip_external_root
 from cloudalbumsync.launchd import SYNC_LABEL, render_launchd_plists
 from cloudalbumsync.mcp_server import _clean_payload
@@ -273,3 +273,44 @@ def test_export_relpath_keeps_leading_dot_filenames(tmp_path: Path) -> None:
     spool = tmp_path.resolve()
     assert _normalize_export_relpath(".hidden.heic", spool) == ".hidden.heic"
     assert _normalize_export_relpath("./a/b.heic", spool) == "a/b.heic"
+
+
+def test_unlink_if_matches_preserves_claim_when_restore_blocked(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    (root / "f").write_bytes(b"orig")
+    real_link = os.link
+
+    def _occupied(src: str, dst: str, **kw: object) -> None:
+        (root / "f").write_bytes(b"new")
+        real_link(src, dst, **kw)  # type: ignore[arg-type]
+
+    with (
+        PinnedDir(root) as pinned,
+        patch("cloudalbumsync._safe_io.os.link", _occupied),
+        pytest.raises(UnsafePathError),
+    ):
+        pinned.unlink_if_matches("f", lambda st: False)
+    claims = [p for p in root.iterdir() if p.name.startswith(".cas-claim-")]
+    assert len(claims) == 1 and claims[0].read_bytes() == b"orig"
+
+
+def test_unlink_if_matches_long_name_uses_short_claim(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    name = "a" * 240
+    (root / name).write_bytes(b"x")
+    with PinnedDir(root) as pinned:
+        assert pinned.unlink_if_matches(name, lambda st: True) is True
+
+
+def test_readonly_store_unwritable_dir_returns_empty(tmp_path: Path) -> None:
+    from cloudalbumsync.sync_db import SyncStateStore
+
+    state = tmp_path.resolve() / "state"
+    SyncStateStore(state)
+    os.chmod(state, 0o500)
+    try:
+        ro = SyncStateStore(state, read_only=True)
+        assert ro.synced_count() == 0
+        assert ro.list_problem_assets() == []
+    finally:
+        os.chmod(state, 0o700)

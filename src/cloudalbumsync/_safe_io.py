@@ -169,7 +169,8 @@ class PinnedDir:
         """
         _check_name(name)
         dir_fd = self._require_fd()
-        claim = f".{name}.{os.getpid()}.{uuid.uuid4().hex}.claim"
+        # Bounded, media-name-independent claim basename (long filenames hit NAME_MAX).
+        claim = f".cas-claim-{os.getpid()}-{uuid.uuid4().hex}"
         try:
             os.rename(name, claim, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         except FileNotFoundError:
@@ -182,8 +183,14 @@ class PinnedDir:
         if not keep:
             os.unlink(claim, dir_fd=dir_fd)
             return True
-        with contextlib.suppress(FileExistsError):
+        try:
             os.link(claim, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+        except FileExistsError as exc:
+            # A writer recreated `name`; the claim holds the only copy of the original, keep it.
+            raise UnsafePathError(
+                f"Cannot restore {self.path / name}: path re-created concurrently; "
+                f"preserved original as {self.path / claim}"
+            ) from exc
         os.unlink(claim, dir_fd=dir_fd)
         return False
 

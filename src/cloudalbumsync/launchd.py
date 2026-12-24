@@ -20,7 +20,8 @@ LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
 
 def _resolve_cas_binary() -> str:
     try:
-        return resolve_trusted_binary("cas")
+        # Include the active environment's console-script dir (venv / pipx installs).
+        return resolve_trusted_binary("cas", extra_dirs=(Path(sys.prefix) / "bin",))
     except UnsafePathError:
         return str(Path(sys.executable).resolve())
 

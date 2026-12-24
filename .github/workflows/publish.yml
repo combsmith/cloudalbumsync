@@ -87,8 +87,9 @@ jobs:
               echo "::error::Failed to fetch tags from origin; aborting."
               exit 1
             fi
-            # Gate recovery on GitHub tag/release presence; publish uses skip-existing=true.
-            if ! SHOULD_RELEASE=$(python -c 'import sys; from scripts.pypi_onboard import should_release_version; print("true" if should_release_version(sys.argv[1], sys.argv[2:], check_pypi=False) else "false")' "${VERSION}" $(git tag)); then
+            # Never rebuild a version that already exists on PyPI (a partial upload would mix
+            # artifacts from different commits under one version); gate on tags AND PyPI.
+            if ! SHOULD_RELEASE=$(python -c 'import sys; from scripts.pypi_onboard import should_release_version; print("true" if should_release_version(sys.argv[1], sys.argv[2:], check_pypi=True) else "false")' "${VERSION}" $(git tag)); then
               echo "::error::Release gate failed to run; aborting."
               exit 1
             fi

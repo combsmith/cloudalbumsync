@@ -170,9 +170,14 @@ class SyncStateStore:
     def synced_count(self) -> int:
         if self.read_only and not self.db_path.is_file():
             return 0
-        with contextlib.closing(self._connect()) as conn:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM synced_assets").fetchone()
-            return int(row["cnt"]) if row else 0
+        try:
+            with contextlib.closing(self._connect()) as conn:
+                row = conn.execute("SELECT COUNT(*) AS cnt FROM synced_assets").fetchone()
+                return int(row["cnt"]) if row else 0
+        except sqlite3.OperationalError:
+            if self.read_only:
+                return 0  # unreadable read-only store (e.g. 0500 dir, no WAL sidecars)
+            raise
 
     def list_synced(self) -> dict[str, SyncedAssetRecord]:
         if self.read_only and not self.db_path.is_file():
@@ -307,10 +312,15 @@ class SyncStateStore:
     def list_problem_assets(self) -> list[ProblemAssetRecord]:
         if self.read_only and not self.db_path.is_file():
             return []
-        with contextlib.closing(self._connect()) as conn:
-            rows = conn.execute(
-                "SELECT * FROM problem_assets ORDER BY quarantined DESC, strikes DESC, uuid"
-            ).fetchall()
+        try:
+            with contextlib.closing(self._connect()) as conn:
+                rows = conn.execute(
+                    "SELECT * FROM problem_assets ORDER BY quarantined DESC, strikes DESC, uuid"
+                ).fetchall()
+        except sqlite3.OperationalError:
+            if self.read_only:
+                return []  # unreadable read-only store (e.g. 0500 dir, no WAL sidecars)
+            raise
         return [
             ProblemAssetRecord(
                 uuid=str(r["uuid"]),
