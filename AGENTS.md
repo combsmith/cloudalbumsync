@@ -42,9 +42,9 @@ This file is the single source of project-specific agent instructions, complemen
 
 ## Security & Secrets Hygiene
 
-- Keep all runtime credentials (`CLOUDALBUMSYNC_IMMICH_API_KEY`, SSH keys) in environment variables, `~/.config/cloudalbumsync/secrets.env` (mode `0600`), or macOS Keychain — never in YAML config, logs, or commits.
+- Keep runtime credentials (`CLOUDALBUMSYNC_IMMICH_API_KEY`, SSH keys) in environment variables, `~/.config/cloudalbumsync/secrets.env` (mode `0600`), or macOS Keychain; API-key resolution may also use the verified `shell=False` helper or `keyring` — never in YAML config, logs, or commits.
 - Use `PinnedDir` (`O_NOFOLLOW`, `dir_fd`), `shell=False` subprocess calls, strict SSH host-key verification (`BatchMode=yes`, `StrictHostKeyChecking=yes`), and `cas doctor --redact` / `sanitizers.py` before surfacing dynamic strings or diagnostics.
-- Keep every workflow `pip install` hash-locked via `requirements/*.txt` (`--require-hashes`), and keep `gitleaks` green on committed history before pushing.
+- Keep every workflow dependency installation hash-locked via `requirements/*.txt` (`--require-hashes`); local package installs outside those locks are allowed only with `--no-deps`, and keep `gitleaks` green on committed history before pushing.
 - Never commit real API keys, personal library paths, household names, or private LAN/Tailscale IP addresses.
 
 ## Testing Approach & Code Style

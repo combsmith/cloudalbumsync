@@ -19,7 +19,7 @@
 | Immich Documentation | <https://docs.immich.app/> | — | Canonical reference for External Libraries, `:ro` mounts, and sidecar writes |
 | osxphotos Releases | <https://github.com/RhetTbull/osxphotos/releases> | <https://github.com/RhetTbull/osxphotos/releases.atom> | Upstream export flags, `Photos.sqlite` schema updates, and macOS compatibility |
 | icloudpd Releases | <https://github.com/icloud-photos-downloader/icloud_photos_downloader/releases> | <https://github.com/icloud-photos-downloader/icloud_photos_downloader/releases.atom> | Auth/2FA breakage trends driving migration toward local macOS Photos bridges |
-| ImmiBridge Releases | <https://github.com/markusressel/ImmiBridge/releases> | <https://github.com/markusressel/ImmiBridge/releases.atom> | Closest macOS/Immich one-way GUI alternative for competitive tracking |
+| ImmiBridge Releases | <https://github.com/emerysilb/immibridge/releases> | <https://github.com/emerysilb/immibridge/releases.atom> | Closest macOS/Immich one-way GUI alternative for competitive tracking |
 | PhotoSync News & Changelog | <https://www.photosync-app.com/news> | — | Commercial companion sync UX and NAS/WebDAV feature parity signal |
 | ExifTool News | <https://exiftool.org/> | <https://exiftool.org/rss.xml> | XMP/EXIF metadata standards, sidecar compatibility, and RAW/HEIC quirks |
 
@@ -39,7 +39,7 @@
 | --- | --- | --- | --- |
 | Self-Hosted Podcast | <https://selfhosted.show/> | <https://feeds.fireside.fm/selfhosted/rss> | Community trends across Immich, NAS backup strategies, and home servers |
 | MCP Python SDK Releases | <https://github.com/modelcontextprotocol/python-sdk/releases> | <https://github.com/modelcontextprotocol/python-sdk/releases.atom> | Security fixes and protocol changes for the read-only `stdio` MCP server |
-| Anthropic News | <https://www.anthropic.com/news> | <https://www.anthropic.com/rss.xml> | Agent/MCP ecosystem updates impacting `SKILL.md` onboarding and diagnostics |
+| Anthropic News | <https://www.anthropic.com/news> | — | Agent/MCP ecosystem updates impacting `SKILL.md` onboarding and diagnostics |
 | GitHub Changelog | <https://github.blog/changelog/> | <https://github.blog/changelog/feed/> | GitHub Actions, ruleset, and release-automation changes |
 | GitHub Security Blog | <https://github.blog/security/> | <https://github.blog/security/feed/> | Supply-chain, OIDC trusted publishing, and secret-scanning guidance |
 | OpenSSF Blog | <https://openssf.org/blog/> | <https://openssf.org/blog/feed/> | Open-source packaging and dependency hardening standards |
