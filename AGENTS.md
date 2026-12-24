@@ -3,7 +3,7 @@
 This file defines project-specific development standards for **cloudalbumsync**.
 It follows the [AGENTS.md convention](https://agents.md/) and inherits organization-wide engineering standards from [`combsmith/.github/AGENTS.md`](https://github.com/combsmith/.github/blob/main/AGENTS.md).
 
-### Agent Instruction Files & Topic Docs
+## Agent Instruction Files & Topic Docs
 
 This file is the single source of project-specific agent instructions, complemented by organization path-scoped rules under `.github/instructions/`. `CLAUDE.md` and `GEMINI.md` are exactly the one line `@AGENTS.md`, and `.github/copilot-instructions.md` is the verbatim org pointer file. Do not add rules to them; place guidance here or under `docs/`.
 
@@ -38,6 +38,13 @@ This file is the single source of project-specific agent instructions, complemen
 
 - `CLOUDALBUMSYNC_IMMICH_API_KEY`: Optional at runtime (recommended via `~/.config/cloudalbumsync/secrets.env` mode `0600` or macOS Keychain for unattended `launchd` runs). Not needed for unit tests or `--sandbox`.
 - `CLOUDALBUMSYNC_SANDBOX`: Set to `1` to serve deterministic synthetic data from `cloudalbumsync-mcp`.
+- Never commit real API keys, personal library paths, household names, or private LAN/Tailscale IP addresses.
+
+## Security & Secrets Hygiene
+
+- Keep runtime credentials (`CLOUDALBUMSYNC_IMMICH_API_KEY`, SSH keys) in environment variables, `~/.config/cloudalbumsync/secrets.env` (mode `0600`), or macOS Keychain; API-key resolution may also use the verified `shell=False` helper or `keyring` — never in YAML config, logs, or commits.
+- Use `PinnedDir` (`O_NOFOLLOW`, `dir_fd`), `shell=False` subprocess calls, strict SSH host-key verification (`BatchMode=yes`, `StrictHostKeyChecking=yes`), and `cas doctor --redact` / `sanitizers.py` before surfacing dynamic strings or diagnostics.
+- Keep every workflow dependency installation hash-locked via `requirements/*.txt` (`--require-hashes`); local package installs outside those locks are allowed only with `--no-deps`, and keep `gitleaks` green on committed history before pushing.
 - Never commit real API keys, personal library paths, household names, or private LAN/Tailscale IP addresses.
 
 ## Testing Approach & Code Style

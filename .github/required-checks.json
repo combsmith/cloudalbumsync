@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "required_status_checks": [
+    {"context": "build-and-test", "integration_id": 15368},
+    {"context": "Secret scan (gitleaks)", "integration_id": 15368},
+    {"context": "coverage", "integration_id": 15368},
+    {"context": "macos-smoke", "integration_id": 15368}
+  ]
+}
