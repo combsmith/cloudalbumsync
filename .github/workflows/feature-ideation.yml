@@ -47,7 +47,7 @@ run-name: ${{ github.event.inputs.target_discussion && format('Feature ideation 
 
 on:
   schedule:
-    - cron: '0 7 * * 5' # Friday 07:00 UTC (3 AM EDT / 2 AM EST)
+    - cron: '41 7 * * 5' # Friday 07:41 UTC (3:41 AM EDT / 2:41 AM EST)
   workflow_dispatch:
     inputs:
       focus_area:
