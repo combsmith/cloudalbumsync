@@ -8,7 +8,7 @@ gets fetched.
 
 | Lock | Used by | Interpreter | Covers |
 | --- | --- | --- | --- |
-| `ci.txt` | `ci.yml` (`build-and-test`, `coverage`, `macos-smoke`), `sonarcloud.yml` | universal, 3.11+ | runtime + `mcp` + `test` + build backend |
+| `ci.txt` | `ci.yml` (`build-and-test`, `coverage`, `macos-smoke`), `sonarcloud.yml` | universal, 3.11+ | runtime + `mcp` + `test` + `keyring` + `build` + build backend |
 | `copilot.txt` | `copilot-setup-steps.yml` | 3.12 (`linux`) | runtime + `all` + build backend |
 | `build.txt` | `publish.yml` (`build` job), `ci.yml` (`macos-smoke`) | universal, 3.11+ | `build` extra (`build`, `twine`) + build backend |
 
