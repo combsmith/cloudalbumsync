@@ -15,9 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `run_transfer` now records a per-file baseline (relpath, asset UUID, byte size, mtime in nanoseconds, and SHA-256 of raw `.xmp` bytes) in a new `sync_state.db` `file_expectations` table, committed before any spool file is pruned; adds `PinnedDir.open_bytes` for symlink-safe binary reads.
 - `cas setup` guided wizard (`setup_wizard.py`) that prompts for the Photos library, `state_dir`, `spool.dir`, NAS and Immich settings, re-asks on invalid answers using the same rules as `load_config` (including spool overlap and `.example.invalid` placeholder rejection), reads the Immich API key with echo off, and writes `config.yaml` and the secrets file with mode `0600` only after the whole configuration validates. `cas setup --answers FILE` runs unattended and rejects unknown or secret-like keys.
 - Public `validate_setup_field`, `validate_settings`, `render_config` (`yaml.safe_dump`) and `starter_settings` helpers in `config.py`, and `write_secrets_file` / `validate_api_key_value` / `read_stored_api_key` in `credentials.py`.
+- `cas doctor`, `cas status`, SwiftBar and MCP `cas_doctor_report` now warn when an upgrade changed the Python binary that holds the macOS privacy grants. The doctor `tcc_identity` check lists the old and new paths, every binary to grant again and the System Settings locations; drift sets the `freshness` layer to `warn`. `cas launchd install` records the baseline (printing the re-grant steps after drift), and `cas doctor` saves one only when none exists and no check failed. Ad-hoc signed interpreters get a doctor-only warning.
+
+### Changed
+
+- The Full Disk Access error now points to `cas doctor` for the exact binary to re-authorize.
 
 ### Fixed
 
+- Redaction no longer turns Homebrew `/python@3.x/` path segments into `<USER>@<HOST>`.
 - Read Immich album membership via `POST /api/search/metadata` (`albumIds`, following `assets.nextPage`) when `GET /api/albums/{id}` omits `assets` (Immich 3.x/4.x), so the bridge no longer plans removal of every album it wrote; albums whose search comes back empty despite `assetCount` > 0 are left untouched and reported in `BridgeRunResult.warnings` (#14).
 - Compare album names NFC-normalized when planning write-back, so a Photos NFD spelling of an Immich NFC name no longer bypasses the unverified-album removal block, re-plans albums that are already present, skips removals, or removes a still-wanted album (#92).
 - Stop Immich album search paging after `MAX_ALBUM_SEARCH_PAGES` (10,000) pages with an `ImmichApiError` instead of following an ever-advancing `nextPage` forever (#92).

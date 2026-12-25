@@ -68,3 +68,10 @@ def test_redacts_json_quoted_credentials_and_ipv6() -> None:
     assert "192.0.2.23" not in out
     assert ".0.2.23" not in out
     assert "::ffff:" not in out
+
+
+def test_redaction_keeps_homebrew_python_formula_but_not_user_hosts() -> None:
+    path = "/opt/homebrew/Cellar/python@3.12/3.12.8/bin/python3.12"
+    assert redact_sensitive_text(path) == path
+    for leaky in ("python@3.12", "ssh://python@nas-host/x", "/python@nas-host/x", "ops@3.12/x"):
+        assert "<USER>@<HOST>" in redact_sensitive_text(leaky)

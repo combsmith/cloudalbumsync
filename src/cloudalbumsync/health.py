@@ -20,6 +20,12 @@ from .sandbox import sandbox_health_report
 from .sanitizers import redact_literal_tokens, redact_sensitive_text, swiftbar_safe_text
 from .spool import dir_size_bytes
 from .sync_db import SyncStateStore
+from .tcc_identity import (
+    STATUS_TIMEOUT_SECONDS,
+    IdentityComparison,
+    check_identity,
+    doctor_check,
+)
 from .transfer import LAST_BACKUP_STAMP
 
 
@@ -29,11 +35,13 @@ def evaluate_health(
     sandbox: bool = False,
     now_ts: float | None = None,
     nas_probe: RemoteProbeResult | None = None,
+    identity: IdentityComparison | None = None,
 ) -> HealthReport:
     """Evaluate all four CloudAlbumSync observability layers.
 
     `nas_probe` (from the opt-in `--probe-remote`) is attached to the transfer layer; any
-    state other than `ok` downgrades that layer to `warn`.
+    state other than `ok` downgrades that layer to `warn`. Interpreter identity drift (`identity`,
+    checked here when omitted) downgrades the freshness layer; it is never saved from here.
     """
     now = time.time() if now_ts is None else now_ts
     if sandbox or config is None:
@@ -105,7 +113,14 @@ def evaluate_health(
     quarantined_ops = sum(1 for e in entries if e.status == "quarantined_unwritable")
     bridge_status = "warn" if quarantined_ops > 0 else "ok"
 
-    freshness_status = "warn" if lock_info.get("stale") or lock_info.get("long_running") else "ok"
+    if identity is None:
+        identity = check_identity(config.state_dir, timeout=STATUS_TIMEOUT_SECONDS)
+    freshness_status = (
+        "warn"
+        if lock_info.get("stale") or lock_info.get("long_running") or identity.is_drift
+        else "ok"
+    )
+    drift_note = "; TCC drift: Python binary changed, run `cas doctor`" if identity.is_drift else ""
 
     layers = (
         HealthLayerStatus(
@@ -139,9 +154,9 @@ def evaluate_health(
             status=freshness_status,
             summary=(
                 f"lock_held={lock_info['held']} stale={lock_info['stale']} "
-                f"long_running={lock_info['long_running']}"
+                f"long_running={lock_info['long_running']}{drift_note}"
             ),
-            details=lock_info,
+            details={**lock_info, "tcc_identity": identity.outcome.value},
         ),
     )
     overall = "warn" if any(layer.status != "ok" for layer in layers) else "ok"
@@ -165,11 +180,15 @@ def run_doctor(
     redact: bool = False,
     probe_remote: bool = False,
     runner: Runner | None = None,
+    identity: IdentityComparison | None = None,
 ) -> dict[str, Any]:
     """Run local diagnostic checks and optionally scrub identifiers/secrets/UUIDs.
 
-    SSH is only started when `probe_remote` is set.
+    SSH is only started when `probe_remote` is set. The interpreter identity is only compared
+    here, never saved: the read-only MCP server calls this function too.
     """
+    if identity is None:
+        identity = check_identity(config.state_dir)
     checks: dict[str, Any] = {}
     try:
         checks["osxphotos_version"] = check_osxphotos_cli()
@@ -182,10 +201,11 @@ def run_doctor(
         library_uuid = str(meta.get("library_uuid") or "") or None
     except CanaryFailedError as exc:
         checks["photos_sqlite"] = f"ERROR: {exc}"
+    checks["tcc_identity"] = doctor_check(identity)
     nas_probe = (
         remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
     )
-    report = evaluate_health(config, nas_probe=nas_probe).to_dict()
+    report = evaluate_health(config, nas_probe=nas_probe, identity=identity).to_dict()
     existing = report.get("checks")
     report["checks"] = {**(existing if isinstance(existing, dict) else {}), **checks}
     if redact:

@@ -132,10 +132,9 @@ def _open_wal_copy(
 
 def _tcc_fda_message(db_path: Path) -> str:
     return (
-        f"Full Disk Access denied when reading {db_path}. If you recently upgraded Python "
-        "or Homebrew packages, macOS may have invalidated the binary's TCC approval. "
-        "Re-authorize Terminal / your Python wrapper in System Settings > Privacy & Security "
-        "> Full Disk Access."
+        f"Full Disk Access denied when reading {db_path}. Run `cas doctor` for the exact "
+        "binary to re-authorize in System Settings > Privacy & Security > Full Disk Access. "
+        "Python or Homebrew upgrades can invalidate the earlier approval."
     )
 
 

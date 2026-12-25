@@ -92,8 +92,10 @@
 | `cas bridge [--dry-run]` | Run Phase 3 metadata reconciliation and Photos write-back |
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
 | `cas status [--json \| --swiftbar \| --html PATH] [--sandbox]` | Render four-layer health status |
-| `cas doctor [--redact] [--json]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock) |
-| `cas launchd {render,install,uninstall,status}` | Manage `Aqua` LaunchAgents |
+| `cas doctor [--redact] [--json]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity) |
+| `cas launchd {render,install,uninstall,status}` | Manage `Aqua` LaunchAgents; `install` also records the Python binary that holds your privacy grants |
+
+If a Python upgrade changes that binary, `cas doctor` lists what to grant again under Privacy & Security, and `cas status` and SwiftBar show a warning until you run `cas launchd install` again.
 
 ## Read-Only MCP Server
 

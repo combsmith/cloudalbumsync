@@ -21,7 +21,8 @@ _API_KEY_RE = re.compile(
     r"(?i)(['\"]?(?:x-api-key|api[_-]?key|token)['\"]?\s*[:=]\s*['\"]?)[A-Za-z0-9._~+/=-]{6,}"
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_USER_HOST_RE = re.compile(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\b")
+# A Homebrew `/python@3.12/` path segment is a formula name, not `user@host`; doctor must show it.
+_USER_HOST_RE = re.compile(r"\b(?!(?<=/)python@\d\.\d{1,2}/)[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\b")
 _IPV4_RE = re.compile(
     r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,6}(?:\d{1,3}\.){3}\d{1,3}\b"
     r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"

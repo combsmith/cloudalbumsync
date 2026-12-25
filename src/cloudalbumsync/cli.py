@@ -22,7 +22,7 @@ from .exceptions import CloudAlbumSyncError
 from .health import evaluate_health, render_dashboard_html, render_swiftbar, run_doctor
 from .immich import ExportDbPathIndex, ImmichClient, read_jsonl_queue
 from .launchd import (
-    install_launchd_agents,
+    install_and_record_identity,
     launchd_status,
     render_launchd_plists,
     uninstall_launchd_agents,
@@ -43,6 +43,7 @@ from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .setup_wizard import run_setup
 from .spool import run_spool_export
 from .sync_db import SyncStateStore, load_current_signatures
+from .tcc_identity import BaselineStatus, check_identity, load_baseline, record_baseline
 from .transfer import run_transfer
 
 _PROBE_HELP = "Also run a read-only SSH probe of the NAS (reachability, marker, free space)."
@@ -321,6 +322,29 @@ def _local_library_uuid(cfg: AppConfig) -> str | None:
     return str(meta.get("library_uuid") or "") or None
 
 
+def _handle_doctor(args: argparse.Namespace) -> None:
+    """Print the doctor report, then save the first identity baseline if every check passed.
+
+    An existing baseline is never replaced. Terminal's own grants can let doctor pass while the
+    LaunchAgent's interpreter has lost access, so only `cas launchd install` clears a drift.
+    """
+    cfg = load_config(args.config)
+    identity = check_identity(cfg.state_dir)
+    report = run_doctor(cfg, redact=args.redact, probe_remote=args.probe_remote, identity=identity)
+    print(json.dumps(report, indent=2, sort_keys=True))
+    if identity.current is None or _has_error_check(report["checks"]):
+        return
+    if load_baseline(cfg.state_dir).status is not BaselineStatus.MISSING:
+        return
+    problem = record_baseline(cfg.state_dir, identity.current)
+    if problem:
+        print(f"Note: {problem}", file=sys.stderr)
+
+
+def _has_error_check(checks: dict[str, Any]) -> bool:
+    return any(isinstance(value, str) and value.startswith("ERROR") for value in checks.values())
+
+
 def _handle_launchd(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     if args.launchd_cmd == "render":
@@ -330,8 +354,11 @@ def _handle_launchd(args: argparse.Namespace) -> None:
             print(data.decode("utf-8"))
         return
     if args.launchd_cmd == "install":
-        for path in install_launchd_agents(cfg.state_dir, config_path=cfg.config_path):
+        written, messages = install_and_record_identity(cfg.state_dir, config_path=cfg.config_path)
+        for path in written:
             print(f"Installed {path}")
+        for message in messages:
+            print(message)
         return
     if args.launchd_cmd == "uninstall":
         for name in uninstall_launchd_agents():
@@ -370,14 +397,7 @@ def main(argv: list[str] | None = None) -> int:
             _handle_status(args)
             return 0
         if args.command == "doctor":
-            cfg = load_config(args.config)
-            print(
-                json.dumps(
-                    run_doctor(cfg, redact=args.redact, probe_remote=args.probe_remote),
-                    indent=2,
-                    sort_keys=True,
-                )
-            )
+            _handle_doctor(args)
             return 0
         if args.command == "launchd":
             _handle_launchd(args)
