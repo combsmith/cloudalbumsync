@@ -25,6 +25,8 @@ from .exceptions import (
     UnsafePathError,
 )
 
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 REQUIRED_PHOTOS_TABLES = frozenset({"ZASSET", "ZADDITIONALASSETATTRIBUTES", "Z_METADATA"})
 MIN_OSXPHOTOS_VERSION = (0, 68, 0)
 _VERSION_RE = re.compile(r"\b(\d{1,6})\.(\d{1,6})\.(\d{1,6})\b")
@@ -46,7 +48,12 @@ def open_photos_sqlite_readonly(
     try:
         conn = sqlite3.connect(sqlite_ro_uri(db_path), uri=True, timeout=10.0)
         conn.execute("PRAGMA query_only = ON;")
-        conn.execute("SELECT 1 FROM Z_METADATA LIMIT 1;")
+        # A missing `Z_METADATA` is left for `verify_photos_library_schema` to report by name.
+        has_metadata = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'Z_METADATA'"
+        ).fetchone()
+        if has_metadata is not None:
+            conn.execute("SELECT 1 FROM Z_METADATA LIMIT 1;")
     except PermissionError as exc:
         raise TCCPermissionError(_tcc_fda_message(db_path)) from exc
     except sqlite3.OperationalError as exc:
@@ -78,12 +85,11 @@ def _copy_source_file(src: PinnedDir, dst: PinnedDir, name: str) -> None:
     dst.unlink(name)
     try:
         # Ownership and link count are not checked: libraries on external volumes may differ.
-        with (
-            src.open_text(name, check_owner=False, check_nlink=False) as handle,
-            open(handle.fileno(), "rb", closefd=False) as reader,
-            open(dst.path / name, "xb") as writer,
-        ):
-            shutil.copyfileobj(reader, writer)
+        with src.open_bytes(name, check_owner=False, check_nlink=False) as reader:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+            fd = os.open(name, flags, 0o600, dir_fd=dst._require_fd())
+            with os.fdopen(fd, "wb") as writer:
+                shutil.copyfileobj(reader, writer)
     except FileNotFoundError:
         return
 
@@ -136,7 +142,12 @@ def _connect_verified_copy(dst_db: Path) -> sqlite3.Connection:
     try:
         conn.execute("PRAGMA query_only = ON;")
         _check_integrity(conn)
-        conn.execute("SELECT 1 FROM Z_METADATA LIMIT 1;")
+        # A missing `Z_METADATA` is left for `verify_photos_library_schema` to report by name.
+        has_metadata = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'Z_METADATA'"
+        ).fetchone()
+        if has_metadata is not None:
+            conn.execute("SELECT 1 FROM Z_METADATA LIMIT 1;")
     except BaseException:
         conn.close()
         raise

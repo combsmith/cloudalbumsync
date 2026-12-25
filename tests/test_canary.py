@@ -178,21 +178,43 @@ def test_unknown_tokenizer_library_missing_required_table_names_it(tmp_path: Pat
         verify_photos_library_schema(lib, scratch_root=root)
 
 
-def test_wal_copy_reports_non_integrity_errors_as_themselves(tmp_path: Path) -> None:
+def test_unknown_tokenizer_library_missing_z_metadata_names_it(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    lib = root / "Photos Library.photoslibrary"
+    db_file = _make_photos_db(lib)
+    conn = sqlite3.connect(db_file)
+    conn.execute("DROP TABLE Z_METADATA")
+    conn.commit()
+    conn.close()
+    add_core_data_fts_table(db_file)
+    real_connect = sqlite3.connect
+    calls = {"n": 0}
+
+    def flaky_connect(
+        database: str | Path, timeout: float = 5.0, uri: bool = False
+    ) -> sqlite3.Connection:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_connect(database, timeout=timeout, uri=uri)
+
+    with (
+        patch("cloudalbumsync.canary.sqlite3.connect", side_effect=flaky_connect),
+        pytest.raises(CanaryFailedError, match="missing required tables: Z_METADATA"),
+    ):
+        verify_photos_library_schema(lib, scratch_root=root)
+
+
+def test_wal_copy_leaves_missing_z_metadata_to_schema_verification(tmp_path: Path) -> None:
     root = tmp_path.resolve()
     db_file = _make_photos_db(root / "Photos Library.photoslibrary")
     conn = sqlite3.connect(db_file)
     conn.execute("DROP TABLE Z_METADATA")
     conn.commit()
     conn.close()
-    with (
-        patch("cloudalbumsync.canary.time.sleep"),
-        pytest.raises(CanaryFailedError, match="no such table: Z_METADATA") as excinfo,
-        _open_wal_copy(db_file, scratch_root=root),
-    ):
-        pass
-    assert "changed concurrently" not in str(excinfo.value)
-    assert "integrity" not in str(excinfo.value)
+    with _open_wal_copy(db_file, scratch_root=root) as copy_conn:
+        names = {r[0] for r in copy_conn.execute("SELECT name FROM sqlite_master")}
+    assert "Z_METADATA" not in names
 
 
 def test_wal_copy_succeeds_on_third_attempt_and_cleans_up(tmp_path: Path) -> None:
