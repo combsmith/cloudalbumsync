@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Immich mount canary: each non-dry-run `immich_api` bridge tick records offline, live and `export.db`-matched asset counts in `state_dir/immich_canary.json` (mode `0600`, no paths or IDs) using one extra Immich request. `cas status` and `cas doctor` show the result and its age without any HTTP request, and set the `bridge` layer to `warn` on an offline spike, a path mismatch, or no live assets after files were synced (#33).
 - Public `validate_setup_field`, `validate_settings`, `render_config` (`yaml.safe_dump`) and `starter_settings` helpers in `config.py`, and `write_secrets_file` / `validate_api_key_value` / `read_stored_api_key` in `credentials.py`.
 - Added `power.read_power_state()`, which reads the power source (`ac`, `battery`, `unknown`) and Low Power Mode (`on`, `off`, `unknown`) from `pmset`, supports both the `lowpowermode` and `powermode` keys, and returns `unknown` off macOS or on any failure. Nothing calls it yet (#51).
+- Added the experimental, default-off `photos.nested_album_folders` setting: new managed albums are created inside Photos folders (one folder per slash), existing albums are reused by recorded album id, full title, or exact folder path, and `AlbumRemoveHelper.swift` removes from nested albums only by recorded album id.
+
+### Changed
+
+- The folder-aware `protected_albums` guard (parent paths and leaf title) now applies only when `photos.nested_album_folders` is `true`.
 
 ### Fixed
 
