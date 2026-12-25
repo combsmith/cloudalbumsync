@@ -156,8 +156,8 @@ def _bridge_warnings(config: AppConfig, unverified_albums: frozenset[str]) -> tu
     if unverified_albums:
         names = ", ".join(terminal_safe_text(name) for name in sorted(unverified_albums))
         warnings.append(
-            "Immich album membership unverified (search returned no assets although "
-            f"assetCount > 0); skipped album removals for: {names}"
+            "Immich album membership unverified (could not be confirmed); "
+            f"skipped album removals for: {names}"
         )
     return tuple(warnings)
 
@@ -234,10 +234,8 @@ def _album_membership(client: ImmichClient) -> tuple[dict[str, set[str]], frozen
         if not isinstance(assets, list):
             assets = client.search_album_assets(album_id)
             asset_count, has_valid_count = _asset_count(album)
-            if not assets:
-                if not has_valid_count or asset_count > 0:
-                    unverified.add(album_name)
-            elif has_valid_count and len(assets) < asset_count:
+            distinct_ids = {str(a.get("id", "")) for a in assets}
+            if not has_valid_count or len(distinct_ids) < asset_count:
                 unverified.add(album_name)
         for asset in assets:
             membership.setdefault(str(asset.get("id", "")), set()).add(album_name)
@@ -247,7 +245,7 @@ def _album_membership(client: ImmichClient) -> tuple[dict[str, set[str]], frozen
 def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
     """Return (count, is_valid); is_valid means assetCount was present and an integer."""
     count = album.get("assetCount")
-    if isinstance(count, int) and not isinstance(count, bool):
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
         return count, True
     return 0, False
 

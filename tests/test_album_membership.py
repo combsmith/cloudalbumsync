@@ -364,11 +364,40 @@ def test_partial_search_result_fails_closed(tmp_path: Path) -> None:
     albums = [{"id": "alb1", "albumName": "Immich/Trips", "assetCount": 5}]
     records, unverified = _fetch(cfg, _v3_server(albums, {"alb1": [A1]}))
     assert unverified == frozenset({"Immich/Trips"})
-    ledger = _ledger_with_writes(cfg, {U1: ("Immich/Trips",)})
+    ledger = _ledger_with_writes(cfg, {U1: ("Immich/Trips",), U2: ("Immich/Trips",)})
     ops = reconcile_operations(
         records,
         ledger=ledger,
-        snapshot=_snapshot({U1: ("Immich/Trips",)}),
+        snapshot=_snapshot({U1: ("Immich/Trips",), U2: ("Immich/Trips",)}),
         unverified_albums=unverified,
     )
     assert _removals(ops) == {}
+
+
+def test_invalid_or_negative_count_with_nonempty_search_fails_closed(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    albums: list[dict[str, Any]] = [
+        {"id": "alb1", "albumName": "Immich/Trips", "assetCount": "2"},
+        {"id": "alb2", "albumName": "Immich/Pets", "assetCount": -1},
+    ]
+    _records, unverified = _fetch(cfg, _v3_server(albums, {"alb1": [A1], "alb2": [A2]}))
+    assert unverified == frozenset({"Immich/Trips", "Immich/Pets"})
+
+
+def test_duplicate_search_rows_do_not_satisfy_count(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    albums = [{"id": "alb1", "albumName": "Immich/Trips", "assetCount": 2}]
+    _records, unverified = _fetch(cfg, _v3_server(albums, {"alb1": [A1, A1]}))
+    assert unverified == frozenset({"Immich/Trips"})
+
+
+@pytest.mark.parametrize("bad_item", [{}, None, {"id": ""}, {"id": 5}])
+def test_search_album_assets_rejects_unusable_items(bad_item: object) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"assets": {"items": [A1, bad_item], "nextPage": None}})
+
+    with (
+        ImmichClient(BASE_URL, "tok_ok", transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(ImmichApiError),
+    ):
+        client.search_album_assets("alb1")

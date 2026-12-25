@@ -200,7 +200,11 @@ class ImmichClient:
             assets = data.get("assets") if isinstance(data, dict) else None
             if not isinstance(assets, dict) or not isinstance(assets.get("items"), list):
                 raise ImmichApiError(f"Immich returned malformed album search for POST {path}")
-            items.extend(dict(item) for item in assets["items"])
+            for item in assets["items"]:
+                item_id = item.get("id") if isinstance(item, dict) else None
+                if not isinstance(item_id, str) or not item_id:
+                    raise ImmichApiError(f"Immich returned unusable album asset for POST {path}")
+                items.append(dict(item))
             next_page = assets.get("nextPage")
             if next_page is None:
                 return items
