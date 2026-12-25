@@ -9,6 +9,8 @@ import sqlite3
 import time
 import unicodedata
 from dataclasses import asdict, dataclass
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -19,8 +21,12 @@ from .exceptions import ImmichApiError, UnsafePathError
 from .sync_db import is_valid_uuid
 
 _EMBEDDED_UUID8_RE = re.compile(r"_([0-9A-Fa-f]{8})(?:\.[^./]+)?$")
-_RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
 MAX_ALBUM_SEARCH_PAGES = 10_000
+_RETRYABLE_STATUS = frozenset({429, *range(500, 600)})
+_MAX_ATTEMPTS = 3
+_BACKOFF_STEP_SECONDS = 0.5
+# Total sleep allowed per request. Kept short: the next scheduled `cas flush` retries anyway.
+MAX_RETRY_WAIT_SECONDS = 10.0
 
 IMMICH_CANARY_FILE = "immich_canary.json"
 MAX_CANARY_BYTES = 64 * 1024
@@ -128,6 +134,42 @@ def _parse_next_page(raw: object, *, current: int) -> int:
     return nxt
 
 
+@dataclass
+class ImmichRequestStats:
+    """Running totals of HTTP traffic; `seconds` excludes waits between retries."""
+
+    requests: int = 0
+    retries: int = 0
+    seconds: float = 0.0
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+    """Return the seconds asked for by `Retry-After` (delta or HTTP date), or None if unusable."""
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if value.isascii() and value.isdigit():
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when.timestamp() - time.time()
+
+
+def _decode_response(resp: httpx.Response, target: str) -> Any:
+    if resp.status_code >= 400:
+        raise ImmichApiError(f"Immich returned HTTP {resp.status_code} for {target}")
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise ImmichApiError(f"Immich returned invalid JSON for {target}") from exc
+
+
 class ImmichClient:
     """Typed REST client for Immich external-library metadata reads and diagnostics."""
 
@@ -140,6 +182,7 @@ class ImmichClient:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
+        self.stats = ImmichRequestStats()
         self._client = httpx.Client(
             base_url=self.base_url,
             headers={"x-api-key": api_key, "Accept": "application/json"},
@@ -162,29 +205,43 @@ class ImmichClient:
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
-        max_attempts: int = 3,
+        max_attempts: int = _MAX_ATTEMPTS,
     ) -> Any:
-        last_err = ""
-        for attempt in range(1, max_attempts + 1):
+        """Send one logical request, retrying transient failures within a fixed total wait."""
+        target = f"{method} {path}"
+        waited = 0.0
+        attempt = 1
+        while True:
+            retry_after = 0.0
             try:
-                resp = self._client.request(method, path, json=json_body)
+                resp = self._send(method, path, json_body)
             except httpx.HTTPError as exc:
-                last_err = str(exc)
-                if attempt < max_attempts:
-                    time.sleep(attempt * 0.5)
-                    continue
-                raise ImmichApiError(f"Immich request {method} {path} failed: {last_err}") from exc
-            if resp.status_code in _RETRYABLE_STATUS and attempt < max_attempts:
-                last_err = f"HTTP {resp.status_code}"
-                time.sleep(attempt * 0.5)
-                continue
-            if resp.status_code >= 400:
-                raise ImmichApiError(f"Immich returned HTTP {resp.status_code} for {method} {path}")
-            try:
-                return resp.json()
-            except ValueError as exc:
-                raise ImmichApiError(f"Immich returned invalid JSON for {method} {path}") from exc
-        raise ImmichApiError(f"Immich request exhausted retries: {last_err}")
+                if attempt >= max_attempts:
+                    raise ImmichApiError(f"Immich request {target} failed: {exc}") from exc
+                reason = str(exc)
+            else:
+                if attempt >= max_attempts or resp.status_code not in _RETRYABLE_STATUS:
+                    return _decode_response(resp, target)
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After")) or 0.0
+                reason = f"HTTP {resp.status_code}"
+            delay = max(attempt * _BACKOFF_STEP_SECONDS, retry_after)
+            if waited + delay > MAX_RETRY_WAIT_SECONDS:
+                raise ImmichApiError(
+                    f"Immich request {target} not retried after {reason}: the wait would exceed "
+                    f"the {MAX_RETRY_WAIT_SECONDS:g}s limit"
+                )
+            time.sleep(delay)
+            waited += delay
+            attempt += 1
+            self.stats.retries += 1
+
+    def _send(self, method: str, path: str, json_body: dict[str, Any] | None) -> httpx.Response:
+        self.stats.requests += 1
+        started = time.perf_counter()
+        try:
+            return self._client.request(method, path, json=json_body)
+        finally:
+            self.stats.seconds += time.perf_counter() - started
 
     def list_albums(self) -> list[dict[str, Any]]:
         data = self._request_json("GET", "/api/albums")
