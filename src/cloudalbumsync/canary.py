@@ -24,9 +24,11 @@ from .exceptions import (
     TCCPermissionError,
     UnsafePathError,
 )
+from .photos_contract import find_missing_schema_items, read_photos_model_version
 
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+# Tables checked for damage in a WAL copy; `photos_contract` lists all that a sync needs.
 REQUIRED_PHOTOS_TABLES = frozenset({"ZASSET", "ZADDITIONALASSETATTRIBUTES", "Z_METADATA"})
 MIN_OSXPHOTOS_VERSION = (0, 68, 0)
 _VERSION_RE = re.compile(r"\b(\d{1,6})\.(\d{1,6})\.(\d{1,6})\b")
@@ -207,18 +209,29 @@ def _tcc_fda_message(db_path: Path) -> str:
     )
 
 
+def _require_schema_contract(conn: sqlite3.Connection) -> None:
+    missing = find_missing_schema_items(conn)
+    if not missing:
+        return
+    parts: list[str] = []
+    if missing.tables:
+        parts.append(f"missing required tables: {', '.join(missing.tables)}")
+    if missing.columns:
+        parts.append(f"missing required columns: {', '.join(missing.columns)}")
+    version = read_photos_model_version(conn)
+    suffix = f" (Photos model version {version})" if version is not None else ""
+    raise CanaryFailedError(
+        f"Photos.sqlite schema {'; '.join(parts)}{suffix}. A macOS update may have changed the "
+        "Photos database; check for a newer cloudalbumsync release."
+    )
+
+
 def verify_photos_library_schema(
     library_path: Path, *, scratch_root: Path | None = None
 ) -> dict[str, Any]:
-    """Validate required CoreData tables and extract the library UUID."""
+    """Validate the required Core Data tables and columns and extract the library UUID."""
     with open_photos_sqlite_readonly(library_path, scratch_root=scratch_root) as conn:
-        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-        tables = {str(row[0]) for row in rows}
-        missing = sorted(REQUIRED_PHOTOS_TABLES - tables)
-        if missing:
-            raise CanaryFailedError(
-                f"Photos.sqlite schema missing required tables: {', '.join(missing)}"
-            )
+        _require_schema_contract(conn)
         meta_row = conn.execute("SELECT Z_UUID FROM Z_METADATA LIMIT 1").fetchone()
         library_uuid = str(meta_row[0]) if meta_row and meta_row[0] else ""
         if not library_uuid:
@@ -235,8 +248,12 @@ def detect_system_photo_library() -> Path | None:
     """Resolve the active macOS System Photo Library path from photolibraryd preferences."""
     if sys.platform != "darwin":
         return None
+    try:
+        home = Path.home()
+    except (OSError, RuntimeError):
+        return None
     plist_candidates = [
-        Path.home()
+        home
         / "Library"
         / "Containers"
         / "com.apple.Photos"
@@ -244,7 +261,7 @@ def detect_system_photo_library() -> Path | None:
         / "Library"
         / "Preferences"
         / "com.apple.Photos.plist",
-        Path.home() / "Library" / "Preferences" / "com.apple.photolibraryd.plist",
+        home / "Library" / "Preferences" / "com.apple.photolibraryd.plist",
     ]
     for candidate in plist_candidates:
         if not candidate.is_file():
@@ -252,6 +269,8 @@ def detect_system_photo_library() -> Path | None:
         try:
             data = plistlib.loads(candidate.read_bytes())
         except Exception:
+            continue
+        if not isinstance(data, dict):
             continue
         for key in ("IPXDefaultLibraryURLBookmark", "PLSystemLibraryPath"):
             val = data.get(key)

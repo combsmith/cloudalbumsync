@@ -1,15 +1,28 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from cloudalbumsync.config import load_config, render_default_config
-from cloudalbumsync.exceptions import ConfigError, UnsafePathError
+from cloudalbumsync.cli import _run_bridge_phase, main
+from cloudalbumsync.config import load_config, render_default_config, starter_settings
+from cloudalbumsync.exceptions import ConfigError, SystemLibraryMismatchError, UnsafePathError
+from cloudalbumsync.models import SpoolRunResult, TransferRunResult
+
+DETECT = "cloudalbumsync.config.detect_system_photo_library"
+
+
+@pytest.fixture(autouse=True)
+def _no_system_library() -> Iterator[None]:
+    """Keep results independent of the host's real System Photo Library."""
+    with patch(DETECT, return_value=None):
+        yield
 
 
 def _write_cfg(path: Path, body: str, mode: int = 0o600) -> Path:
@@ -124,3 +137,216 @@ def test_nested_album_folders_is_a_strict_boolean_defaulting_to_false(tmp_path: 
         body = starter.replace(line, f"  nested_album_folders: {bad}\n")
         with pytest.raises(ConfigError, match=r"photos\.nested_album_folders must be a YAML bool"):
             load_config(_write_cfg(root / "bad.yaml", body))
+
+
+# --------------------------------------------------------------------------- write-back default
+
+
+def _library_cfg(root: Path, library: Path, writeback: str | None = None) -> Path:
+    line = "" if writeback is None else f"  writeback_enabled: {writeback}\n"
+    return _write_cfg(
+        root / "archive.yaml",
+        f'state_dir: "{root / "state"}"\n'
+        f'spool:\n  dir: "{root / "spool"}"\n'
+        'nas:\n  host: "nas.example.invalid"\n  user: "photos-sync"\n'
+        '  remote_path: "/volume1/photos"\n'
+        f'immich:\n  mode: "jsonl_queue"\n  queue_path: "{root / "queue.jsonl"}"\n'
+        f'photos:\n  library_path: "{library}"\n{line}',
+    )
+
+
+def _libraries(root: Path) -> tuple[Path, Path]:
+    archive, system = root / "Archive.photoslibrary", root / "System.photoslibrary"
+    archive.mkdir()
+    system.mkdir()
+    return archive, system
+
+
+def test_writeback_defaults_off_for_confirmed_secondary_library(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    archive, system = _libraries(root)
+    with patch(DETECT, return_value=system):
+        photos = load_config(_library_cfg(root, archive)).photos
+    assert photos.writeback_enabled is False
+    assert "not the System Photo Library" in photos.writeback_disabled_reason
+
+
+def test_writeback_stays_on_for_system_library_even_through_symlink(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    _, system = _libraries(root)
+    alias = root / "Alias.photoslibrary"
+    alias.symlink_to(system, target_is_directory=True)
+    with patch(DETECT, return_value=alias):
+        photos = load_config(_library_cfg(root, system)).photos
+    assert photos.writeback_enabled is True
+    assert photos.writeback_disabled_reason == ""
+
+
+@pytest.mark.parametrize("case", ["undetected", "system_missing", "configured_missing", "denied"])
+def test_writeback_stays_on_when_system_library_is_undetermined(tmp_path: Path, case: str) -> None:
+    root = tmp_path.resolve()
+    archive, system = _libraries(root)
+    if case == "system_missing":
+        system.rmdir()
+    if case == "configured_missing":
+        archive.rmdir()
+    detected = None if case == "undetected" else system
+    error = PermissionError("preferences not readable") if case == "denied" else None
+    with patch(DETECT, return_value=detected, side_effect=error):
+        photos = load_config(_library_cfg(root, archive)).photos
+    assert photos.writeback_enabled is True
+    assert photos.writeback_disabled_reason == ""
+
+
+@pytest.mark.parametrize(("raw", "expected"), [("true", True), ("false", False)])
+def test_explicit_writeback_value_is_kept_without_detection(
+    tmp_path: Path, raw: str, expected: bool
+) -> None:
+    root = tmp_path.resolve()
+    archive, system = _libraries(root)
+    with patch(DETECT, return_value=system) as detect:
+        photos = load_config(_library_cfg(root, archive, raw)).photos
+    assert photos.writeback_enabled is expected
+    assert photos.writeback_disabled_reason == ""
+    detect.assert_not_called()
+
+
+def test_null_writeback_is_treated_as_unset(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    archive, system = _libraries(root)
+    with patch(DETECT, return_value=system):
+        photos = load_config(_library_cfg(root, archive, "null")).photos
+    assert photos.writeback_enabled is False
+    assert "not the System Photo Library" in photos.writeback_disabled_reason
+
+
+def test_starter_config_explains_writeback_default_in_a_comment() -> None:
+    assert "writeback_enabled" not in starter_settings()["photos"]
+    comments = [ln for ln in render_default_config().splitlines() if ln.lstrip().startswith("#")]
+    assert any("writeback_enabled" in ln for ln in comments)
+
+
+def _run_sync(cfg_file: Path, system: Path) -> tuple[int, MagicMock, list[str]]:
+    """Run `cas sync` with export and transfer mocked; return rc, transfer mock, osascript calls."""
+    with (
+        patch(DETECT, return_value=system),
+        patch("cloudalbumsync.canary.detect_system_photo_library", return_value=system),
+        patch("cloudalbumsync.cli.check_osxphotos_cli"),
+        patch(
+            "cloudalbumsync.cli.verify_photos_library_schema",
+            return_value={"library_uuid": "LIB", "asset_count": 1},
+        ),
+        patch("cloudalbumsync.cli.refresh_photos_snapshot", return_value=({}, False, False)),
+        patch("cloudalbumsync.cli.run_spool_export", return_value=SpoolRunResult(status="ok")),
+        patch(
+            "cloudalbumsync.cli.run_transfer", return_value=TransferRunResult(status="ok")
+        ) as transfer,
+        patch("cloudalbumsync.cli.send_notification"),
+        patch("cloudalbumsync.canary.sys.platform", "darwin"),
+        patch("cloudalbumsync.canary.resolve_trusted_binary", return_value="/usr/bin/osascript"),
+        patch("cloudalbumsync.canary.subprocess.run") as run,
+    ):
+        rc = main(["--config", str(cfg_file), "sync"])
+    # The run lock also starts `sysctl` and `ps` on macOS, so look only for osascript.
+    return rc, transfer, [str(c) for c in run.call_args_list if "osascript" in str(c)]
+
+
+def test_sync_of_secondary_library_reports_bridge_disabled(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path.resolve()
+    archive, system = _libraries(root)
+    rc, transfer, osascript_calls = _run_sync(_library_cfg(root, archive), system)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert '"spool"' in out
+    transfer.assert_called_once()
+    bridge = json.loads(out[out.index('{\n  "bridge"') :])["bridge"]
+    assert bridge["status"] == "disabled"
+    assert osascript_calls == []
+
+
+def test_sync_with_explicit_writeback_still_refuses_secondary_library(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path.resolve()
+    archive, system = _libraries(root)
+    cfg_file = _library_cfg(root, archive, "true")
+    rc, transfer, osascript_calls = _run_sync(cfg_file, system)
+    assert rc == 1
+    transfer.assert_called_once()
+    assert "refusing write-back" in capsys.readouterr().err
+    assert osascript_calls == []
+
+    cfg = load_config(cfg_file)
+    with (
+        patch("cloudalbumsync.canary.detect_system_photo_library", return_value=system),
+        pytest.raises(SystemLibraryMismatchError),
+    ):
+        _run_bridge_phase(cfg)
+
+
+def test_status_and_doctor_explain_why_writeback_is_off(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path.resolve()
+    archive, system = _libraries(root)
+    cfg_file = _library_cfg(root, archive)
+    reason = "write-back off: library is not the System Photo Library"
+    with (
+        patch(DETECT, return_value=system),
+        patch("cloudalbumsync.health.check_osxphotos_cli", return_value="0.68.0"),
+    ):
+        assert main(["--config", str(cfg_file), "status"]) == 0
+        status_lines = capsys.readouterr().out.splitlines()
+        assert main(["--config", str(cfg_file), "doctor", "--redact"]) == 0
+        report = json.loads(capsys.readouterr().out)
+    bridge_line = next(ln for ln in status_lines if "bridge:" in ln)
+    assert bridge_line.startswith("  [OK]")
+    assert reason in bridge_line
+    assert [layer["layer"] for layer in report["layers"]] == [
+        "spool",
+        "transfer",
+        "bridge",
+        "freshness",
+    ]
+    bridge = report["layers"][2]
+    assert bridge["status"] == "ok"
+    assert reason in bridge["summary"]
+
+
+@pytest.mark.parametrize("explicit", [None, "true", "false"])
+def test_status_gives_no_library_reason_without_automatic_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], explicit: str | None
+) -> None:
+    root = tmp_path.resolve()
+    archive, _ = _libraries(root)
+    with patch(DETECT, return_value=None):
+        assert main(["--config", str(_library_cfg(root, archive, explicit)), "status"]) == 0
+    assert "write-back off" not in capsys.readouterr().out
+
+
+def test_non_dict_plist_and_detect_runtime_error_keep_writeback_enabled(tmp_path: Path) -> None:
+    import plistlib
+
+    from cloudalbumsync.canary import detect_system_photo_library
+
+    root = tmp_path.resolve()
+    archive, _ = _libraries(root)
+    prefs = root / "Library" / "Preferences" / "com.apple.photolibraryd.plist"
+    prefs.parent.mkdir(parents=True)
+    prefs.write_bytes(plistlib.dumps(["not", "a", "dict"]))
+    with (
+        patch("cloudalbumsync.canary.sys.platform", "darwin"),
+        patch("cloudalbumsync.canary.Path.home", return_value=root),
+    ):
+        assert detect_system_photo_library() is None
+    with (
+        patch("cloudalbumsync.canary.sys.platform", "darwin"),
+        patch("cloudalbumsync.canary.Path.home", side_effect=RuntimeError("no home")),
+    ):
+        assert detect_system_photo_library() is None
+    with patch(DETECT, side_effect=RuntimeError("boom")):
+        photos = load_config(_library_cfg(root, archive)).photos
+    assert photos.writeback_enabled is True
+    assert photos.writeback_disabled_reason == ""
