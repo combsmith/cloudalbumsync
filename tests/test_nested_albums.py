@@ -382,7 +382,9 @@ def test_removal_request_after_switching_back(tmp_path: Path, photos: FakePhotos
     # Without an id, or below a protected parent, only the exact flat title may match.
     assert "leaf_title" not in _removal_request(off, ALPS, "")
     _confirm(off, U1, "Immich/Family/Kids", "ID-2", "h-kids")
-    assert "leaf_title" not in _removal_request(off, "Immich/Family/Kids", "ID-2")
+    # Nested albums exist, so the protected parent folder still blocks removal in flat mode.
+    with pytest.raises(KeyError):
+        _removal_request(off, "Immich/Family/Kids", "ID-2")
 
 
 # --- Creation (AC 2, 5) ------------------------------------------------------------------------
@@ -649,3 +651,45 @@ def test_production_ledgers_follow_the_setting(
         monkeypatch.setattr(module, "ProvenanceLedger", _spy)
         call()
     assert modes == [nested] * 3
+
+
+def test_switching_back_keeps_folder_and_leaf_protection(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(
+        tmp_path / "state",
+        managed_album_prefixes=("Immich/",),
+        protected_albums=("Immich/Family", "Keep"),
+        folder_albums=True,
+    )
+    ledger.mark_nested_albums_used()
+    flat = ProvenanceLedger(
+        tmp_path / "state",
+        managed_album_prefixes=("Immich/",),
+        protected_albums=("Immich/Family", "Keep"),
+        folder_albums=False,
+    )
+    assert not flat.is_managed_album("Immich/Family/2024")
+    assert not flat.is_managed_album("Immich/Trips/Keep")
+    assert flat.is_managed_album("Immich/Trips/2024")
+
+
+def test_flat_mode_without_nested_albums_is_nfc_safe(tmp_path: Path) -> None:
+    nfd = unicodedata.normalize("NFD", "Immich/Café")
+    flat = ProvenanceLedger(
+        tmp_path / "state",
+        protected_albums=(unicodedata.normalize("NFC", "Immich/Café"),),
+    )
+    assert not flat.is_managed_album(nfd)
+
+
+def test_nested_marker_symlink_is_refused(tmp_path: Path) -> None:
+    from cloudalbumsync.exceptions import UnsafePathError
+
+    ledger = ProvenanceLedger(tmp_path / "state")
+    (tmp_path / "state" / "nested_albums.json").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(UnsafePathError):
+        ledger.nested_albums_used()
+
+
+def test_nested_marker_absent_state_dir(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(tmp_path / "missing", create=False)
+    assert ledger.nested_albums_used() is False

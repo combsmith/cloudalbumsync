@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import time
 from collections import deque
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 
 from ._safe_io import PinnedDir, bounded_iter_jsonl
 from .album_paths import normalize_album_name, split_album_path
+from .exceptions import UnsafePathError
 from .models import LedgerEntry, PhotoSnapshotItem, TombstoneRecord
 
 LEDGER_FILE = "bridge_writes.jsonl"
@@ -47,11 +49,12 @@ class ProvenanceLedger:
         self._album_prefixes_nfc = tuple(normalize_album_name(p) for p in managed_album_prefixes)
 
     def is_managed_album(self, album_name: str) -> bool:
-        if self.folder_albums:
+        if self.folder_albums or self.nested_albums_used():
             return self.is_managed_folder_album(album_name)
-        if not album_name or album_name in self.protected_albums:
+        name = normalize_album_name(album_name)
+        if not name or name in self._protected_nfc:
             return False
-        return any(album_name.startswith(prefix) for prefix in self.managed_album_prefixes)
+        return any(name.startswith(prefix) for prefix in self._album_prefixes_nfc)
 
     def is_managed_folder_album(self, album_name: str) -> bool:
         """Folder-aware check: guard the full path, every parent path, and the leaf title."""
@@ -123,7 +126,16 @@ class ProvenanceLedger:
 
     def nested_albums_used(self) -> bool:
         """Whether nested album creation was ever attempted, so nested albums may exist."""
-        return (self.state_dir / NESTED_ALBUMS_FILE).exists()
+        try:
+            with PinnedDir(self.state_dir) as pinned:
+                info = pinned.lstat(NESTED_ALBUMS_FILE)
+        except FileNotFoundError:
+            return False
+        if info is None:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            raise UnsafePathError(f"Refusing symlinked path: {self.state_dir / NESTED_ALBUMS_FILE}")
+        return True
 
     def mark_nested_albums_used(self) -> None:
         if not self.nested_albums_used():
