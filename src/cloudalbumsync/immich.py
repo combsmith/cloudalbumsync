@@ -205,7 +205,7 @@ class ImmichClient:
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
-        max_attempts: int = 3,
+        max_attempts: int = _MAX_ATTEMPTS,
     ) -> Any:
         """Send one logical request, retrying transient failures within a fixed total wait."""
         target = f"{method} {path}"
