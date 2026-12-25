@@ -25,6 +25,7 @@ from cloudalbumsync.exceptions import (
     TCCPermissionError,
 )
 from tests.macos27_photos_db import CORE_DATA_FTS_TABLE, add_core_data_fts_table, damage_table
+from tests.photos_schema import create_photos_schema
 
 
 def _make_photos_db(
@@ -35,13 +36,7 @@ def _make_photos_db(
     db_file = db_dir / "Photos.sqlite"
     conn = sqlite3.connect(db_file)
     conn.execute("PRAGMA journal_mode = WAL;")
-    conn.executescript(
-        """
-        CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZUUID TEXT);
-        CREATE TABLE ZADDITIONALASSETATTRIBUTES (Z_PK INTEGER PRIMARY KEY);
-        CREATE TABLE Z_METADATA (Z_UUID TEXT);
-        """
-    )
+    create_photos_schema(conn)
     conn.execute("INSERT INTO Z_METADATA (Z_UUID) VALUES (?)", (library_uuid,))
     conn.execute("INSERT INTO ZASSET (ZUUID) VALUES (?)", ("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",))
     conn.commit()
