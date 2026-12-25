@@ -9,7 +9,7 @@ This file is the single source of project-specific agent instructions, complemen
 
 - Read [docs/developer-quick-reference.md](docs/developer-quick-reference.md) before running local commands, editing modules, or regenerating dependency locks.
 - Read [docs/claude-code-settings.md](docs/claude-code-settings.md) before modifying `.claude/settings.json`.
-- Read [docs/adr/README.md](docs/adr/README.md) before changing spool pruning, dynamic skip-list logic, two-phase ledger confirmation, or the JXA/PhotoKit bridge.
+- Read [docs/adr/README.md](docs/adr/README.md) before changing spool pruning, dynamic skip-list logic, two-phase ledger confirmation, the JXA/PhotoKit bridge, or macOS test/hardware gating (ADR-0004).
 
 ## Project Overview & Architecture
 
@@ -56,3 +56,4 @@ This file is the single source of project-specific agent instructions, complemen
 - Do not add inline suppression markers without rule IDs and reasons (`tests/test_nosonar_markers.py`), and prefer refactoring over suppressions.
 - Keep `src/cloudalbumsync/` functions small, strictly typed (`mypy --strict`), and formatted with `ruff` (`line-length = 100`, Python 3.11 target).
 - Do **not** put `osxphotos` into `pyproject.toml` runtime `dependencies`; it ships macOS-only `pyobjc-*` wheels that break Linux CI hash-locked installs.
+- Follow [ADR-0004](docs/adr/0004-macos-testing-and-hardware-gating-strategy.md) for macOS test gating: keep multi-version checks hermetic in Linux/hosted-macOS CI, treat personal Mac validation as single latest-macOS milestone gates only, and never register a personal Mac as a public-repo self-hosted runner.
