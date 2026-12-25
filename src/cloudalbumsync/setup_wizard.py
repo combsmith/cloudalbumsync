@@ -377,6 +377,8 @@ def collect_from_answers(
     for key in SETUP_FIELD_KEYS:
         raw = _get(answers, key)
         if raw is not None:
+            if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+                raise ConfigError(f"Answer '{key}' must be a plain text or number value.")
             _set(settings, key, validate_setup_field(key, str(raw), settings))
     cfg = validate_settings(settings, config_path)
     if not readonly:
@@ -394,12 +396,12 @@ def write_setup(plan: SetupPlan, io: SetupIO) -> AppConfig:
     """Validate the whole plan, then write config (0600) and, if needed, the secrets file."""
     cfg = validate_settings(plan.settings, plan.config_path)
     target = plan.config_path
-    with PinnedDir(target.parent, create=True, mode=0o700) as pinned:
-        pinned.write_atomic(target.name, render_config(plan.settings), mode=0o600)
-    io.output_fn(f"Wrote {target} (mode 0600).")
     if plan.api_key is not None:
         secrets_path = write_secrets_file(_secrets_path(cfg), plan.api_key)
         io.output_fn(f"Stored the Immich API key in {secrets_path} (mode 0600).")
+    with PinnedDir(target.parent, create=True, mode=0o700) as pinned:
+        pinned.write_atomic(target.name, render_config(plan.settings), mode=0o600)
+    io.output_fn(f"Wrote {target} (mode 0600).")
     return load_config(target)
 
 

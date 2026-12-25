@@ -766,3 +766,10 @@ def test_cas_init_still_writes_starter(tmp_path: Path) -> None:
     assert main(["init", "--output", str(target)]) == 0
     assert _mode(target) == 0o600
     assert "nas.example.invalid" in target.read_text(encoding="utf-8")
+
+
+def test_answers_reject_non_scalar_values(tmp_path: Path) -> None:
+    answers = tmp_path / "a.yaml"
+    answers.write_text("state_dir: true\n")
+    with pytest.raises(ConfigError):
+        setup_wizard.collect_from_answers(tmp_path / "cfg" / "config.yaml", answers, SetupIO(), {})
