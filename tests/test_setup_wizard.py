@@ -887,7 +887,7 @@ class Final:
         self.plugins = root / "plugins"
         self.plugins.mkdir()
         self.link = self.plugins / "swiftbar.15m.sh"
-        self.report = _report()
+        self.report: dict[str, Any] | BaseException = _report()
         self.phases: dict[str, dict[str, Any]] | BaseException = _phases()
         self.calls: list[str] = []
         self.scripted = Scripted([])
@@ -988,6 +988,18 @@ def test_doctor_error_fails_setup_with_a_fix_and_keeps_files(
     assert f"ERROR {check}: it broke" in final.out
     assert fix in final.out[final.out.index("it broke") :]
     assert "\x1b" not in final.out
+    assert "were kept" in final.out
+    final.assert_files_kept()
+    final.assert_nothing_installed()
+
+
+@pytest.mark.parametrize("phases", [{}, {"spool": {"status": "ok"}}])
+def test_dry_run_missing_phase_keys_fails_cleanly_and_keeps_files(
+    final: Final, phases: dict[str, dict[str, Any]]
+) -> None:
+    final.phases = phases
+    assert final.interactive() == 1
+    assert "Dry run: FAILED" in final.out
     assert "were kept" in final.out
     final.assert_files_kept()
     final.assert_nothing_installed()

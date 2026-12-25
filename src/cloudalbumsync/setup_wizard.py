@@ -725,12 +725,16 @@ def _run_dry_run(cfg: AppConfig, checks: FinalChecks, io: SetupIO) -> bool:
     except (CloudAlbumSyncError, OSError, subprocess.SubprocessError, sqlite3.Error) as exc:
         fix = next((text for kind, text in _DRY_RUN_FIXES if isinstance(exc, kind)), _RERUN_FIX)
         return _dry_run_failed(io, exc, fix)
-    spool = phases["spool"]
-    status = str(spool["status"])
+    spool = phases.get("spool")
+    if not isinstance(spool, Mapping):
+        return _dry_run_failed(io, "the export check did not return a result", _RERUN_FIX)
+    status = str(spool.get("status", ""))
     if status != "ok":
         reason = f"the export check stopped ({status}): {spool.get('detail', '')}"
         return _dry_run_failed(io, reason, _EXPORT_FIXES.get(status, _RERUN_FIX))
-    transfer, bridge = phases["transfer"], phases["bridge"]
+    transfer, bridge = phases.get("transfer"), phases.get("bridge")
+    if not isinstance(transfer, Mapping) or not isinstance(bridge, Mapping):
+        return _dry_run_failed(io, "the dry run stopped before all phases finished", _RERUN_FIX)
     io.output_fn(
         f"Dry run: ok (export checked; {transfer['files_transferred']} file(s) waiting for the "
         f"NAS; {bridge['ops_planned']} change(s) planned for Photos)"
