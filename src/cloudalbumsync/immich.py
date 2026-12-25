@@ -368,6 +368,7 @@ def load_immich_canary(state_dir: Path) -> ImmichCanary | None:
         or not (offline is None or _is_count(offline))
         or not _is_count(raw.get("live_count"))
         or not _is_count(raw.get("matched_count"))
+        or raw["matched_count"] > raw["live_count"]
         or not isinstance(checked_at, (int, float))
         or isinstance(checked_at, bool)
         or not math.isfinite(checked_at)

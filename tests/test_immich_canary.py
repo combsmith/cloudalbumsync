@@ -336,6 +336,7 @@ _VALID: dict[str, Any] = {
         json.dumps({**_VALID, "warnings": [{}]}),
         json.dumps({**_VALID, "live_count": -1}),
         json.dumps({**_VALID, "matched_count": True}),
+        json.dumps({**_VALID, "live_count": 1, "matched_count": 2}),
         json.dumps({**_VALID, "offline_count": "3"}),
         json.dumps({**_VALID, "checked_at": float("nan")}),
         json.dumps({**_VALID, "checked_at": "now"}),
