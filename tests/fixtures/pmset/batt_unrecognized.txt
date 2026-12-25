@@ -1,0 +1,2 @@
+Now drawing from 'UPS Power'
+ -Example UPS (id=1234567)	100%; AC Power; Battery Power present: true

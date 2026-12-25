@@ -1,0 +1,12 @@
+System-wide power settings:
+Currently in use:
+ standby              1
+ Sleep On Power Button 1
+ hibernatefile        /var/vm/sleepimage
+ powernap             1
+ disksleep            10
+ sleep                1 (sleep prevented by sharingd)
+ hibernatemode        3
+ displaysleep         2
+ powermode            2
+ womp                 0
