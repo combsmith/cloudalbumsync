@@ -329,10 +329,15 @@ def test_maybe_backup_export_db_defers_on_low_disk(tmp_path: Path) -> None:
 # --- file_expectations (issue #32) -------------------------------------------------------------
 
 U2 = "22222222-2222-4222-8222-222222222222"
+OWN_DIR = "/volume1/photos/cas"
+
+
+def _marker(library_uuid: str) -> str:
+    return json.dumps({"library_uuid": library_uuid, "created_at": 1.0})
 
 
 def _ok_runner() -> FakeNas:
-    return FakeNas()
+    return FakeNas({OWN_DIR: _marker(LIB_UUID)})
 
 
 def _run(cfg: AppConfig, store: SyncStateStore, **kwargs: Any) -> TransferRunResult:
@@ -428,12 +433,13 @@ def test_no_expectations_for_changed_or_incomplete_assets(tmp_path: Path) -> Non
         ],
     )
 
+    nas = FakeNas({OWN_DIR: _marker(LIB_UUID)})
+
     def mutate_during_rsync(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         if cmd[0].endswith("rsync"):
             files["2026/a_11111111.heic.xmp"].write_bytes(b"edited-mid-transfer")
         return nas(cmd, **_kw)
 
-    nas = FakeNas()
     res = _run(cfg, store, runner=mutate_during_rsync)
     assert res.files_pruned == 0
     assert store.list_file_expectations() == {}
@@ -640,16 +646,11 @@ def test_build_file_expectations_deduplicates_relpath_upstream(tmp_path: Path) -
 # --- nested library folders ---------------------------------------------------------------
 
 OTHER_UUID = "99999999-8888-4777-8666-555555555555"
-OWN_DIR = "/volume1/photos/cas"
 TRUSTED = "cloudalbumsync.transfer.resolve_trusted_binary"
 
 
 def _proc(rc: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=[], returncode=rc, stdout=out, stderr=err)
-
-
-def _marker(library_uuid: str) -> str:
-    return json.dumps({"library_uuid": library_uuid, "created_at": 1.0})
 
 
 class FakeNas:
