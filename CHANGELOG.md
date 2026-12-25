@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Treat an empty `.cas-library.json` on the NAS as corrupt: transfers refuse to run instead of overwriting it, and `--probe-remote` reports `marker_corrupt` (#92).
 - `cas setup` with an existing custom `--config` that omits `secrets_file` now stores the API key in `secrets.env` next to that config instead of the default secrets file (#92).
 - Stop exporting and transferring unselected burst frames again on every run: the Photos snapshot now lists every frame of a burst, so a synced frame stays in `skip_uuids.txt` until it changes. Frames synced by earlier versions are exported one more time and then settle (#80).
+- Remember which Photos writes had started when a run is cut short: each `osascript` batch is saved in `bridge_add_intents.json` (mode `0600`) before it runs, and writes with an unknown result are held back until a newer Photos snapshot shows which albums, keywords and favorites were applied. A batch timeout is now a normal bridge error (exit code 1) instead of a traceback, an album added before a later album failed stays removable, and a crashed `AlbumRemoveHelper` no longer turns its own removals into tombstones (#59).
 
 ## [0.1.0] - 2026-12-23
 

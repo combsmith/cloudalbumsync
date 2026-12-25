@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,9 @@ from .swift_helper import SwiftHelper, compile_swift_helper
 
 SNAPSHOT_FILE = "photos_snapshot.json"
 SNAPSHOT_SHA_FILE = "photos_snapshot.sha256"
+
+# `AlbumRemoveHelper.swift` exits 2 (bad request) and 3 (no permission) before any change.
+HELPER_UNCHANGED_EXIT_CODES = frozenset({2, 3})
 
 # Zero interpolated user data: payload path is passed strictly via argv[0].
 JXA_APPLY_SCRIPT = r"""
@@ -433,6 +437,8 @@ def apply_jxa_batches(
         for key, e in _latest_entries_by_op(ledger.read_entries()).items()
         if e.status in ("pending_sqlite_visibility", "quarantined_unwritable")
     }
+    # The outcome of a kept intent is unknown until a newer snapshot resolves it.
+    in_flight.update(ledger.load_add_intents())
     add_ops = [op for op in add_ops if (op.uuid, op.op_hash) not in in_flight]
     if not add_ops:
         return 0, 0
@@ -449,34 +455,21 @@ def apply_jxa_batches(
         ]
         if not batch:
             continue
-        payload = _batch_payload(batch, config=config, ledger=ledger)
-        payload_name = f".jxa-batch-{os.getpid()}-{idx}.json"
-        with PinnedDir(config.state_dir, create=True) as pinned:
-            payload_path = pinned.write_atomic(payload_name, payload, mode=0o600)
-            try:
-                proc = runner(
-                    [osascript, "-l", "JavaScript", "-", str(payload_path)],
-                    input=JXA_APPLY_SCRIPT,
-                    capture_output=True,
-                    text=True,
-                    timeout=300,
-                    check=False,
-                )
-            finally:
-                pinned.unlink(payload_name, missing_ok=True)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout).strip()
-            if "-1743" in err or "not authorized" in err.lower():
-                raise TCCPermissionError(
-                    "Automation permission denied (-1743) while applying metadata to Photos.app."
-                )
-            raise MetadataBridgeError(f"JXA batch failed (exit={proc.returncode}): {err[:300]}")
+        intents = [_add_intent(op, watermark=watermark, now=now) for op in batch]
+        stdout = _run_jxa_batch(
+            osascript,
+            _batch_payload(batch, config=config, ledger=ledger),
+            f".jxa-batch-{os.getpid()}-{idx}.json",
+            intents=intents,
+            ledger=ledger,
+            runner=runner,
+        )
 
         failures: list[str] = []
         try:
             new_entries, batch_applied, batch_missing = _process_jxa_results(
                 batch,
-                proc.stdout,
+                stdout,
                 applied_state=applied_state,
                 missing_state=missing_state,
                 watermark=watermark,
@@ -489,11 +482,24 @@ def apply_jxa_batches(
                 partial.missing,
             )
             failures = partial.errors
+            # Nested albums are only removable by id, so keep the ids a failed row reported.
+            ledger.record_add_intents(
+                [
+                    replace(intent, album_ids=partial.album_ids[intent.uuid])
+                    for intent in intents
+                    if intent.uuid in partial.album_ids
+                ]
+            )
         applied_count += batch_applied
         missing_count += batch_missing
         ledger.append_entries(new_entries)
         ledger.save_json_state(APPLIED_STATE_FILE, applied_state)
         ledger.save_json_state(MISSING_STATE_FILE, missing_state)
+        # Errors and operations without a result row keep their intent.
+        ledger.clear_add_intents(
+            {(entry.uuid, entry.op_hash) for entry in new_entries}
+            | {(op.uuid, op.op_hash) for op in batch if missing_state.get(op.uuid) == op.op_hash}
+        )
         if failures:
             raise MetadataBridgeError(
                 f"JXA failed for {len(failures)} operation(s): " + "; ".join(failures[:5])
@@ -502,17 +508,83 @@ def apply_jxa_batches(
     return applied_count, missing_count
 
 
+def _add_intent(op: WritebackOperation, *, watermark: float, now: float) -> LedgerEntry:
+    return LedgerEntry(
+        uuid=op.uuid,
+        op_hash=op.op_hash,
+        status="intent",
+        timestamp=now,
+        albums_added=op.albums_to_add,
+        keywords_added=op.keywords_to_add,
+        favorite=op.favorite,
+        watermark=watermark,
+    )
+
+
+def _run_jxa_batch(
+    osascript: str,
+    payload: str,
+    payload_name: str,
+    *,
+    intents: list[LedgerEntry],
+    ledger: ProvenanceLedger,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> str:
+    """Run one batch with its intents saved first; clear them only if nothing can have changed."""
+    keys = {(intent.uuid, intent.op_hash) for intent in intents}
+    with PinnedDir(ledger.state_dir, create=True) as pinned:
+        payload_path = pinned.write_atomic(payload_name, payload, mode=0o600)
+        try:
+            ledger.record_add_intents(intents)
+            proc = runner(
+                [osascript, "-l", "JavaScript", "-", str(payload_path)],
+                input=JXA_APPLY_SCRIPT,
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise MetadataBridgeError(
+                f"JXA batch did not finish within {exc.timeout:g} seconds; its write intents are "
+                "kept until a newer Photos snapshot shows what was applied"
+            ) from exc
+        except OSError as exc:
+            # Launch failure: osascript never ran, so nothing was written to Photos.
+            ledger.clear_add_intents(keys)
+            raise MetadataBridgeError(
+                f"JXA batch could not launch ({type(exc).__name__}); write intents cleared"
+            ) from exc
+        finally:
+            pinned.unlink(payload_name, missing_ok=True)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        if "-1743" in err or "not authorized" in err.lower():
+            ledger.clear_add_intents(keys)
+            raise TCCPermissionError(
+                "Automation permission denied (-1743) while applying metadata to Photos.app."
+            )
+        raise MetadataBridgeError(f"JXA batch failed (exit={proc.returncode}): {err[:300]}")
+    return proc.stdout
+
+
 class _PartialJxaFailure(Exception):
     """Internal: carries successful results alongside per-asset JXA errors."""
 
     def __init__(
-        self, entries: list[LedgerEntry], applied: int, missing: int, errors: list[str]
+        self,
+        entries: list[LedgerEntry],
+        applied: int,
+        missing: int,
+        errors: list[str],
+        album_ids: dict[str, dict[str, str]],
     ) -> None:
         super().__init__("; ".join(errors))
         self.entries = entries
         self.applied = applied
         self.missing = missing
         self.errors = errors
+        self.album_ids = album_ids
 
 
 def _process_jxa_results(
@@ -528,27 +600,31 @@ def _process_jxa_results(
         rows = json.loads(stdout)
     except json.JSONDecodeError as exc:
         raise MetadataBridgeError(f"Invalid JSON returned by JXA batch: {exc}") from exc
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise MetadataBridgeError("Unexpected JSON returned by JXA batch: not a list of results")
     by_uuid = {op.uuid: op for op in batch}
     entries: list[LedgerEntry] = []
     applied = 0
     missing = 0
     errors: list[str] = []
+    failed_album_ids: dict[str, dict[str, str]] = {}
     for row in rows:
         uid = str(row.get("uuid", "")).upper()
         op = by_uuid.get(uid)
         if op is None:
             continue
         status = str(row.get("status", "error"))
+        album_ids = {str(k): str(v) for k, v in dict(row.get("album_ids") or {}).items()}
         if status == "missing":
             missing_state[uid] = op.op_hash
             missing += 1
             continue
         if status != "ok":
             errors.append(f"{uid}: {str(row.get('error', status))[:200]}")
+            failed_album_ids[uid] = album_ids
             continue
         missing_state.pop(uid, None)
         applied_state[uid] = op.op_hash
-        album_ids = {str(k): str(v) for k, v in dict(row.get("album_ids", {})).items()}
         entries.append(
             LedgerEntry(
                 uuid=uid,
@@ -565,7 +641,7 @@ def _process_jxa_results(
         applied += 1
     if errors:
         # Persist what succeeded first (caller), then surface the failures.
-        raise _PartialJxaFailure(entries, applied, missing, errors)
+        raise _PartialJxaFailure(entries, applied, missing, errors, failed_album_ids)
     return entries, applied, missing
 
 
@@ -612,6 +688,20 @@ def _removal_request(
     return request
 
 
+def _parse_removal_output(stdout: str) -> tuple[dict[str, Any], int, int]:
+    """Return the helper's report with its removed and skipped counts, or raise if unreadable."""
+    try:
+        result = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise MetadataBridgeError(f"Invalid JSON returned by AlbumRemoveHelper: {exc}") from exc
+    if not isinstance(result, dict):
+        raise MetadataBridgeError("AlbumRemoveHelper returned a non-object JSON payload")
+    removed, skipped = result.get("removed_count"), result.get("skipped_count", 0)
+    if not isinstance(removed, int) or not isinstance(skipped, int):
+        raise MetadataBridgeError("AlbumRemoveHelper returned no valid removal counts")
+    return result, removed, skipped
+
+
 def run_photokit_removals(
     ops: list[WritebackOperation],
     *,
@@ -630,13 +720,17 @@ def run_photokit_removals(
     if not requests:
         return 0
     pairs = [(r["uuid"], r["album_title"]) for r in requests]
+    # An intent kept from an earlier run may stand for a committed removal, so a failure of this
+    # run proves nothing about it.
+    earlier = ledger._load_bridge_removals()
+    new_pairs = [pair for pair in pairs if pair not in earlier]
     # Persist crash-safe removal intent before mutating; finalize per request after execution.
     ledger.record_bridge_removals(pairs, status="intent")
 
     # Pre-mutation failures (compile / payload write) provably changed nothing: clear intents.
-    # A timeout or launch failure while the helper runs leaves per-request outcomes unknown (it
-    # may have committed some removals), so those intents are retained: clearing them would let a
-    # later snapshot misread a committed bridge removal as a user deletion.
+    # The helper commits one removal at a time, so a timeout, a crash or unreadable output leaves
+    # per-request outcomes unknown. Those intents are retained: clearing them would let a later
+    # snapshot misread a committed bridge removal as a user deletion.
     req_name = f".remove-req-{os.getpid()}.json"
     pinned_ctx: PinnedDir | None = None
     try:
@@ -658,7 +752,7 @@ def run_photokit_removals(
     except Exception:
         if pinned_ctx is not None:
             pinned_ctx.close()
-        ledger.clear_bridge_removal_intents(pairs)
+        ledger.clear_bridge_removal_intents(new_pairs)
         raise
     assert pinned_ctx is not None
     try:
@@ -677,7 +771,7 @@ def run_photokit_removals(
         ) from exc
     except OSError as exc:
         # Launch failure: the helper never ran, so nothing was mutated.
-        ledger.clear_bridge_removal_intents(pairs)
+        ledger.clear_bridge_removal_intents(new_pairs)
         raise MetadataBridgeError(
             f"AlbumRemoveHelper could not launch ({type(exc).__name__}); removal intents cleared"
         ) from exc
@@ -686,21 +780,12 @@ def run_photokit_removals(
         pinned_ctx.close()
 
     if proc.returncode != 0:
-        ledger.clear_bridge_removal_intents(pairs)
+        if proc.returncode in HELPER_UNCHANGED_EXIT_CODES:
+            ledger.clear_bridge_removal_intents(new_pairs)
         raise MetadataBridgeError(
             f"AlbumRemoveHelper failed (exit={proc.returncode}): {proc.stderr.strip()[:300]}"
         )
-    try:
-        result = json.loads(proc.stdout) if proc.stdout.strip() else {}
-    except json.JSONDecodeError as exc:
-        ledger.clear_bridge_removal_intents(pairs)
-        raise MetadataBridgeError(f"Invalid JSON returned by AlbumRemoveHelper: {exc}") from exc
-    if not isinstance(result, dict):
-        ledger.clear_bridge_removal_intents(pairs)
-        raise MetadataBridgeError("AlbumRemoveHelper returned a non-object JSON payload")
-
-    removed = int(result.get("removed_count", 0))
-    skipped = int(result.get("skipped_count", 0))
+    result, removed, skipped = _parse_removal_output(proc.stdout)
     raw_removed = result.get("removed")
     raw_failures = result.get("failures")
     failure_msgs: list[str] = []
@@ -718,19 +803,21 @@ def run_photokit_removals(
                 title = str(item["album_title"])
                 failed_pairs.append((uid, title))
                 failure_msgs.append(f"{uid}:{title} ({str(item.get('reason', 'failed'))[:120]})")
-        unaccounted = set(pairs) - set(completed_pairs) - set(failed_pairs)
-        if unaccounted and (skipped > 0 or len(completed_pairs) < len(pairs)):
-            failed_pairs.extend(sorted(unaccounted))
+        # A request without a reported outcome keeps its intent.
+        for uid, title in sorted(set(pairs) - set(completed_pairs) - set(failed_pairs)):
+            failure_msgs.append(f"{uid}:{title} (no outcome reported)")
     elif skipped == 0 and removed == len(pairs):
         completed_pairs = list(pairs)
         failed_pairs = []
     else:
         completed_pairs = []
-        failed_pairs = list(pairs)
-        if skipped > 0 or removed != len(pairs):
-            failure_msgs.append(f"removed={removed}, skipped={skipped}, expected={len(pairs)}")
+        # A partial count does not say which albums were removed, so those intents are kept.
+        failed_pairs = list(pairs) if removed == 0 else []
+        failure_msgs.append(f"removed={removed}, skipped={skipped}, expected={len(pairs)}")
 
-    ledger.finalize_bridge_removals(completed=completed_pairs, failed=failed_pairs)
+    ledger.finalize_bridge_removals(
+        completed=completed_pairs, failed=[pair for pair in failed_pairs if pair not in earlier]
+    )
     removed_state: dict[str, Any] = ledger.load_json_state(REMOVED_STATE_FILE, {})
     removed_state["last_removed_count"] = removed
     removed_state["last_skipped_count"] = skipped
