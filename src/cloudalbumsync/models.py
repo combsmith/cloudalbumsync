@@ -82,6 +82,8 @@ class AppConfig:
     photos: PhotosConfig
     secrets_file: Path | None = None
     config_path: Path | None = None
+    # Named profile the config file belongs to; None for the default configuration.
+    profile: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to plain JSON-safe primitives."""

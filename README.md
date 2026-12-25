@@ -99,6 +99,7 @@
 | --- | --- |
 | `cas setup [--answers FILE]` | Ask for each setting, validate, check the NAS and Immich, and write `config.yaml` plus the `secrets.env` API key (both mode `0600`) |
 | `cas init` | Write starter `~/.config/cloudalbumsync/config.yaml` (mode `0600`) |
+| `cas --profile NAME <command>` | Run a command for a [named profile](#several-photos-libraries-profiles) |
 | `cas sync [--dry-run]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
 | `cas export [--dry-run]` | Run Phase 1 local APFS spool export only |
 | `cas transfer [--dry-run]` | Run Phase 2 `openrsync` NAS transfer and TOCTOU-safe prune |
@@ -110,6 +111,30 @@
 | `cas launchd {render,install,uninstall,status}` | Manage `Aqua` LaunchAgents; `install` also records the Python binary that holds your privacy grants |
 
 If a Python upgrade changes that binary, `cas doctor` lists what to grant again under Privacy & Security, and `cas status` and SwiftBar show a warning until you run `cas launchd install` again.
+
+## Several Photos Libraries (Profiles)
+
+Keep one named profile per extra library and select it with `--profile`, before the command:
+
+```bash
+cas --profile archive init      # writes ~/.config/cloudalbumsync/profiles/archive.yaml (mode 0600)
+cas --profile archive doctor    # after you edit that file
+cas --profile archive sync --dry-run
+```
+
+Names use 1 to 32 lowercase letters, digits and hyphens, and `default` is reserved. In the new file, set at least `photos.library_path`, `nas`, and `immich`. Unless the file sets them, a profile named `archive` uses:
+
+| Setting | Default for the profile `archive` |
+| --- | --- |
+| `state_dir` | `~/Library/Application Support/CloudAlbumSync-profiles/archive` |
+| `spool.dir` | `~/Library/Caches/CloudAlbumSync-profiles/archive/spool` |
+| `secrets_file` | `~/.config/cloudalbumsync/secrets.archive.env` |
+| `immich.keychain_account` | `immich-archive` |
+
+- Store the profile's Immich key in its own secrets file (mode `0600`, same `CLOUDALBUMSYNC_IMMICH_API_KEY=<key>` line) or Keychain account. A named profile never uses the `CLOUDALBUMSYNC_IMMICH_API_KEY` environment variable, so it cannot pick up another person's key by accident.
+- To share one key between two of your own libraries, name the same `secrets_file` or `keychain_account` in both files.
+- `--profile` cannot be combined with `--config`. Passing the profile's file with `--config` does the same as `--profile`.
+- `cas setup` and `cas launchd` do not support named profiles yet, so run their syncs yourself. The MCP server reports only the default configuration.
 
 ## Nested Photos Folders (Experimental)
 

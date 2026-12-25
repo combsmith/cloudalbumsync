@@ -19,9 +19,15 @@ from .canary import (
     verify_photos_library_schema,
     verify_system_photo_library,
 )
-from .config import DEFAULT_CONFIG_PATH, load_config, render_default_config
+from .config import (
+    DEFAULT_CONFIG_PATH,
+    load_config,
+    profile_init_command,
+    render_default_config,
+    render_profile_config,
+)
 from .credentials import resolve_immich_api_key
-from .exceptions import CloudAlbumSyncError, ImmichApiError
+from .exceptions import CloudAlbumSyncError, ConfigError, ImmichApiError
 from .health import evaluate_health, render_dashboard_html, render_swiftbar, run_doctor
 from .immich import (
     OFFLINE_PAGE_SIZE,
@@ -49,6 +55,7 @@ from .photos_jxa import (
     run_photokit_removals,
     snapshot_watermark,
 )
+from .profiles import profile_config_path, profile_from_config_path
 from .reconciler import reconcile_operations
 from .remote_probe import probe_remote
 from .sanitizers import redact_sensitive_text, terminal_safe_text
@@ -69,11 +76,23 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="cas",
         description="CloudAlbumSync — macOS Photos Library to NAS & Immich Sync",
     )
-    parser.add_argument("--config", type=Path, default=None, help="Explicit config YAML path.")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--config", type=Path, default=None, help="Explicit config YAML path.")
+    source.add_argument(
+        "--profile",
+        default=None,
+        metavar="NAME",
+        help="Named profile (~/.config/cloudalbumsync/profiles/NAME.yaml).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     init_p = sub.add_parser("init", help="Write starter config YAML (mode 0600).")
-    init_p.add_argument("--output", type=Path, default=DEFAULT_CONFIG_PATH)
+    init_p.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Path to write instead of the default config; not allowed with --profile.",
+    )
 
     setup_p = sub.add_parser(
         "setup",
@@ -231,6 +250,7 @@ def _fetch_bridge_records(
         secrets_file=config.secrets_file,
         credential_helper=config.immich.credential_helper,
         keychain_account=config.immich.keychain_account,
+        profile=config.profile,
     )
     if not api_key:
         raise CloudAlbumSyncError("Immich API key not configured.")
@@ -437,6 +457,44 @@ def _has_error_check(checks: dict[str, Any]) -> bool:
     return any(_check_failed(value) for value in checks.values())
 
 
+def _select_profile(args: argparse.Namespace) -> str | None:
+    """Point `args.config` at the `--profile` file; return the profile the config belongs to."""
+    if args.profile is not None:
+        args.config = profile_config_path(args.profile)
+    return None if args.config is None else profile_from_config_path(args.config)
+
+
+def _handle_init(args: argparse.Namespace, profile: str | None) -> None:
+    if args.output is not None and args.profile is not None:
+        raise ConfigError("--output cannot be combined with --profile")
+    # `init` ignores --config, except for a file in the profiles folder.
+    output = args.output or (args.config if profile is not None else DEFAULT_CONFIG_PATH)
+    output = output.expanduser()
+    profile = profile_from_config_path(output)
+    if profile is None:
+        target, text = output.resolve(), render_default_config()
+    else:
+        target, text = output.parent.resolve() / output.name, render_profile_config(profile)
+    with PinnedDir(target.parent, create=True, mode=0o700) as pinned:
+        pinned.write_atomic(target.name, text, mode=0o600)
+    print(f"Initialized starter config at {target} (mode 0600)")
+
+
+def _refuse_for_profile(command: str, profile: str | None) -> None:
+    """Stop commands that would write files shared by all profiles."""
+    if profile is None or command not in ("setup", "launchd"):
+        return
+    if command == "setup":
+        raise ConfigError(
+            f"'cas setup' is not supported for named profiles. Run "
+            f"'{profile_init_command(profile)}' and edit the file it writes."
+        )
+    raise ConfigError(
+        f"'cas launchd' is not supported for named profiles yet (profile {profile!r}): "
+        "LaunchAgents exist only for the default configuration. Nothing was changed."
+    )
+
+
 def _handle_launchd(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     if args.launchd_cmd == "render":
@@ -491,11 +549,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
+        profile = _select_profile(args)
+        _refuse_for_profile(args.command, profile)
         if args.command == "init":
-            target = args.output.expanduser().resolve()
-            with PinnedDir(target.parent, create=True, mode=0o700) as pinned:
-                pinned.write_atomic(target.name, render_default_config(), mode=0o600)
-            print(f"Initialized starter config at {target} (mode 0600)")
+            _handle_init(args, profile)
             return 0
         if args.command == "setup":
             return run_setup(args.config, answers_path=args.answers)

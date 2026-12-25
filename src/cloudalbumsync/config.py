@@ -5,9 +5,9 @@ from __future__ import annotations
 import copy
 import math
 import os
-import unicodedata
 import urllib.parse
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +23,23 @@ from ._safe_io import (
 from .canary import detect_system_photo_library
 from .exceptions import ConfigError
 from .models import AppConfig, ImmichConfig, NasConfig, PhotosConfig, SpoolConfig
+from .profiles import (
+    CONFIG_DIR,
+    fold_path,
+    profile_config_path,
+    profile_from_config_path,
+    profile_keychain_account,
+    profile_secrets_path,
+    profile_spool_dir,
+    profile_state_dir,
+)
 
-DEFAULT_CONFIG_DIR = Path.home() / ".config" / "cloudalbumsync"
+DEFAULT_CONFIG_DIR = CONFIG_DIR
 DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "config.yaml"
 DEFAULT_SECRETS_PATH = DEFAULT_CONFIG_DIR / "secrets.env"
 DEFAULT_STATE_DIR = Path.home() / "Library" / "Application Support" / "CloudAlbumSync"
 DEFAULT_SPOOL_DIR = Path.home() / "Library" / "Caches" / "CloudAlbumSync" / "spool"
+DEFAULT_KEYCHAIN_ACCOUNT = "immich"
 DEFAULT_PHOTOS_LIBRARY = Path.home() / "Pictures" / "Photos Library.photoslibrary"
 VALID_IMMICH_MODES = frozenset({"immich_api", "jsonl_queue", "disabled"})
 VALID_CONFLICT_POLICIES = frozenset({"fill_empty_only", "immich_wins"})
@@ -72,8 +83,8 @@ def _as_str_tuple(val: Any, label: str) -> tuple[str, ...]:
     return tuple(item for item in val if item)
 
 
-def _parse_spool(raw: dict[str, Any], state_dir: Path) -> SpoolConfig:
-    spool_dir = _expand_path(raw.get("dir", str(DEFAULT_SPOOL_DIR)), "spool.dir")
+def _parse_spool(raw: dict[str, Any], state_dir: Path, default_dir: Path) -> SpoolConfig:
+    spool_dir = _expand_path(raw.get("dir", str(default_dir)), "spool.dir")
     if _paths_overlap(spool_dir, state_dir):
         raise ConfigError(
             "spool.dir and state_dir must be strictly disjoint so export.db is never "
@@ -137,7 +148,7 @@ def _check_external_root(external_root: str) -> str:
     return external_root
 
 
-def _parse_immich(raw: dict[str, Any]) -> ImmichConfig:
+def _parse_immich(raw: dict[str, Any], default_account: str) -> ImmichConfig:
     mode = str(raw.get("mode", "immich_api")).strip()
     if mode not in VALID_IMMICH_MODES:
         raise ConfigError(f"immich.mode must be one of {sorted(VALID_IMMICH_MODES)}, got {mode!r}")
@@ -155,7 +166,7 @@ def _parse_immich(raw: dict[str, Any]) -> ImmichConfig:
         url=url,
         external_root=external_root,
         queue_path=queue_path,
-        keychain_account=str(raw.get("keychain_account", "immich")).strip(),
+        keychain_account=str(raw.get("keychain_account", default_account)).strip(),
         credential_helper=str(raw.get("credential_helper", "")).strip(),
         request_timeout_seconds=max(5.0, float(raw.get("request_timeout_seconds", 30.0))),
         expect_readonly_mount=_as_bool(
@@ -213,12 +224,30 @@ def _parse_photos(raw: dict[str, Any]) -> PhotosConfig:
     )
 
 
-def load_config(path: Path | None = None, *, verify_permissions: bool = True) -> AppConfig:
-    """Load and validate configuration from XDG config path (never implicitly from CWD)."""
+def profile_init_command(profile: str | None) -> str:
+    """Return the `cas init` command line that creates this profile's config."""
+    return "cas init" if profile is None else f"cas --profile {profile} init"
+
+
+def load_config(
+    path: Path | None = None, *, profile: str | None = None, verify_permissions: bool = True
+) -> AppConfig:
+    """Load and validate configuration from XDG config path (never implicitly from CWD).
+
+    `profile` selects `profiles/<name>.yaml`; passing that file as `path` gives the same result.
+    """
+    if profile is not None:
+        if path is not None:
+            raise ConfigError("A profile and an explicit config path cannot be combined")
+        path = profile_config_path(profile)
     raw_path = (path or DEFAULT_CONFIG_PATH).expanduser()
     cfg_path = raw_path.parent.resolve() / raw_path.name
+    profile = profile_from_config_path(cfg_path)
     if not os.path.lexists(cfg_path):
-        raise ConfigError(f"Configuration file not found: {cfg_path}. Run 'cas init' first.")
+        raise ConfigError(
+            f"Configuration file not found: {cfg_path}. "
+            f"Run '{profile_init_command(profile)}' first."
+        )
     if verify_permissions:
         verify_owner_only_file(cfg_path, allow_root=True, require_private=True)
         with (
@@ -236,18 +265,13 @@ def load_config(path: Path | None = None, *, verify_permissions: bool = True) ->
         raise ConfigError(f"Configuration root must be a YAML mapping: {cfg_path}")
 
     try:
-        return _build_config(raw, cfg_path)
+        return _build_config(raw, cfg_path, profile)
     except (ValueError, TypeError, OverflowError) as exc:
         raise ConfigError(f"Invalid value in {cfg_path}: {exc}") from exc
 
 
-def _fold(path: Path) -> Path:
-    """Case/Unicode-fold a path so APFS case-insensitive aliases compare equal."""
-    return Path(unicodedata.normalize("NFC", str(path)).casefold())
-
-
 def _paths_overlap(a: Path, b: Path) -> bool:
-    fa, fb = _fold(a), _fold(b)
+    fa, fb = fold_path(a), fold_path(b)
     return fa == fb or fa.is_relative_to(fb) or fb.is_relative_to(fa)
 
 
@@ -259,21 +283,49 @@ def _check_spool_library_disjoint(spool_dir: Path, library_path: Path) -> None:
         )
 
 
-def _build_config(raw: dict[str, Any], cfg_path: Path) -> AppConfig:
-    state_dir = _expand_path(raw.get("state_dir", str(DEFAULT_STATE_DIR)), "state_dir")
-    secrets_raw = raw.get("secrets_file", str(DEFAULT_SECRETS_PATH))
+@dataclass(frozen=True)
+class _Defaults:
+    """Values used for the settings that must differ between profiles."""
+
+    state_dir: Path
+    spool_dir: Path
+    secrets_file: Path
+    keychain_account: str
+
+
+def _defaults_for(profile: str | None) -> _Defaults:
+    if profile is None:
+        return _Defaults(
+            state_dir=DEFAULT_STATE_DIR,
+            spool_dir=DEFAULT_SPOOL_DIR,
+            secrets_file=DEFAULT_SECRETS_PATH,
+            keychain_account=DEFAULT_KEYCHAIN_ACCOUNT,
+        )
+    return _Defaults(
+        state_dir=profile_state_dir(profile),
+        spool_dir=profile_spool_dir(profile),
+        secrets_file=profile_secrets_path(profile),
+        keychain_account=profile_keychain_account(profile),
+    )
+
+
+def _build_config(raw: dict[str, Any], cfg_path: Path, profile: str | None) -> AppConfig:
+    defaults = _defaults_for(profile)
+    state_dir = _expand_path(raw.get("state_dir", str(defaults.state_dir)), "state_dir")
+    secrets_raw = raw.get("secrets_file", str(defaults.secrets_file))
     secrets_file = _expand_lexical_file(secrets_raw, "secrets_file") if secrets_raw else None
-    spool = _parse_spool(_as_dict(raw, "spool"), state_dir)
+    spool = _parse_spool(_as_dict(raw, "spool"), state_dir, defaults.spool_dir)
     photos = _parse_photos(_as_dict(raw, "photos"))
     _check_spool_library_disjoint(spool.dir, photos.library_path)
     return AppConfig(
         state_dir=state_dir,
         spool=spool,
         nas=_parse_nas(_as_dict(raw, "nas")),
-        immich=_parse_immich(_as_dict(raw, "immich")),
+        immich=_parse_immich(_as_dict(raw, "immich"), defaults.keychain_account),
         photos=photos,
         secrets_file=secrets_file,
         config_path=cfg_path,
+        profile=profile,
     )
 
 
@@ -333,6 +385,29 @@ photos:
 """
 
 
+_STARTER_REMOTE_PATH = "/volume1/photos/cloudalbumsync"
+_PER_PROFILE_LINES = ("state_dir:", "secrets_file:", "  dir:", "  keychain_account:")
+
+
+def render_profile_config(profile: str) -> str:
+    """Return the starter YAML for a named profile, without the per-profile settings.
+
+    Those settings would point the profile at the default profile's files and API key.
+    """
+    header = f"""# CloudAlbumSync configuration for the profile "{profile}" (required mode: 0600)
+# Never store API keys here. Store this profile's Immich key in
+# ~/.config/cloudalbumsync/secrets.{profile}.env (mode 0600), or in the macOS Keychain under
+# the account "{profile_keychain_account(profile)}". CLOUDALBUMSYNC_IMMICH_API_KEY is not used.
+# state_dir, spool.dir, secrets_file and immich.keychain_account are left out on purpose:
+# each profile has its own defaults for them.
+"""
+    _header, _, body = render_default_config().partition("\n\n")
+    kept = [
+        line for line in body.splitlines(keepends=True) if not line.startswith(_PER_PROFILE_LINES)
+    ]
+    return header + "".join(kept).replace(_STARTER_REMOTE_PATH, f"/volume1/photos/{profile}")
+
+
 # --------------------------------------------------------------------------- setup helpers
 
 _CONFIG_HEADER = """# CloudAlbumSync configuration (written by 'cas setup', mode 0600)
@@ -384,7 +459,7 @@ def _field_path(raw: str, label: str) -> str:
 
 def _field_spool_dir(raw: str, settings: Mapping[str, Any]) -> str:
     state_dir = _expand_path(settings.get("state_dir", str(DEFAULT_STATE_DIR)), "state_dir")
-    spool = _parse_spool({"dir": raw}, state_dir)
+    spool = _parse_spool({"dir": raw}, state_dir, DEFAULT_SPOOL_DIR)
     library = _section(settings, "photos").get("library_path", str(DEFAULT_PHOTOS_LIBRARY))
     _check_spool_library_disjoint(spool.dir, _expand_path(library, "photos.library_path"))
     return raw.strip()
@@ -439,7 +514,7 @@ def validate_settings(settings: Mapping[str, Any], cfg_path: Path) -> AppConfig:
     """Validate a full settings mapping exactly as ``load_config`` would, plus placeholders."""
     raw = copy.deepcopy(dict(settings))
     try:
-        cfg = _build_config(raw, cfg_path)
+        cfg = _build_config(raw, cfg_path, profile_from_config_path(cfg_path))
     except (ValueError, TypeError, OverflowError) as exc:
         raise ConfigError(f"Invalid value in settings: {exc}") from exc
     check_not_placeholder_host(cfg.nas.host, "nas.host")
