@@ -5,32 +5,38 @@ description: Guide a macOS user through configuring, verifying, and scheduling C
 
 # CloudAlbumSync Onboarding Skill
 
-Walk the user through each gate in order without asking them to paste API keys or private passwords into chat:
+Walk the user through each gate in order without asking them to paste API keys or private passwords into chat. The user runs `cas setup` in their own terminal and types the API key there.
 
 1. **Install prerequisites:**
    - `pipx install osxphotos` (minimum `0.68.0`)
    - `pip install "cloudalbumsync[mcp]"`
-2. **Initialize config:**
-   - Run `cas init && chmod 600 ~/.config/cloudalbumsync/config.yaml`.
+2. **Prepare the NAS, Immich and macOS permissions:**
+   - Set up SSH key login to the NAS (`BatchMode=yes`; `StrictHostKeyChecking=yes` is mandatory). `cas setup` shows the fingerprint of an unknown host key and adds it to `~/.ssh/known_hosts` only after the user types `yes`.
+   - Mount the NAS folder read-only (`:ro`) in Immich as an External Library and note the container mount path (`immich.external_root`).
+    - Use one NAS folder per library, side by side (`<remote_root>/<name>/YYYY/MM/`, for example `/volume1/photos/archive/2026/12/`), and one Immich External Library per folder. Never nest one library's folder inside another's; `cas transfer` refuses to copy when it finds that.
+   - System Settings → Privacy & Security → Full Disk Access: allow the terminal app.
+3. **Run the guided setup:**
+   - Ask the user to run `cas setup` in their own terminal. It asks for each setting, checks the NAS and Immich, and writes `config.yaml` and `secrets.env` (both mode `0600`).
+   - It then runs the doctor checks and a dry run. macOS may ask whether the terminal may control Photos (Automation); the user should allow it.
+   - If it reports an `ERROR` or a failed dry run, the files are kept. Follow the fix shown for each problem, then continue with step 5. A `WARN` does not fail setup.
+   - After a successful dry run it offers the LaunchAgents and the SwiftBar plugin link. If the user accepts both, only the permission grants in step 6 remain.
+   - Each configuration manages one macOS System Photo Library; for a secondary export-only library (write-back is off by default when `photos.writeback_enabled` is not set and the library is confirmed to differ from the System Photo Library, but stays on if that cannot be determined, so set `photos.writeback_enabled: false` explicitly; an explicit `true` makes the bridge step fail), use a separate config file, `state_dir`, `spool.dir`, and `nas.remote_path`. The LaunchAgents use fixed labels and plist filenames, so they schedule only one configuration (a second install overwrites the first); run secondary libraries manually with `cas --config SECOND sync`.
+4. **Manual path (only if the user prefers to edit YAML):**
+   - Run `cas init && chmod 600 ~/.config/cloudalbumsync/config.yaml`, then have the user edit the file.
    - Confirm `spool.dir` and `state_dir` are separate APFS directories.
    - Keep `spool.filename_template` set to `{original_name}_{uuid|slice(0:8)}`.
-3. **Configure SSH key auth (`BatchMode=yes`):**
-   - Verify the NAS host key is already recorded in `~/.ssh/known_hosts` (`StrictHostKeyChecking=yes` is mandatory).
-   - Each configuration manages one macOS System Photo Library; for a secondary export-only library (write-back is off by default when `photos.writeback_enabled` is not set and the library is confirmed to differ from the System Photo Library, but stays on if that cannot be determined, so set `photos.writeback_enabled: false` explicitly; an explicit `true` makes the bridge step fail), use a separate config file, `state_dir`, `spool.dir`, and `nas.remote_path`. The built-in `cas launchd install` uses fixed agent labels and plist filenames, so it schedules only one configuration (a second install overwrites the first); run secondary libraries manually with `cas --config SECOND sync`.
-4. **Configure Immich `:ro` External Library & credentials:**
-   - Use one NAS folder per library, side by side (`<remote_root>/<name>/YYYY/MM/`, for example `/volume1/photos/archive/2026/12/`), and one Immich External Library per folder. Never nest one library's folder inside another's; `cas transfer` refuses to copy when it finds that.
-   - Mount the NAS folder read-only (`:ro`) in Immich and set `immich.external_root` to the container mount path.
+   - Verify the NAS host key is already recorded in `~/.ssh/known_hosts`.
    - Have the user create `~/.config/cloudalbumsync/secrets.env` (mode `0600`) containing `CLOUDALBUMSYNC_IMMICH_API_KEY=<key>` for unattended `launchd` runs.
-5. **Grant macOS TCC permissions:**
-   - System Settings → Privacy & Security → Full Disk Access (grant to Terminal / Python wrapper).
-   - System Settings → Privacy & Security → Automation → allow controlling `Photos.app`.
-   - Note: Homebrew Python upgrades can invalidate TCC approvals (`cdhash` change).
-6. **Verify before scheduling:**
+5. **Verify before scheduling (manual path, or after fixing a setup problem):**
    - Run `cas doctor --redact` and confirm zero errors.
    - Run `cas sync --dry-run` and review planned counts.
-7. **Schedule LaunchAgents & SwiftBar:**
-   - Run `cas launchd install` (`LimitLoadToSessionType=Aqua`).
-   - Optionally symlink `swiftbar.15m.sh` from the installed package templates into the SwiftBar plugins folder.
+6. **Schedule LaunchAgents & SwiftBar:**
+   - Run `cas launchd install` (`LimitLoadToSessionType=Aqua`) if setup did not install them.
+   - A dry run in the terminal does not prove that scheduled runs have access. Have the user allow the Python binary that setup or `cas doctor` names under Full Disk Access, and allow it to control Photos under Automation.
+   - Optionally symlink `swiftbar.15m.sh` from the installed package templates into the SwiftBar plugins folder, if setup did not link it.
+7. **Clear a TCC drift warning after an upgrade:**
+   - A Python or Homebrew upgrade can change the binary that holds the grants. `cas status`, `cas doctor` and SwiftBar then show a TCC drift warning, and scheduled runs may fail.
+   - Run `cas doctor` to list the binaries, have the user grant Full Disk Access and Automation to each one again, then run `cas launchd install` to record the new binary. The warning stays until that last step.
 8. **Pause and resume:**
    - `cas pause` holds `cas sync`, `cas export` and `cas flush` (including scheduled runs) for 4 hours; use `--hours N` or `--indefinite` for another length and `--reason TEXT` to add a note. Held runs report `paused_user` and exit 0.
    - `cas resume` ends the pause early; a timed pause ends by itself. `cas status` shows an active pause.

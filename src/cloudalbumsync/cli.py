@@ -9,7 +9,7 @@ import math
 import sqlite3
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -82,7 +82,7 @@ from .run_gate import (
 )
 from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .schema_fingerprint import render_schema_fingerprint
-from .setup_wizard import run_setup
+from .setup_wizard import FinalChecks, run_setup
 from .spool import run_spool_export
 from .sync_db import SyncStateStore, load_current_signatures
 from .tcc_identity import BaselineStatus, check_identity, load_baseline, record_baseline
@@ -123,7 +123,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     setup_p = sub.add_parser(
         "setup",
-        help="Ask for each setting and write config.yaml and the secrets file (mode 0600).",
+        help="Ask for each setting, write the config and secrets files, then test the setup.",
     )
     setup_p.add_argument(
         "--answers",
@@ -755,20 +755,20 @@ def _report_held_run(cfg: AppConfig, command: str, gate: RunGate) -> None:
 
 @contextlib.contextmanager
 def _shared_turn(
-    args: argparse.Namespace, cfg: AppConfig, lock: RunLock
+    command: str, dry_run: bool, cfg: AppConfig, lock: RunLock
 ) -> Iterator[tuple[bool, bool]]:
     """Hold the lock shared by all configs of this macOS user.
 
     Yields `(may_work, waited)`. `flush` skips while another run holds it; other commands wait.
     A dry run never takes the lock.
     """
-    if args.dry_run:
+    if dry_run:
         yield True, False
         return
-    slot = RunSlot(profile=config_label(cfg.profile, cfg.config_path), command=args.command)
-    if not slot.acquire(wait=args.command != "flush"):
+    slot = RunSlot(profile=config_label(cfg.profile, cfg.config_path), command=command)
+    if not slot.acquire(wait=command != "flush"):
         busy = RunGate(mode="pause", status="skipped_busy", detail=f"running: {slot.holder}")
-        _report_held_run(cfg, args.command, busy)
+        _report_held_run(cfg, command, busy)
         yield False, False
         return
     try:
@@ -776,6 +776,97 @@ def _shared_turn(
         yield True, slot.waited
     finally:
         slot.release()
+
+
+def _print_phase(name: str, result: dict[str, Any]) -> None:
+    print(json.dumps({name: result}, indent=2, sort_keys=True))
+
+
+def _run_phases(
+    cfg: AppConfig,
+    command: str,
+    *,
+    dry_run: bool,
+    emit: Callable[[str, dict[str, Any]], None],
+    gate: _GateCheck | None = None,
+    held: RunGate | None = None,
+    full_reconcile: bool = False,
+) -> bool:
+    """Run the phases of `command` under the run lock, passing each phase result to `emit`.
+
+    `held` is the run gate evaluated before the lock; `flush_only` makes a sync continue like
+    `cas flush`. Returns False when the export used up its attempts, which skips later phases.
+    """
+    held = held if held is not None else RunGate(mode="full")
+    store = SyncStateStore(cfg.state_dir)
+    with (
+        RunLock(cfg.state_dir, command=command) as lock,
+        _shared_turn(command, dry_run, cfg, lock) as (may_work, waited),
+    ):
+        if not may_work:
+            return True
+        if waited and gate is not None:
+            # A pause or power change may have happened while this run waited for its turn.
+            held = gate()
+            if held.mode == "pause" or (held.mode == "flush_only" and command == "export"):
+                _report_held_run(cfg, command, held)
+                return True
+        if command == "sync" and held.mode == "flush_only":
+            _report_held_run(cfg, command, held)  # then continue exactly like `cas flush`
+        if command in ("sync", "export") and held.mode == "full":
+            check_osxphotos_cli()
+            meta = verify_photos_library_schema(cfg.photos.library_path)
+            if not dry_run:
+                refresh_photos_snapshot(cfg, force=True)  # live signatures for skip list
+            spool_res = run_spool_export(cfg, store, dry_run=dry_run, gate=gate)
+            emit("spool", spool_res.to_dict())
+            if not dry_run:
+                _update_export_hold(cfg, spool_res.status)
+            lock.heartbeat()
+            export_held = spool_res.status in HELD_STATUSES
+            if export_held and (gate is None or gate.last.mode != "flush_only"):
+                return True  # nothing more may run, and a hold never notifies
+            if not (dry_run or export_held) and spool_res.quarantined_uuids:
+                send_notification(
+                    "CloudAlbumSync",
+                    f"Quarantined {len(spool_res.quarantined_uuids)} stalling asset(s).",
+                )
+            if spool_res.status == "exhausted_attempts":
+                return False
+            if command == "export":
+                return True
+            lib_uuid = str(meta["library_uuid"])
+        elif command == "bridge" and (
+            cfg.immich.mode == "disabled" or not cfg.photos.writeback_enabled
+        ):
+            lib_uuid = ""
+        else:
+            meta = verify_photos_library_schema(cfg.photos.library_path)
+            lib_uuid = str(meta["library_uuid"])
+
+        if command in ("sync", "transfer", "flush"):
+            tx_res = run_transfer(cfg, store, library_uuid=lib_uuid, dry_run=dry_run)
+            emit("transfer", tx_res.to_dict())
+            lock.heartbeat()
+            if command == "transfer":
+                return True
+
+        if command in _BRIDGE_COMMANDS:
+            bridge = _run_bridge_phase(cfg, dry_run=dry_run, full_reconcile=full_reconcile)
+            emit("bridge", bridge.to_dict())
+    return True
+
+
+def _dry_run_phases(cfg: AppConfig) -> dict[str, dict[str, Any]]:
+    """Run the equivalent of `cas sync --dry-run` and return each phase result by name."""
+    phases: dict[str, dict[str, Any]] = {}
+    _run_phases(cfg, "sync", dry_run=True, emit=phases.__setitem__)
+    return phases
+
+
+def _handle_setup(args: argparse.Namespace) -> int:
+    checks = FinalChecks(doctor=lambda cfg: run_doctor(cfg, redact=True), dry_run=_dry_run_phases)
+    return run_setup(args.config, answers_path=args.answers, checks=checks)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -789,7 +880,7 @@ def main(argv: list[str] | None = None) -> int:
             _handle_init(args, profile)
             return 0
         if args.command == "setup":
-            return run_setup(args.config, answers_path=args.answers)
+            return _handle_setup(args)
         if args.command == "status":
             _handle_status(args)
             return 0
@@ -820,70 +911,17 @@ def main(argv: list[str] | None = None) -> int:
         if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
             _report_held_run(cfg, args.command, held)
             return 0
-        store = SyncStateStore(cfg.state_dir)
-        with (
-            RunLock(cfg.state_dir, command=args.command) as lock,
-            _shared_turn(args, cfg, lock) as (may_work, waited),
+        if not _run_phases(
+            cfg,
+            args.command,
+            dry_run=args.dry_run,
+            emit=_print_phase,
+            gate=check_gate,
+            held=held,
+            full_reconcile=args.full_reconcile,
         ):
-            if not may_work:
-                return 0
-            if waited and check_gate is not None:
-                # A pause or power change may have happened while this run waited for its turn.
-                held = check_gate()
-                if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
-                    _report_held_run(cfg, args.command, held)
-                    return 0
-            if args.command == "sync" and held.mode == "flush_only":
-                _report_held_run(cfg, args.command, held)  # then continue exactly like `cas flush`
-            if args.command in ("sync", "export") and held.mode == "full":
-                check_osxphotos_cli()
-                meta = verify_photos_library_schema(cfg.photos.library_path)
-                if not args.dry_run:
-                    refresh_photos_snapshot(cfg, force=True)  # live signatures for skip list
-                spool_res = run_spool_export(
-                    cfg,
-                    store,
-                    dry_run=args.dry_run,
-                    gate=check_gate,
-                )
-                print(json.dumps({"spool": spool_res.to_dict()}, indent=2, sort_keys=True))
-                if not args.dry_run:
-                    _update_export_hold(cfg, spool_res.status)
-                lock.heartbeat()
-                export_held = spool_res.status in HELD_STATUSES
-                if export_held and (check_gate is None or check_gate.last.mode != "flush_only"):
-                    return 0  # nothing more may run, and a hold never notifies
-                if not (args.dry_run or export_held) and spool_res.quarantined_uuids:
-                    send_notification(
-                        "CloudAlbumSync",
-                        f"Quarantined {len(spool_res.quarantined_uuids)} stalling asset(s).",
-                    )
-                if spool_res.status == "exhausted_attempts":
-                    print("ERROR: export attempts exhausted", file=sys.stderr)
-                    return 1
-                if args.command == "export":
-                    return 0
-                lib_uuid = str(meta["library_uuid"])
-            elif args.command == "bridge" and (
-                cfg.immich.mode == "disabled" or not cfg.photos.writeback_enabled
-            ):
-                lib_uuid = ""
-            else:
-                meta = verify_photos_library_schema(cfg.photos.library_path)
-                lib_uuid = str(meta["library_uuid"])
-
-            if args.command in ("sync", "transfer", "flush"):
-                tx_res = run_transfer(cfg, store, library_uuid=lib_uuid, dry_run=args.dry_run)
-                print(json.dumps({"transfer": tx_res.to_dict()}, indent=2, sort_keys=True))
-                lock.heartbeat()
-                if args.command == "transfer":
-                    return 0
-
-            if args.command in _BRIDGE_COMMANDS:
-                br_res = _run_bridge_phase(
-                    cfg, dry_run=args.dry_run, full_reconcile=args.full_reconcile
-                )
-                print(json.dumps({"bridge": br_res.to_dict()}, indent=2, sort_keys=True))
+            print("ERROR: export attempts exhausted", file=sys.stderr)
+            return 1
         return 0
     except CloudAlbumSyncError as exc:
         msg = redact_sensitive_text(str(exc))

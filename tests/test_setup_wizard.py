@@ -5,14 +5,18 @@ from __future__ import annotations
 import getpass
 import os
 import stat
+import subprocess
 import warnings
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import yaml
 
-from cloudalbumsync import setup_wizard
+from cloudalbumsync import setup_wizard, swiftbar_link
+from cloudalbumsync._safe_io import PinnedDir
+from cloudalbumsync.cli import _dry_run_phases as _REAL_DRY_RUN
 from cloudalbumsync.cli import main
 from cloudalbumsync.config import (
     DEFAULT_SECRETS_PATH,
@@ -29,8 +33,28 @@ from cloudalbumsync.credentials import (
     validate_api_key_value,
     write_secrets_file,
 )
-from cloudalbumsync.exceptions import CloudAlbumSyncError, ConfigError, CredentialError
-from cloudalbumsync.setup_wizard import SetupCancelledError, SetupIO, run_setup
+from cloudalbumsync.exceptions import (
+    CanaryFailedError,
+    CloudAlbumSyncError,
+    ConfigError,
+    CredentialError,
+    ImmichApiError,
+    LockHeldError,
+    SystemLibraryMismatchError,
+    TCCPermissionError,
+    TransferError,
+    UnsafePathError,
+)
+from cloudalbumsync.launchd import FLUSH_LABEL, SYNC_LABEL
+from cloudalbumsync.models import AppConfig, BridgeRunResult, SpoolRunResult, TransferRunResult
+from cloudalbumsync.setup_wizard import FinalChecks, SetupCancelledError, SetupIO, run_setup
+from cloudalbumsync.tcc_identity import (
+    BaselineStatus,
+    CaptureStatus,
+    IdentityCapture,
+    InterpreterIdentity,
+    load_baseline,
+)
 
 # Deliberately not hex/token shaped so secret scanners do not flag the fixture.
 SENTINEL = "sentinel-value-must-never-leak-" + "x7q"
@@ -92,6 +116,22 @@ def _no_system_library(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(setup_wizard, "run_live_checks", lambda plan, io, *, interactive: None)
     monkeypatch.setattr("cloudalbumsync.config.detect_system_photo_library", lambda: None)
     monkeypatch.delenv(ENV_API_KEY, raising=False)
+    # `main(["setup"])` runs these two; the final steps have their own tests below.
+    monkeypatch.setattr("cloudalbumsync.cli.run_doctor", lambda cfg, *, redact: _report())
+    monkeypatch.setattr("cloudalbumsync.cli._dry_run_phases", lambda cfg: _phases())
+
+
+def _report(**checks: Any) -> dict[str, Any]:
+    base = {"osxphotos_version": "0.70.0", "photos_sqlite": "ok (assets=3)"}
+    return {"overall": "ok", "layers": [], "checks": {**base, **checks}}
+
+
+def _phases(**spool: Any) -> dict[str, dict[str, Any]]:
+    return {
+        "spool": {"status": "ok", "detail": "", **spool},
+        "transfer": {"status": "empty_spool", "files_transferred": 0},
+        "bridge": {"status": "dry_run", "ops_planned": 0, "warnings": []},
+    }
 
 
 def _paths(tmp_path: Path) -> dict[str, Path]:
@@ -653,7 +693,7 @@ def test_sentinel_never_leaks_interactive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     p = _paths(tmp_path)
-    s = Scripted(_good_answers(p), [SENTINEL + "\r\nbad", SENTINEL])
+    s = Scripted([*_good_answers(p), "n", "n"], [SENTINEL + "\r\nbad", SENTINEL])
     monkeypatch.setattr(setup_wizard, "SetupIO", lambda: s.io())
     rc = main(["--config", str(p["config"]), "setup"])
     assert rc == 0
@@ -820,3 +860,478 @@ def test_answers_reject_non_scalar_values(tmp_path: Path) -> None:
     answers.write_text("state_dir: true\n")
     with pytest.raises(ConfigError):
         setup_wizard.collect_from_answers(tmp_path / "cfg" / "config.yaml", answers, SetupIO(), {})
+
+
+# --------------------------------------------------------------------------- final steps
+
+BINARY = "/opt/homebrew/bin/python3.12"
+IDENTITY = InterpreterIdentity(
+    executable=BINARY,
+    python_version="3.12.1",
+    app_executable="",
+    cdhash="0a" * 20,
+    designated_requirement='identifier "python"',
+    team_id="",
+)
+OFFER_AGENTS = "Install the LaunchAgents"
+OFFER_LINK = "Link the SwiftBar plugin"
+
+
+class Final:
+    """Runs `cas setup` with fake doctor and dry-run functions and a temporary agents folder."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.p = _paths(root)
+        self.agents = root / "agents"
+        self.plugins = root / "plugins"
+        self.plugins.mkdir()
+        self.link = self.plugins / "swiftbar.15m.sh"
+        self.report = _report()
+        self.phases: dict[str, dict[str, Any]] | BaseException = _phases()
+        self.calls: list[str] = []
+        self.scripted = Scripted([])
+
+    def _doctor(self, cfg: AppConfig) -> dict[str, Any]:
+        assert self.p["config"].exists() and self.p["secrets"].exists()
+        self.calls.append("doctor")
+        return self.report
+
+    def _dry_run(self, cfg: AppConfig) -> dict[str, dict[str, Any]]:
+        self.calls.append("dry_run")
+        if isinstance(self.phases, BaseException):
+            raise self.phases
+        return self.phases
+
+    @property
+    def checks(self) -> FinalChecks:
+        return FinalChecks(doctor=self._doctor, dry_run=self._dry_run)
+
+    def interactive(self, *after: str | BaseException) -> int:
+        self.scripted = Scripted([*_good_answers(self.p), *after], [SENTINEL])
+        rc = run_setup(self.p["config"], io=self.scripted.io(), checks=self.checks)
+        assert self.scripted.answers == []
+        return rc
+
+    def unattended(self, **extra: Any) -> int:
+        self.scripted = Scripted([], interactive=False)
+        return run_setup(
+            self.p["config"],
+            answers_path=_write_answers(self.root / "a.yaml", _answers_data(self.p, **extra)),
+            io=self.scripted.io(),
+            environ={ENV_API_KEY: SENTINEL},
+            checks=self.checks,
+        )
+
+    @property
+    def out(self) -> str:
+        return "\n".join(self.scripted.lines)
+
+    def assert_files_kept(self) -> None:
+        assert load_config(self.p["config"]).nas.host == "nas.lan.test"
+        assert _read_secrets_file(self.p["secrets"]) == SENTINEL
+
+    def assert_nothing_installed(self) -> None:
+        assert not self.agents.exists()
+        assert list(self.plugins.iterdir()) == []
+
+
+@pytest.fixture
+def final(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Final:
+    capture = IdentityCapture(status=CaptureStatus.AVAILABLE, identity=IDENTITY, reason="")
+    monkeypatch.setattr(
+        "cloudalbumsync.tcc_identity.capture_identity", lambda *, timeout=0.0: capture
+    )
+    f = Final(tmp_path.resolve())
+    monkeypatch.setattr("cloudalbumsync.launchd.LAUNCH_AGENTS_DIR", f.agents)
+    monkeypatch.setattr("cloudalbumsync.launchd.sys.platform", "linux")
+    return f
+
+
+def test_final_steps_run_in_order_and_show_results(final: Final) -> None:
+    assert final.interactive("n", "n") == 0
+    assert final.calls == ["doctor", "dry_run"]
+    assert final.out.index("Doctor: ok") < final.out.index("Dry run: ok")
+    assert "Setup complete" in final.out
+    final.assert_nothing_installed()
+
+
+def test_photos_prompt_is_announced_before_the_dry_run(final: Final) -> None:
+    final.phases = TransferError("stop here")
+    assert final.interactive() == 1
+    assert final.out.index("control Photos") < final.out.index("stop here")
+
+
+def test_photos_prompt_not_announced_without_write_back(final: Final) -> None:
+    final.p["config"].parent.mkdir()
+    final.p["config"].write_text("photos: {writeback_enabled: false}\n", encoding="utf-8")
+    assert final.unattended(replace_existing=True) == 0
+    assert "control Photos" not in final.out
+
+
+@pytest.mark.parametrize(
+    ("check", "fix"),
+    [
+        ("osxphotos_version", "pipx install osxphotos"),
+        ("photos_sqlite", "Full Disk Access"),
+        ("some_new_check", "cas doctor"),
+    ],
+)
+def test_doctor_error_fails_setup_with_a_fix_and_keeps_files(
+    final: Final, check: str, fix: str
+) -> None:
+    final.report = _report(**{check: "ERROR: it broke\x1b[2J"})
+    assert final.interactive() == 1  # neither offer is made
+    assert final.calls == ["doctor", "dry_run"]
+    assert f"ERROR {check}: it broke" in final.out
+    assert fix in final.out[final.out.index("it broke") :]
+    assert "\x1b" not in final.out
+    assert "were kept" in final.out
+    final.assert_files_kept()
+    final.assert_nothing_installed()
+
+
+def test_every_doctor_problem_gets_its_own_fix(final: Final) -> None:
+    final.report = _report(osxphotos_version="ERROR: missing", photos_sqlite="ERROR: denied")
+    final.phases = CanaryFailedError("osxphotos missing")
+    assert final.interactive() == 1
+    assert final.out.count("Fix:") == 3
+
+
+def test_doctor_warnings_are_shown_and_do_not_fail(final: Final) -> None:
+    final.report = _report(
+        tcc_identity={"status": "WARN", "summary": "binary changed", "steps": ["grant again"]},
+        pause={"error": "pause file is invalid"},
+        lock={"held": False, "stale": False},
+    )
+    final.report["layers"] = [
+        {"layer": "spool", "status": "warn", "summary": "free 1.0 GiB"},
+        {"layer": "bridge", "status": "ok", "summary": "quiet layer"},
+    ]
+    assert final.interactive("n", "n") == 0
+    for text in ("binary changed", "grant again", "pause file is invalid", "free 1.0 GiB"):
+        assert text in final.out
+    assert "quiet layer" not in final.out
+    assert "Doctor: ok with 3 warning(s)" in final.out
+
+
+@pytest.mark.parametrize(
+    ("error", "fix"),
+    [
+        (TCCPermissionError("denied (-1743)"), "Automation"),
+        (SystemLibraryMismatchError("differs"), "photos.library_path"),
+        (CanaryFailedError("schema"), "cas doctor"),
+        (TransferError("no marker"), "NAS"),
+        (ImmichApiError("HTTP 401"), "Immich"),
+        (CredentialError("no key"), ENV_API_KEY),
+        (LockHeldError("busy"), "other"),
+        (UnsafePathError("odd"), "cas sync --dry-run"),
+        (subprocess.TimeoutExpired(["ssh"], 20), "cas sync --dry-run"),
+        (OSError("disk"), "cas sync --dry-run"),
+    ],
+)
+def test_dry_run_error_fails_setup_with_a_fix_and_keeps_files(
+    final: Final, error: Exception, fix: str
+) -> None:
+    final.phases = error
+    assert final.interactive() == 1
+    failure = final.out[final.out.index("Dry run: FAILED") :]
+    assert fix in failure[failure.index("Fix:") :]
+    final.assert_files_kept()
+    final.assert_nothing_installed()
+
+
+@pytest.mark.parametrize(
+    "status", ["exhausted_attempts", "paused_disk_guard", "paused_offline", "capped_runtime"]
+)
+def test_unfinished_export_check_fails_the_dry_run(final: Final, status: str) -> None:
+    final.phases = _phases(status=status, detail="why it stopped")
+    assert final.interactive() == 1
+    assert "why it stopped" in final.out and "Fix:" in final.out
+    final.assert_nothing_installed()
+
+
+def test_dry_run_failure_hides_secrets(final: Final) -> None:
+    final.phases = ImmichApiError(f"x-api-key: {SENTINEL}")
+    assert final.interactive() == 1
+    assert SENTINEL not in final.scripted.text
+
+
+def test_dry_run_counts_and_warnings_are_shown(final: Final) -> None:
+    phases = _phases()
+    phases["transfer"] = {"status": "dry_run", "files_transferred": 4}
+    phases["bridge"] = {"status": "dry_run", "ops_planned": 7, "warnings": ["mount it :ro"]}
+    final.phases = phases
+    assert final.interactive("n", "n") == 0
+    assert "4 file(s)" in final.out and "7 change(s)" in final.out
+    assert "WARN: mount it :ro" in final.out
+
+
+@pytest.mark.parametrize("answers", [(KeyboardInterrupt(),), ("n", EOFError())])
+def test_interrupt_after_writing_says_files_were_kept(
+    final: Final, answers: tuple[str | BaseException, ...]
+) -> None:
+    with pytest.raises(SetupCancelledError, match="were kept"):
+        final.interactive(*answers)
+    final.assert_files_kept()
+
+
+# --------------------------------------------------------------------------- LaunchAgents offer
+
+
+def test_yes_installs_agents_and_saves_baseline(final: Final) -> None:
+    assert final.interactive("y", "n") == 0
+    for label in (SYNC_LABEL, FLUSH_LABEL):
+        plist = final.agents / f"{label}.plist"
+        assert f"Installed {plist}" in final.out
+        assert str(final.p["config"]) in plist.read_text(encoding="utf-8")
+    baseline = load_baseline(final.p["state"])
+    assert baseline.status is BaselineStatus.LOADED
+    assert baseline.identity == IDENTITY
+    assert "running" not in final.out[final.out.index("Installed") :].lower()
+
+
+def test_offer_names_the_binary_and_the_grant_limit(final: Final) -> None:
+    assert final.interactive("n", "n") == 0
+    assert BINARY in final.out
+    assert "does not prove" in final.out
+    assert load_baseline(final.p["state"]).status is BaselineStatus.MISSING
+    assert any(OFFER_AGENTS in pr and "[y/N]" in pr for pr in final.scripted.prompts)
+
+
+def test_offer_names_this_python_when_identity_is_unavailable(
+    final: Final, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capture = IdentityCapture(status=CaptureStatus.UNAVAILABLE, identity=None, reason="no codesign")
+    monkeypatch.setattr(
+        "cloudalbumsync.tcc_identity.capture_identity", lambda *, timeout=0.0: capture
+    )
+    monkeypatch.setattr("cloudalbumsync.setup_wizard.sys.executable", str(final.root / "py"))
+    assert final.interactive("y", "n") == 0
+    assert str(final.root / "py") in final.out
+    assert "not recorded (no codesign)" in final.out
+
+
+def test_failed_agent_install_is_reported(final: Final) -> None:
+    final.agents.write_text("in the way", encoding="utf-8")
+    assert final.interactive("y", "n") == 1
+    assert "LaunchAgents were not installed" in final.out
+    assert "Setup complete" not in final.out
+    final.assert_files_kept()
+
+
+# --------------------------------------------------------------------------- SwiftBar offer
+
+
+def test_swiftbar_link_created_in_chosen_folder(final: Final) -> None:
+    bad = [str(final.root / "missing"), "relative", "~no-such-user-cas/plugins"]
+    answers = ["n", "y", *bad, str(final.plugins)]
+    assert final.interactive(*answers) == 0
+    assert final.out.count("not an existing folder") == 3
+    assert final.link.is_symlink()
+    assert final.link.resolve() == swiftbar_link.plugin_source().resolve()
+
+
+def test_swiftbar_blank_folder_skips(final: Final) -> None:
+    assert final.interactive("n", "y", "") == 0
+    final.assert_nothing_installed()
+
+
+@pytest.mark.parametrize("executable", [True, False])
+def test_swiftbar_reports_a_plugin_that_is_not_executable(
+    final: Final, monkeypatch: pytest.MonkeyPatch, executable: bool
+) -> None:
+    monkeypatch.setattr("cloudalbumsync.swiftbar_link.os.access", lambda path, mode: executable)
+    assert final.interactive("n", "y", str(final.plugins)) == 0
+    assert ("chmod +x" in final.out) is not executable
+
+
+@pytest.mark.parametrize("kind", ["file", "link", "dangling"])
+@pytest.mark.parametrize("replace", ["", "n", "y"])
+def test_swiftbar_existing_entry_replaced_only_after_yes(
+    final: Final, kind: str, replace: str
+) -> None:
+    other = final.root / "other.sh"
+    if kind != "dangling":
+        other.write_text("other", encoding="utf-8")
+    if kind == "file":
+        final.link.write_text("mine", encoding="utf-8")
+    else:
+        final.link.symlink_to(other)
+    assert final.interactive("n", "y", str(final.plugins), replace) == 0
+    if replace == "y":
+        assert final.link.resolve() == swiftbar_link.plugin_source().resolve()
+    elif kind == "file":
+        assert final.link.read_text(encoding="utf-8") == "mine"
+    else:
+        assert final.link.readlink() == other
+    assert [x.name for x in final.plugins.iterdir()] == ["swiftbar.15m.sh"]
+    if kind == "link":
+        assert other.read_text(encoding="utf-8") == "other"
+
+
+def test_swiftbar_correct_link_is_left_alone(final: Final) -> None:
+    final.link.symlink_to(swiftbar_link.plugin_source())
+    assert final.interactive("n", "y", str(final.plugins)) == 0
+    assert "already linked" in final.out
+
+
+def test_swiftbar_folder_in_the_way_is_never_replaced(final: Final) -> None:
+    final.link.mkdir()
+    assert final.interactive("n", "y", str(final.plugins), "y") == 1
+    assert final.link.is_dir() and not final.link.is_symlink()
+    assert "was not linked" in final.out
+
+
+def test_entry_that_appears_later_is_not_replaced(final: Final) -> None:
+    final.link.write_text("mine", encoding="utf-8")
+    with PinnedDir(final.plugins) as pinned, pytest.raises(FileExistsError):
+        pinned.symlink(final.root / "x", final.link.name)
+    assert final.link.read_text(encoding="utf-8") == "mine"
+
+
+def _packaged(root: Path) -> Path:
+    path = root / "libexec" / "templates" / "swiftbar.15m.sh"
+    path.parent.mkdir(parents=True)
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    return path
+
+
+def test_homebrew_plugin_is_linked_through_opt(tmp_path: Path) -> None:
+    keg = tmp_path / "Cellar" / "cloudalbumsync" / "0.1.0"
+    plugin = _packaged(keg)
+    assert swiftbar_link.stable_path(plugin) == plugin  # no opt link: keep a path that works
+    (tmp_path / "opt").mkdir()
+    (tmp_path / "opt" / "cloudalbumsync").symlink_to(keg)
+    stable = swiftbar_link.stable_path(plugin)
+    assert stable == tmp_path / "opt/cloudalbumsync/libexec/templates/swiftbar.15m.sh"
+    assert stable.resolve() == plugin.resolve()
+
+
+def test_plugin_outside_the_cloudalbumsync_keg_is_unchanged(tmp_path: Path) -> None:
+    plugin = _packaged(tmp_path / "Cellar" / "python@3.12" / "3.12.1")
+    assert swiftbar_link.stable_path(plugin) == plugin
+
+
+def test_missing_packaged_plugin_is_an_error(final: Final, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(swiftbar_link, "PLUGIN_NAME", "gone.sh")
+    assert final.interactive("n", "y", str(final.plugins)) == 1
+    assert "was not linked" in final.out
+
+
+# --------------------------------------------------------------------------- unattended offers
+
+
+def test_answers_mode_installs_nothing_by_default(final: Final) -> None:
+    assert final.unattended() == 0
+    assert final.calls == ["doctor", "dry_run"]
+    assert final.scripted.prompts == []
+    final.assert_nothing_installed()
+
+
+def test_answers_mode_can_turn_on_both(final: Final) -> None:
+    rc = final.unattended(install_launch_agents=True, swiftbar_plugin_dir=str(final.plugins))
+    assert rc == 0
+    assert final.scripted.prompts == []
+    assert (final.agents / f"{SYNC_LABEL}.plist").exists()
+    assert BINARY in final.out
+    assert load_baseline(final.p["state"]).status is BaselineStatus.LOADED
+    assert final.link.is_symlink()
+
+
+def test_answers_mode_failure_installs_nothing(final: Final) -> None:
+    final.phases = TransferError("offline")
+    rc = final.unattended(install_launch_agents=True, swiftbar_plugin_dir=str(final.plugins))
+    assert rc == 1
+    final.assert_files_kept()
+    final.assert_nothing_installed()
+
+
+def test_answers_mode_replaces_existing_plugin_only_when_told(final: Final) -> None:
+    final.link.write_text("mine", encoding="utf-8")
+    assert final.unattended(swiftbar_plugin_dir=str(final.plugins)) == 1
+    assert final.link.read_text(encoding="utf-8") == "mine"
+    assert "swiftbar_replace_existing" in final.out
+    rc = final.unattended(
+        swiftbar_plugin_dir=str(final.plugins),
+        swiftbar_replace_existing=True,
+        replace_existing=True,
+    )
+    assert rc == 0
+    assert final.link.is_symlink()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"install_launch_agents": "yes please"},
+        {"swiftbar_replace_existing": 1},
+        {"swiftbar_plugin_dir": True},
+        {"swiftbar_plugin_dir": "relative/folder"},
+        {"swiftbar_plugin_dir": ""},
+    ],
+)
+def test_answers_mode_bad_offer_values_write_nothing(final: Final, extra: dict[str, Any]) -> None:
+    with pytest.raises(ConfigError, match=next(iter(extra))):
+        final.unattended(**extra)
+    assert final.calls == []
+    assert not final.p["config"].exists()
+
+
+# --------------------------------------------------------------------------- cli wiring
+
+
+def _cli_setup(final: Final, monkeypatch: pytest.MonkeyPatch) -> int:
+    monkeypatch.setenv(ENV_API_KEY, SENTINEL)
+    ans = _write_answers(final.root / "a.yaml", _answers_data(final.p))
+    return main(["--config", str(final.p["config"]), "setup", "--answers", str(ans)])
+
+
+def test_cli_setup_runs_redacted_doctor(
+    final: Final, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[bool] = []
+
+    def doctor(cfg: AppConfig, *, redact: bool) -> dict[str, Any]:
+        seen.append(redact)
+        return _report(photos_sqlite="ERROR: denied")
+
+    monkeypatch.setattr("cloudalbumsync.cli.run_doctor", doctor)
+    assert _cli_setup(final, monkeypatch) == 1
+    assert seen == [True]
+    assert "ERROR photos_sqlite: denied" in capsys.readouterr().out
+    final.assert_files_kept()
+
+
+@pytest.mark.parametrize(("spool", "rc"), [("ok", 0), ("exhausted_attempts", 1)])
+def test_cli_setup_dry_run_uses_the_sync_phases(
+    final: Final,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    spool: str,
+    rc: int,
+) -> None:
+    monkeypatch.setattr("cloudalbumsync.cli._dry_run_phases", _REAL_DRY_RUN)
+    with (
+        patch("cloudalbumsync.cli.check_osxphotos_cli"),
+        patch(
+            "cloudalbumsync.cli.verify_photos_library_schema", return_value={"library_uuid": "L"}
+        ),
+        patch("cloudalbumsync.cli.refresh_photos_snapshot") as refresh,
+        patch(
+            "cloudalbumsync.cli.run_spool_export", return_value=SpoolRunResult(status=spool)
+        ) as export,
+        patch(
+            "cloudalbumsync.cli.run_transfer", return_value=TransferRunResult(status="empty_spool")
+        ) as transfer,
+        patch(
+            "cloudalbumsync.cli._run_bridge_phase", return_value=BridgeRunResult(status="dry_run")
+        ) as bridge,
+    ):
+        assert _cli_setup(final, monkeypatch) == rc
+    refresh.assert_not_called()
+    assert export.call_args.kwargs["dry_run"] is True
+    for later in (transfer, bridge):
+        assert later.called is (rc == 0)
+        assert rc or later.call_args.kwargs["dry_run"] is True
+    assert '"spool"' not in capsys.readouterr().out  # a short result, not the JSON of `cas sync`
