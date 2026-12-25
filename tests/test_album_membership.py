@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import sqlite3
+import unicodedata
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -401,3 +403,91 @@ def test_search_album_assets_rejects_unusable_items(bad_item: object) -> None:
         pytest.raises(ImmichApiError),
     ):
         client.search_album_assets("alb1")
+
+
+def test_search_album_assets_stops_at_page_cap() -> None:
+    """A proxy whose cursor always advances must not page forever."""
+    cursor = itertools.count(2)
+    requests: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(int(json.loads(request.content)["page"]))
+        if len(requests) > 10:
+            raise AssertionError("paging was not bounded")
+        return httpx.Response(200, json={"assets": {"items": [A1], "nextPage": next(cursor)}})
+
+    with (
+        patch("cloudalbumsync.immich.MAX_ALBUM_SEARCH_PAGES", 3),
+        ImmichClient(BASE_URL, "tok_ok", transport=httpx.MockTransport(handler)) as client,
+        pytest.raises(ImmichApiError, match="3 pages"),
+    ):
+        client.search_album_assets("alb1")
+    assert requests == [1, 2, 3]
+
+
+def test_search_album_assets_allows_exactly_the_page_cap() -> None:
+    handler = _v3_server([], {"alb1": [A1, A2]}, page_size=1)
+    with (
+        patch("cloudalbumsync.immich.MAX_ALBUM_SEARCH_PAGES", 2),
+        ImmichClient(BASE_URL, "tok_ok", transport=httpx.MockTransport(handler)) as client,
+    ):
+        assert [a["id"] for a in client.search_album_assets("alb1")] == ["as1", "as2"]
+
+
+NFC_ALBUM = unicodedata.normalize("NFC", "Immich/Caf\u00e9")
+NFD_ALBUM = unicodedata.normalize("NFD", NFC_ALBUM)
+SPELLINGS = [(NFC_ALBUM, NFD_ALBUM), (NFD_ALBUM, NFC_ALBUM)]
+
+
+@pytest.mark.parametrize(("written", "other"), SPELLINGS)
+def test_unverified_album_blocks_removal_in_any_spelling(
+    tmp_path: Path, written: str, other: str
+) -> None:
+    ledger = _ledger_with_writes(_cfg(tmp_path.resolve()), {U1: (written,)})
+    ops = reconcile_operations(
+        [{"uuid": U1, "albums": []}],
+        ledger=ledger,
+        snapshot=_snapshot({U1: (written,)}),
+        unverified_albums={other},
+    )
+    assert ops == []
+
+
+@pytest.mark.parametrize(("desired", "in_photos"), SPELLINGS)
+def test_album_present_in_other_spelling_is_not_replanned(
+    tmp_path: Path, desired: str, in_photos: str
+) -> None:
+    ledger = _ledger_with_writes(_cfg(tmp_path.resolve()), {})
+    ops = reconcile_operations(
+        [{"uuid": U1, "albums": [desired]}], ledger=ledger, snapshot=_snapshot({U1: (in_photos,)})
+    )
+    assert ops == []
+
+
+@pytest.mark.parametrize(("written", "in_photos"), SPELLINGS)
+@pytest.mark.parametrize("requested", [[], [NFC_ALBUM], [NFD_ALBUM]])
+def test_removal_planned_when_photos_uses_other_spelling(
+    tmp_path: Path, written: str, in_photos: str, requested: list[str]
+) -> None:
+    """The planned name keeps the ledger spelling, which the provenance check needs."""
+    ledger = _ledger_with_writes(_cfg(tmp_path.resolve()), {U1: (written,)})
+    ops = reconcile_operations(
+        [{"uuid": U1, "albums": [], "remove_albums": requested}],
+        ledger=ledger,
+        snapshot=_snapshot({U1: (in_photos,)}),
+    )
+    assert _removals(ops) == {U1: (written,)}
+    assert ops[0].album_ids_to_remove == {written: f"ID-{written}"}
+    assert ledger.can_remove_album(U1, ops[0].albums_to_remove[0])
+
+
+@pytest.mark.parametrize(("written", "desired"), SPELLINGS)
+@pytest.mark.parametrize("in_photos", [NFC_ALBUM, NFD_ALBUM])
+def test_still_desired_album_is_not_removed_in_any_spelling(
+    tmp_path: Path, written: str, desired: str, in_photos: str
+) -> None:
+    ledger = _ledger_with_writes(_cfg(tmp_path.resolve()), {U1: (written,)})
+    ops = reconcile_operations(
+        [{"uuid": U1, "albums": [desired]}], ledger=ledger, snapshot=_snapshot({U1: (in_photos,)})
+    )
+    assert ops == []

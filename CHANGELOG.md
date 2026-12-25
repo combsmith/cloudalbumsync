@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Read Immich album membership via `POST /api/search/metadata` (`albumIds`, following `assets.nextPage`) when `GET /api/albums/{id}` omits `assets` (Immich 3.x/4.x), so the bridge no longer plans removal of every album it wrote; albums whose search comes back empty despite `assetCount` > 0 are left untouched and reported in `BridgeRunResult.warnings` (#14).
+- Compare album names NFC-normalized when planning write-back, so a Photos NFD spelling of an Immich NFC name no longer bypasses the unverified-album removal block, re-plans albums that are already present, skips removals, or removes a still-wanted album (#92).
+- Stop Immich album search paging after `MAX_ALBUM_SEARCH_PAGES` (10,000) pages with an `ImmichApiError` instead of following an ever-advancing `nextPage` forever (#92).
+- `capture_identity` no longer raises on a symlink loop or permission error under `Resources/Python.app` (#92).
+- `cas doctor --redact` keeps the fixed `overall`, `status`, `layer` and `state` values intact when `nas.host` or `nas.user` happens to match one of them (#92).
+- Treat an empty `.cas-library.json` on the NAS as corrupt: transfers refuse to run instead of overwriting it, and `--probe-remote` reports `marker_corrupt` (#92).
+- `cas setup` with an existing custom `--config` that omits `secrets_file` now stores the API key in `secrets.env` next to that config instead of the default secrets file (#92).
 
 ## [0.1.0] - 2026-12-23
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from typing import Any
 
 from .album_paths import normalize_album_name
@@ -104,6 +104,10 @@ def reconcile_operations(
     return operations
 
 
+def _nfc_names(names: Iterable[str]) -> frozenset[str]:
+    return frozenset(normalize_album_name(name) for name in names)
+
+
 def _build_uuid_operation(
     uid: str,
     records: list[dict[str, Any]],
@@ -131,13 +135,17 @@ def _build_uuid_operation(
             str(k) for k in rec.get("keywords", []) if ledger.is_managed_keyword(str(k))
         )
 
-    existing_albums = set(existing.albums) if existing else set()
+    # Compare album names in NFC (Photos may return NFD); planned names keep their own spelling.
+    existing_albums_nfc = _nfc_names(existing.albums) if existing else frozenset()
+    desired_albums_nfc = _nfc_names(desired_albums)
+    requested_remove_nfc = _nfc_names(requested_remove_albums)
+    unverified_nfc = _nfc_names(unverified_albums)
     existing_keywords = set(existing.keywords) if existing else set()
     albums_to_add = tuple(
         sorted(
             a
             for a in desired_albums
-            if a not in existing_albums
+            if normalize_album_name(a) not in existing_albums_nfc
             and (uid, "album", normalize_album_name(a)) not in tombstones
             and (uid, "album", a) not in tombstones
         )
@@ -152,11 +160,14 @@ def _build_uuid_operation(
     albums_to_remove = tuple(
         sorted(
             a
-            for a in (requested_remove_albums | (set(written_albums.keys()) - desired_albums))
+            for a in written_albums
             if ledger.is_managed_album(a)
-            and a in written_albums
-            and a not in unverified_albums
-            and (existing is None or a in existing_albums)
+            and (
+                normalize_album_name(a) in requested_remove_nfc
+                or normalize_album_name(a) not in desired_albums_nfc
+            )
+            and normalize_album_name(a) not in unverified_nfc
+            and (existing is None or normalize_album_name(a) in existing_albums_nfc)
         )
     )
     album_ids_to_remove = {a: written_albums[a] for a in albums_to_remove if written_albums.get(a)}

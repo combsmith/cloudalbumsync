@@ -474,3 +474,32 @@ def test_capture_running_interpreter_with_real_codesign() -> None:
     assert result.identity.cdhash
     assert result.identity.designated_requirement
     assert result.identity.executable == str(Path(sys.executable).resolve())
+
+
+@pytest.mark.usefixtures("darwin")
+@pytest.mark.parametrize("method", ["is_file", "resolve"])
+@pytest.mark.parametrize(
+    "error", [RuntimeError("Symlink loop"), OSError(40, "ELOOP"), PermissionError(13, "denied")]
+)
+def test_capture_survives_framework_app_lookup_errors(
+    method: str, error: Exception, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = tmp_path / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    app.parent.mkdir(parents=True)
+    app.write_text("")
+    original = getattr(Path, method)
+
+    def _fail_for_app(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == app:
+            raise error
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, _fail_for_app)
+    proc = _proc(stdout=ADHOC_STDOUT, stderr=ADHOC_STDERR)
+    with patch("cloudalbumsync.tcc_identity.subprocess.run", return_value=proc):
+        result = capture_identity(
+            executable=str(tmp_path), base_prefix=str(tmp_path), framework_name="Python"
+        )
+    assert result.status is CaptureStatus.AVAILABLE
+    assert result.identity is not None
+    assert result.identity.app_executable == ""
