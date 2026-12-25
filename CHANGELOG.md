@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas setup` now checks the NAS and Immich settings before it writes anything (`setup_checks.py`): it shows the SHA256 fingerprint of an unknown NAS host key and adds that key to `known_hosts` only after a typed `yes`, stops on a conflicting host key, checks SSH access, the remote path and its library marker without changing the NAS, and reports the Immich `external_root` as verified, mismatch or unverified. After a failed check you can edit, retry, save anyway or cancel; with `--answers`, a failed check, a mismatch or an unknown host key exits non-zero and writes nothing.
 - Public `validate_setup_field`, `validate_settings`, `render_config` (`yaml.safe_dump`) and `starter_settings` helpers in `config.py`, and `write_secrets_file` / `validate_api_key_value` / `read_stored_api_key` in `credentials.py`.
 - Added `power.read_power_state()`, which reads the power source (`ac`, `battery`, `unknown`) and Low Power Mode (`on`, `off`, `unknown`) from `pmset`, supports both the `lowpowermode` and `powermode` keys, and returns `unknown` off macOS or on any failure. Nothing calls it yet (#51).
+- Added the experimental, default-off `photos.nested_album_folders` setting: new managed albums are created inside Photos folders (one folder per slash), existing albums are reused by recorded album id, full title, or exact folder path, and `AlbumRemoveHelper.swift` removes from nested albums only by recorded album id.
+
+### Changed
+
+- The folder-aware `protected_albums` guard (parent paths and leaf title) now applies only when `photos.nested_album_folders` is `true`.
 
 ### Fixed
 

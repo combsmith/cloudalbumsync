@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ._safe_io import PinnedDir, resolve_trusted_binary
+from .album_paths import FOLDER_SEPARATOR, normalize_album_name, split_album_path
 from .exceptions import MetadataBridgeError, TCCPermissionError, UnsafePathError
 from .ledger import (
     APPLIED_STATE_FILE,
@@ -40,12 +41,114 @@ function readJson(path) {
   return JSON.parse(ObjC.unwrap(str));
 }
 
-function ensureAlbum(photos, name) {
+// Exact NFC match (Photos `whose` ignores case). Elements are returned by id because index
+// specifiers shift when a new album or folder is created.
+function childrenNamed(collection, name) {
+  var names = collection.name() || [];
+  var ids = collection.id() || [];
+  if (names.length !== ids.length) { throw new Error("Photos albums changed during lookup"); }
+  var wanted = name.normalize("NFC");
+  var found = [];
+  for (var i = 0; i < names.length; i++) {
+    if (String(names[i]).normalize("NFC") === wanted) { found.push(collection.byId(ids[i])); }
+  }
+  return found;
+}
+
+function isMissingObject(err) {
+  return err.errorNumber === -1728 || err.errorNumber === -1719;
+}
+
+// Only "no such object" means missing; any other error is reported instead of risking a duplicate.
+function albumById(photos, id) {
+  try {
+    var album = photos.albums.byId(id);
+    return album.exists() ? album : null;
+  } catch (err) {
+    if (isMissingObject(err)) { return null; }
+    throw err;
+  }
+}
+
+function isTopLevel(folder) {
+  try {
+    return !folder.parent();
+  } catch (err) {
+    if (isMissingObject(err)) { return true; }
+    throw err;
+  }
+}
+
+function foldersNamed(photos, parents, name) {
+  if (parents === null) { return childrenNamed(photos.folders, name).filter(isTopLevel); }
+  return parents.reduce(function (all, parent) {
+    return all.concat(childrenNamed(parent.folders, name));
+  }, []);
+}
+
+function albumsNamed(parents, name) {
+  return parents.reduce(function (all, parent) {
+    return all.concat(childrenNamed(parent.albums, name));
+  }, []);
+}
+
+// Callers look the new object up again in its parent, so a misplaced one is an error.
+function makeNamed(photos, kind, name, parent) {
+  var args = {new: kind, named: name};
+  if (parent) { args.at = parent; }
+  photos.make(args);
+}
+
+function requireCreated(found, kind, name) {
+  if (found.length === 0) {
+    throw new Error("Photos did not create " + kind + " in the expected folder: " + name);
+  }
+  return found;
+}
+
+// Returns every folder matching the path (titles may repeat), or [] when absent and not created.
+function resolveFolders(photos, names, create) {
+  var parents = null;
+  for (var i = 0; i < names.length; i++) {
+    var found = foldersNamed(photos, parents, names[i]);
+    if (found.length === 0) {
+      if (!create) { return []; }
+      makeNamed(photos, "folder", names[i], parents && parents[0]);
+      found = requireCreated(foldersNamed(photos, parents, names[i]), "folder", names[i]);
+    }
+    parents = found;
+  }
+  return parents || [];
+}
+
+// Order: recorded album id, flat album with the full name, leaf album in the exact folder path.
+function ensureTargetAlbum(photos, name, target) {
+  for (var i = 0; i < target.album_ids.length; i++) {
+    var known = albumById(photos, target.album_ids[i]);
+    if (known) { return known; }
+  }
+  var flat = childrenNamed(photos.albums, name);
+  if (flat.length > 0) { return flat[0]; }
+  if (target.folders.length === 0) { return createFlatAlbum(photos, name); }
+  var nested = albumsNamed(resolveFolders(photos, target.folders, false), target.title);
+  if (nested.length > 0) { return nested[0]; }
+  if (!target.create_nested) { return createFlatAlbum(photos, name); }
+  var parents = resolveFolders(photos, target.folders, true);
+  makeNamed(photos, "album", target.title, parents[0]);
+  return requireCreated(albumsNamed([parents[0]], target.title), "album", target.title)[0];
+}
+
+function createFlatAlbum(photos, name) {
+  return photos.make({new: "album", withProperties: {name: name}});
+}
+
+function ensureAlbum(photos, name, target) {
+  if (target) { return ensureTargetAlbum(photos, name, target); }
   var matches = photos.albums.whose({name: name});
   if (matches.length > 0) {
     return matches[0];
   }
-  return photos.make({new: "album", withProperties: {name: name}});
+  return createFlatAlbum(photos, name);
 }
 
 function run(argv) {
@@ -79,7 +182,7 @@ function run(argv) {
       if (op.albums_to_add && op.albums_to_add.length > 0) {
         for (var a = 0; a < op.albums_to_add.length; a++) {
           var albumName = op.albums_to_add[a];
-          var album = ensureAlbum(photos, albumName);
+          var album = ensureAlbum(photos, albumName, (op.album_targets || {})[albumName]);
           photos.add([item], {to: album});
           out.album_ids[albumName] = String(album.id());
         }
@@ -229,6 +332,61 @@ def _load_snapshot_file(state_dir: Path) -> dict[str, PhotoSnapshotItem]:
     return items
 
 
+def _leaf_title(name: str) -> str:
+    """Leaf title in the caller's own Unicode spelling; empty when `name` has no folders."""
+    return name.rsplit(FOLDER_SEPARATOR, 1)[1] if split_album_path(name).is_foldered else ""
+
+
+def _album_targets(
+    op: WritebackOperation,
+    *,
+    ledger: ProvenanceLedger,
+    known_ids: dict[str, list[str]],
+    create_nested: bool,
+) -> dict[str, dict[str, Any]]:
+    """Describe where each album of `op` may already exist and where a new one belongs.
+
+    Names guarded in folder-aware mode get no target, so a protected folder is never searched.
+    Folder and leaf names keep the Immich spelling so the snapshot matches the desired name.
+    """
+    targets: dict[str, dict[str, Any]] = {}
+    for name in op.albums_to_add:
+        if not ledger.is_managed_folder_album(name):
+            continue
+        leaf = _leaf_title(name)
+        targets[name] = {
+            "folders": name.split(FOLDER_SEPARATOR)[:-1] if leaf else [],
+            "title": leaf or name,
+            "album_ids": known_ids.get(normalize_album_name(name), []),
+            "create_nested": create_nested,
+        }
+    return targets
+
+
+def _batch_payload(
+    batch: list[WritebackOperation], *, config: AppConfig, ledger: ProvenanceLedger
+) -> str:
+    """Serialize a JXA batch, adding `album_targets` only when nested albums may be involved.
+
+    After the setting is switched off again, targets are still sent (without nested creation) so
+    that existing nested albums are found instead of duplicated.
+    """
+    rows = [op.to_dict() for op in batch]
+    create_nested = config.photos.nested_album_folders
+    if any(op.albums_to_add for op in batch) and (create_nested or ledger.nested_albums_used()):
+        if create_nested:
+            # Recorded before Photos is touched: a timed-out batch may still create albums.
+            ledger.mark_nested_albums_used()
+        known_ids = ledger.known_album_ids()
+        for op, row in zip(batch, rows, strict=True):
+            targets = _album_targets(
+                op, ledger=ledger, known_ids=known_ids, create_nested=create_nested
+            )
+            if targets:
+                row["album_targets"] = targets
+    return json.dumps(rows, sort_keys=True)
+
+
 def apply_jxa_batches(
     ops: list[WritebackOperation],
     *,
@@ -267,13 +425,10 @@ def apply_jxa_batches(
         ]
         if not batch:
             continue
+        payload = _batch_payload(batch, config=config, ledger=ledger)
         payload_name = f".jxa-batch-{os.getpid()}-{idx}.json"
         with PinnedDir(config.state_dir, create=True) as pinned:
-            payload_path = pinned.write_atomic(
-                payload_name,
-                json.dumps([op.to_dict() for op in batch], sort_keys=True),
-                mode=0o600,
-            )
+            payload_path = pinned.write_atomic(payload_name, payload, mode=0o600)
             try:
                 proc = runner(
                     [osascript, "-l", "JavaScript", "-", str(payload_path)],
@@ -458,6 +613,22 @@ def compile_album_remove_helper(state_dir: Path) -> Path:
     return helper_bin
 
 
+def _removal_request(
+    op: WritebackOperation, album: str, *, config: AppConfig, ledger: ProvenanceLedger
+) -> dict[str, str]:
+    """Build one helper request; `leaf_title` lets the helper accept a nested album by id."""
+    album_id = op.album_ids_to_remove.get(album, "")
+    request = {"uuid": op.uuid, "album_title": album, "album_id": album_id}
+    leaf = _leaf_title(album)
+    # With the setting switched off, flat albums keep the exact full-title rules.
+    may_be_nested = config.photos.nested_album_folders or (
+        bool(album_id) and ledger.nested_albums_used() and ledger.is_managed_folder_album(album)
+    )
+    if leaf and may_be_nested:
+        request["leaf_title"] = leaf
+    return request
+
+
 def run_photokit_removals(
     ops: list[WritebackOperation],
     *,
@@ -472,13 +643,7 @@ def run_photokit_removals(
         for album in op.albums_to_remove:
             if not ledger.can_remove_album(op.uuid, album):
                 continue
-            requests.append(
-                {
-                    "uuid": op.uuid,
-                    "album_title": album,
-                    "album_id": op.album_ids_to_remove.get(album, ""),
-                }
-            )
+            requests.append(_removal_request(op, album, config=config, ledger=ledger))
     if not requests:
         return 0
     pairs = [(r["uuid"], r["album_title"]) for r in requests]

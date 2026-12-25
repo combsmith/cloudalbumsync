@@ -5,6 +5,7 @@ struct RemovalRequest: Decodable {
     let uuid: String
     let album_title: String
     let album_id: String?
+    let leaf_title: String?
 }
 
 struct Payload: Decodable {
@@ -64,17 +65,44 @@ func isManagedAlbum(_ name: String, prefixes: [String], protected: Set<String>) 
     return prefixes.contains { name.hasPrefix($0) }
 }
 
-func fetchEditableRegularAlbum(id: String?, title: String) -> PHAssetCollection? {
+// Mirrors `ProvenanceLedger.is_managed_folder_album`: guard every parent path and the leaf title.
+func isManagedFolderAlbum(_ name: String, leaf: String, prefixes: [String], protected: Set<String>) -> Bool {
+    // Split on scalars so a combining mark after a slash cannot hide a path separator.
+    let segments = name.unicodeScalars
+        .split(separator: "/", omittingEmptySubsequences: false)
+        .map { String($0) }
+    guard segments.count > 1, !segments.contains(""), segments.last == leaf, !protected.contains(leaf) else {
+        return false
+    }
+    for depth in 1..<segments.count where protected.contains(segments.prefix(depth).joined(separator: "/")) {
+        return false
+    }
+    return isManagedAlbum(name, prefixes: prefixes, protected: protected)
+}
+
+func isRemovableAlbum(_ request: RemovalRequest, prefixes: [String], protected: Set<String>) -> Bool {
+    guard let leaf = request.leaf_title else {
+        return isManagedAlbum(request.album_title, prefixes: prefixes, protected: protected)
+    }
+    return isManagedFolderAlbum(request.album_title, leaf: leaf, prefixes: prefixes, protected: protected)
+}
+
+func fetchEditableRegularAlbum(id: String?, title: String, leaf: String?) -> PHAssetCollection? {
     if let albumId = id, !albumId.isEmpty {
         // The recorded album identity is authoritative; never fall back to a title match.
         let byId = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [albumId], options: nil)
         if let collection = byId.firstObject,
            collection.assetCollectionType == .album,
            collection.assetCollectionSubtype == .albumRegular,
-           collection.localizedTitle == title,
+           // A reused flat album keeps the full name; a nested album carries the leaf title.
+           collection.localizedTitle == title || (leaf != nil && collection.localizedTitle == leaf),
            collection.canPerform(.removeContent) {
             return collection
         }
+        return nil
+    }
+    // A leaf title is ambiguous across folders, so it is never looked up by title.
+    guard leaf == nil else {
         return nil
     }
     let options = PHFetchOptions()
@@ -124,7 +152,7 @@ var failures: [RemovalFailure] = []
 for req in payload.removals {
     let normalizedUUID = req.uuid.uppercased()
     let key = "\(normalizedUUID)|\(req.album_title)"
-    guard isManagedAlbum(req.album_title, prefixes: payload.managed_album_prefixes, protected: protectedSet) else {
+    guard isRemovableAlbum(req, prefixes: payload.managed_album_prefixes, protected: protectedSet) else {
         skippedCount += 1
         failures.append(RemovalFailure(uuid: normalizedUUID, album_title: req.album_title, reason: "unmanaged_or_protected"))
         continue
@@ -134,7 +162,7 @@ for req in payload.removals {
         failures.append(RemovalFailure(uuid: normalizedUUID, album_title: req.album_title, reason: "missing_provenance"))
         continue
     }
-    guard let collection = fetchEditableRegularAlbum(id: req.album_id, title: req.album_title) else {
+    guard let collection = fetchEditableRegularAlbum(id: req.album_id, title: req.album_title, leaf: req.leaf_title) else {
         skippedCount += 1
         failures.append(RemovalFailure(uuid: normalizedUUID, album_title: req.album_title, reason: "album_not_found_or_read_only"))
         continue

@@ -99,6 +99,23 @@
 | `cas doctor [--redact] [--json]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock) |
 | `cas launchd {render,install,uninstall,status}` | Manage `Aqua` LaunchAgents |
 
+## Nested Photos Folders (Experimental)
+
+By default, an Immich album named `Immich/Travel/2026-Alps` becomes one flat Photos album with that full title. To create new albums inside Photos folders instead (`Immich` > `Travel` > `2026-Alps`), opt in:
+
+```yaml
+photos:
+  nested_album_folders: true
+```
+
+- Existing flat albums are reused where they are. They are not moved or duplicated.
+- With the setting on, `protected_albums` also protects parent folder paths (`Immich/Travel`) and leaf titles (`2026-Alps`).
+- The bridge removes photos from a nested album only when it recorded that album's id.
+- If you turn the setting off again, existing nested albums stay in use and new albums are created flat.
+- If Photos cannot create a folder or album, the bridge reports an error and does not create a flat album instead.
+
+This setting is experimental and has not yet been verified against Photos on a real Mac.
+
 ## Read-Only MCP Server
 
 Start the `stdio`-only MCP server (no HTTP listener exposed):
