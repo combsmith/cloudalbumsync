@@ -324,3 +324,29 @@ def test_status_gives_no_library_reason_without_automatic_default(
     with patch(DETECT, return_value=None):
         assert main(["--config", str(_library_cfg(root, archive, explicit)), "status"]) == 0
     assert "write-back off" not in capsys.readouterr().out
+
+
+def test_non_dict_plist_and_detect_runtime_error_keep_writeback_enabled(tmp_path: Path) -> None:
+    import plistlib
+
+    from cloudalbumsync.canary import detect_system_photo_library
+
+    root = tmp_path.resolve()
+    archive, _ = _libraries(root)
+    prefs = root / "Library" / "Preferences" / "com.apple.photolibraryd.plist"
+    prefs.parent.mkdir(parents=True)
+    prefs.write_bytes(plistlib.dumps(["not", "a", "dict"]))
+    with (
+        patch("cloudalbumsync.canary.sys.platform", "darwin"),
+        patch("cloudalbumsync.canary.Path.home", return_value=root),
+    ):
+        assert detect_system_photo_library() is None
+    with (
+        patch("cloudalbumsync.canary.sys.platform", "darwin"),
+        patch("cloudalbumsync.canary.Path.home", side_effect=RuntimeError("no home")),
+    ):
+        assert detect_system_photo_library() is None
+    with patch(DETECT, side_effect=RuntimeError("boom")):
+        photos = load_config(_library_cfg(root, archive)).photos
+    assert photos.writeback_enabled is True
+    assert photos.writeback_disabled_reason == ""

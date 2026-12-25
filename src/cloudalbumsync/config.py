@@ -169,7 +169,7 @@ def _is_confirmed_secondary_library(library_path: Path) -> bool:
     try:
         system_library = detect_system_photo_library()
         return system_library is not None and not os.path.samefile(library_path, system_library)
-    except OSError:
+    except (OSError, RuntimeError, AttributeError, ValueError):
         return False
 
 

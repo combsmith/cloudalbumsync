@@ -235,8 +235,12 @@ def detect_system_photo_library() -> Path | None:
     """Resolve the active macOS System Photo Library path from photolibraryd preferences."""
     if sys.platform != "darwin":
         return None
+    try:
+        home = Path.home()
+    except (OSError, RuntimeError):
+        return None
     plist_candidates = [
-        Path.home()
+        home
         / "Library"
         / "Containers"
         / "com.apple.Photos"
@@ -244,7 +248,7 @@ def detect_system_photo_library() -> Path | None:
         / "Library"
         / "Preferences"
         / "com.apple.Photos.plist",
-        Path.home() / "Library" / "Preferences" / "com.apple.photolibraryd.plist",
+        home / "Library" / "Preferences" / "com.apple.photolibraryd.plist",
     ]
     for candidate in plist_candidates:
         if not candidate.is_file():
@@ -252,6 +256,8 @@ def detect_system_photo_library() -> Path | None:
         try:
             data = plistlib.loads(candidate.read_bytes())
         except Exception:
+            continue
+        if not isinstance(data, dict):
             continue
         for key in ("IPXDefaultLibraryURLBookmark", "PLSystemLibraryPath"):
             val = data.get(key)
