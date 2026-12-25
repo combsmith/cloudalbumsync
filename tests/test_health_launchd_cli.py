@@ -14,7 +14,7 @@ import pytest
 
 from cloudalbumsync.cli import main
 from cloudalbumsync.config import render_default_config
-from cloudalbumsync.exceptions import CanaryFailedError
+from cloudalbumsync.exceptions import CanaryFailedError, UnsafePathError
 from cloudalbumsync.health import (
     evaluate_health,
     render_dashboard_html,
@@ -89,6 +89,79 @@ def test_launchd_plist_aqua_and_lifecycle(tmp_path: Path) -> None:
     with patch("cloudalbumsync.launchd.sys.platform", "linux"):
         removed = uninstall_launchd_agents(agents_dir=agents)
     assert set(removed) == {f"{SYNC_LABEL}.plist", f"{FLUSH_LABEL}.plist"}
+
+
+def _homebrew_install(prefix: Path, *, version: str = "0.2.0") -> Path:
+    """Create the files `brew install` leaves behind and return the formula's virtualenv."""
+    keg = prefix / "Cellar" / "cloudalbumsync" / version
+    venv = keg / "libexec"
+    for directory in (venv / "bin", keg / "bin", prefix / "bin", prefix / "opt"):
+        directory.mkdir(parents=True, mode=0o700)
+    script = venv / "bin" / "cas"
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    script.chmod(0o700)
+    (keg / "bin" / "cas").symlink_to(script)
+    (prefix / "bin" / "cas").symlink_to(keg / "bin" / "cas")
+    (prefix / "opt" / "cloudalbumsync").symlink_to(keg)
+    return venv
+
+
+@pytest.mark.parametrize("via_opt_link", [False, True])
+def test_launchd_uses_stable_path_for_homebrew_install(tmp_path: Path, via_opt_link: bool) -> None:
+    prefix = tmp_path.resolve() / "homebrew"
+    venv = _homebrew_install(prefix)
+    active = prefix / "opt" / "cloudalbumsync" / "libexec" if via_opt_link else venv
+    with patch("cloudalbumsync.launchd.sys.prefix", str(active)):
+        plists = render_launchd_plists(tmp_path / "state")
+    assert len(plists) == 2
+    for data in plists.values():
+        assert plistlib.loads(data)["ProgramArguments"][0] == str(prefix / "bin" / "cas")
+        assert b"Cellar" not in data
+
+
+def test_launchd_homebrew_path_ignores_group_writable_bin_dir(tmp_path: Path) -> None:
+    # Homebrew makes <prefix>/bin group-writable, so the trusted-directory lookup skips it.
+    prefix = tmp_path.resolve() / "homebrew"
+    venv = _homebrew_install(prefix)
+    with (
+        patch("cloudalbumsync.launchd.sys.prefix", str(venv)),
+        patch(
+            "cloudalbumsync.launchd.resolve_trusted_binary",
+            side_effect=UnsafePathError("untrusted"),
+        ),
+    ):
+        plists = render_launchd_plists(tmp_path / "state")
+    args = plistlib.loads(plists[f"{SYNC_LABEL}.plist"])["ProgramArguments"]
+    assert args == [str(prefix / "bin" / "cas"), "sync"]
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_launchd_refuses_homebrew_install_without_its_own_link(
+    tmp_path: Path, foreign: bool
+) -> None:
+    prefix = tmp_path.resolve() / "homebrew"
+    venv = _homebrew_install(prefix)
+    link = prefix / "bin" / "cas"
+    link.unlink()
+    if foreign:
+        link.write_text("#!/bin/sh\n", encoding="utf-8")
+    with (
+        patch("cloudalbumsync.launchd.sys.prefix", str(venv)),
+        pytest.raises(UnsafePathError, match="brew link cloudalbumsync"),
+    ):
+        render_launchd_plists(tmp_path / "state")
+
+
+def test_launchd_keeps_environment_bin_first_for_venv_and_pipx(tmp_path: Path) -> None:
+    venv = tmp_path.resolve() / "venvs" / "cloudalbumsync"
+    (venv / "bin").mkdir(parents=True, mode=0o700)
+    script = venv / "bin" / "cas"
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    script.chmod(0o700)
+    with patch("cloudalbumsync.launchd.sys.prefix", str(venv)):
+        plists = render_launchd_plists(tmp_path / "state")
+    args = plistlib.loads(plists[f"{SYNC_LABEL}.plist"])["ProgramArguments"]
+    assert args == [str(script), "sync"]
 
 
 def test_doctor_redacts_sensitive_fields(tmp_path: Path) -> None:

@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas sync`, `export`, `transfer`, `flush`, `bridge` and `launchd install` now stop before doing any work when the selected profile shares a `state_dir`, `spool.dir`, Photos library or NAS path with another profile or the default configuration, including one folder inside the other. The error names both profiles and settings. A profile that cannot be loaded only causes a warning, and `cas doctor` reports the result as `profile_isolation` (#65).
 - Runs of different profiles now take turns: real `cas sync`, `export`, `transfer`, `flush` and `bridge` runs hold one lock per macOS user (`~/.config/cloudalbumsync/run-slot.lock`, mode `0600`) while they work. While another profile is running, `cas flush` prints the status `skipped_busy` with that profile, exits 0 and sends no notification; the other commands wait up to 6 hours, then fail with `LockHeldError`. Each run writes a start and an end line with the profile, command and UTC time to stderr. A second run of the same profile still fails at once, and `--dry-run` never takes this lock (#68).
 - Development-only benchmark in `scripts/photokit_bench/` that runs one versioned workload through the shipped JXA script and PhotoKit on a disposable `CAS-Bench…` library, compares the results with a 5x threshold, lists album differences, and tries writes that should fail. It is not part of the wheel (#67).
+- Added a macOS-only Homebrew formula (`packaging/homebrew/cloudalbumsync.rb`) with `sha256`-pinned resources, and a `homebrew.yml` workflow that audits it, installs it from the checkout, runs its test and checks the LaunchAgent paths. The tap is not published yet. The README now covers install methods, upgrades and clean uninstall (#29).
 
 ### Changed
 
@@ -60,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- LaunchAgents created from a Homebrew install now run `<prefix>/bin/cas` instead of the versioned `Cellar` path that an upgrade removes (#29).
 - Redaction no longer turns Homebrew `/python@3.x/` path segments into `<USER>@<HOST>`.
 - The `Photos.sqlite` canary's WAL-copy fallback now opens macOS 27 libraries, whose FTS5 table uses Apple's private `_CoreDataTokenizer`: when that tokenizer stops the whole-database `quick_check`, the required tables are checked one by one. Integrity and other SQLite errors are no longer reported as a concurrent change, and the source files are copied through `PinnedDir`, which refuses symlinks and non-regular files (#77).
 - Read Immich album membership via `POST /api/search/metadata` (`albumIds`, following `assets.nextPage`) when `GET /api/albums/{id}` omits `assets` (Immich 3.x/4.x), so the bridge no longer plans removal of every album it wrote; albums whose search comes back empty despite `assetCount` > 0 are left untouched and reported in `BridgeRunResult.warnings` (#14).

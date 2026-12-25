@@ -39,14 +39,19 @@
 
 ## Quick Start
 
-1. Install Python `>= 3.11` and the external `osxphotos` CLI:
+1. Install Python `>= 3.11`, then install CloudAlbumSync and the external `osxphotos` CLI with [pipx](https://pipx.pypa.io/) or [uv](https://docs.astral.sh/uv/):
 
    ```bash
    pipx install osxphotos
-   pip install "cloudalbumsync[mcp]"
-   # Or, from a local source checkout prior to the 0.1.0 release:
+   pipx install "cloudalbumsync[mcp]"
+   # Or with uv:
+   uv tool install osxphotos
+   uv tool install "cloudalbumsync[mcp]"
+   # Or, from a local source checkout:
    pip install -e ".[mcp]"
    ```
+
+   See [Install, Upgrade and Uninstall](#install-upgrade-and-uninstall) for the Homebrew formula and for upgrades.
 
 2. Run the guided setup in your own terminal. It asks for each setting, checks every answer, and writes `~/.config/cloudalbumsync/config.yaml` and the API key file `secrets.env` (both mode `0600`). It then tests the result and offers scheduling. The API key is typed with echo off and is never accepted as a command-line option:
 
@@ -189,6 +194,35 @@ If `cas doctor` reports missing tables or columns after a macOS update, run `cas
 - **Left out:** everything stored in the tables (titles, filenames, paths, UUIDs), the number of photos, the library name and location, SQL default values, and index names.
 
 The command only reads the database, makes no network call, and ignores the other `cas doctor` options. If it fails, its error message contains no path; plain `cas doctor` gives the details, which can contain private paths.
+
+## Install, Upgrade and Uninstall
+
+There are two install methods. Use only one, because both provide the `cas` command.
+
+| Method | Availability | Privacy grants after an upgrade |
+| --- | --- | --- |
+| `pipx` or `uv tool` (recommended) | Available now | Needed again only when the Python it uses changes |
+| Homebrew formula | Not published yet; the source is [`packaging/homebrew/cloudalbumsync.rb`](packaging/homebrew/cloudalbumsync.rb) | Can be needed after each upgrade of CloudAlbumSync or Homebrew's Python |
+
+`pipx` or `uv tool` needs fewer re-grants than Homebrew, because macOS ties privacy grants to the Python binary and a Homebrew upgrade can change that binary's path and signature. The formula does not include `osxphotos` or the MCP packages, so install `osxphotos` separately and use `pipx` or `uv tool` if you need `cloudalbumsync-mcp`. This section will give the Homebrew install command once the tap is published.
+
+**After an upgrade** of CloudAlbumSync or Python, run `cas doctor`. If it reports a changed Python binary, grant access again to every binary it lists, then run `cas launchd install`.
+
+**To uninstall**, remove the LaunchAgents first, while `cas` still exists:
+
+```bash
+cas launchd uninstall
+# Then the command that matches your install method:
+pipx uninstall cloudalbumsync
+uv tool uninstall cloudalbumsync
+brew uninstall cloudalbumsync
+```
+
+These folders remain. The spool can hold photos that are not on your NAS yet, so check it before you delete anything. If you changed `state_dir` or `spool.dir`, look there instead.
+
+- Config and API key file: `~/.config/cloudalbumsync`
+- State: `~/Library/Application Support/CloudAlbumSync`
+- Spool: `~/Library/Caches/CloudAlbumSync/spool`
 
 ## Nested Photos Folders (Experimental)
 

@@ -19,7 +19,30 @@ FLUSH_LABEL = "com.combsmith.cloudalbumsync.flush"
 LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
 
 
+def _homebrew_stable_cas() -> str | None:
+    """Return `<prefix>/bin/cas` when running from the Homebrew formula, else None.
+
+    The formula's virtualenv is `<prefix>/Cellar/cloudalbumsync/<version>/libexec`, which an
+    upgrade deletes. `<prefix>/bin` is not checked for group write access, because Homebrew
+    makes it group-writable; the link must instead lead back to the formula's own files.
+    """
+    for venv in (Path(sys.prefix), Path(sys.prefix).resolve()):
+        rack = venv.parent.parent
+        if venv.name != "libexec" or rack.name != "cloudalbumsync" or rack.parent.name != "Cellar":
+            continue
+        stable = rack.parent.parent / "bin" / "cas"
+        if stable.resolve().is_relative_to(rack.resolve()) and os.access(stable, os.X_OK):
+            return str(stable)
+        raise UnsafePathError(
+            f"{stable} does not belong to the Homebrew install. Run 'brew link cloudalbumsync'."
+        )
+    return None
+
+
 def _resolve_cas_binary() -> str:
+    homebrew_cas = _homebrew_stable_cas()
+    if homebrew_cas is not None:
+        return homebrew_cas
     try:
         # Include the active environment's console-script dir (venv / pipx installs).
         return resolve_trusted_binary("cas", extra_dirs=(Path(sys.prefix) / "bin",))
