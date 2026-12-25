@@ -101,6 +101,7 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         managed_album_prefixes=config.photos.managed_album_prefixes,
         managed_keyword_prefixes=config.photos.managed_keyword_prefixes,
         protected_albums=config.photos.protected_albums,
+        folder_albums=True,
     )
     if dry_run:
         # Plan against the last confirmed snapshot; never refresh or persist state in a dry run.

@@ -38,6 +38,7 @@ def evaluate_health(
         managed_album_prefixes=config.photos.managed_album_prefixes,
         managed_keyword_prefixes=config.photos.managed_keyword_prefixes,
         protected_albums=config.photos.protected_albums,
+        folder_albums=True,
         create=False,
     )
     lock_info = inspect_lock(config.state_dir)

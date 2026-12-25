@@ -7,6 +7,7 @@ import json
 from collections.abc import Collection
 from typing import Any
 
+from .album_paths import normalize_album_name
 from .ledger import ProvenanceLedger
 from .models import PhotoSnapshotItem, WritebackOperation
 from .sync_db import is_valid_uuid
@@ -136,7 +137,9 @@ def _build_uuid_operation(
         sorted(
             a
             for a in desired_albums
-            if a not in existing_albums and (uid, "album", a) not in tombstones
+            if a not in existing_albums
+            and (uid, "album", normalize_album_name(a)) not in tombstones
+            and (uid, "album", a) not in tombstones
         )
     )
     keywords_to_add = tuple(

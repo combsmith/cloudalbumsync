@@ -282,8 +282,9 @@ class ProvenanceLedger:
                     continue  # still present, possibly in another Unicode spelling
                 if _pop_bridge_removal(bridge_removed, uid, album):
                     continue  # our own PhotoKit removal, not a user deletion
-                if self.is_managed_album(album) and (uid, "album", album) not in tombstones:
-                    tombstones.add((uid, "album", album))
+                nfc_album = normalize_album_name(album)
+                if self.is_managed_album(album) and (uid, "album", nfc_album) not in tombstones:
+                    tombstones.add((uid, "album", nfc_album))
                     added_tombstones += 1
             for kw in set(prev_item.keywords) - set(cur_item.keywords):
                 if self.is_managed_keyword(kw) and (uid, "keyword", kw) not in tombstones:
