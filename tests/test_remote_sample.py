@@ -321,3 +321,23 @@ def test_redact_drift_only_changes_examples() -> None:
     redacted = redact_drift(drift)
     assert redacted.examples == (DriftExample("missing", "2024/07/05/<FILE>.jpg"),)
     assert (redacted.state, redacted.checked, redacted.missing) == ("drift", 1, 1)
+
+
+def test_parse_stat_reply_tolerates_crlf() -> None:
+    err = "stat: cannot statx 'b.jpg': No such file or directory\r\n"
+    reply = parse_stat_reply("12 a.jpg\r\n", err, {"a.jpg", "b.jpg"})
+    assert reply.sizes == {"a.jpg": 12}
+    assert reply.missing == frozenset({"b.jpg"})
+
+
+def test_darwin_uses_bsd_stat_template() -> None:
+    assert STAT_TEMPLATES["Darwin"] == STAT_TEMPLATES["FreeBSD"]
+    assert "SunOS" not in STAT_TEMPLATES
+
+
+def test_summarize_examples_are_sanitized() -> None:
+    bad = "2026/01/01/a\udcff\u202eb.jpg"
+    result = summarize_drift([bad], StatReply(sizes={}, missing=frozenset({bad})), {})
+    shown = result.examples[0].relpath
+    assert "\u202e" not in shown
+    shown.encode("utf-8")

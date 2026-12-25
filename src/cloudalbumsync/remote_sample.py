@@ -17,6 +17,7 @@ from datetime import date
 from pathlib import PurePosixPath
 
 from .models import DriftExample, RemoteDriftResult, SyncedAssetRecord
+from .sanitizers import terminal_safe_text
 
 ROTATING_ASSETS = 200
 RECENT_ASSETS = 25
@@ -28,6 +29,7 @@ MAX_RELPATH_BYTES = 4096
 STAT_TEMPLATES: Mapping[str, tuple[str, ...]] = {
     "Linux": ("stat", "-c", "%s %n", "--"),
     "FreeBSD": ("stat", "-f", "%z %N", "--"),
+    "Darwin": ("stat", "-f", "%z %N", "--"),
 }
 # A nearby epoch keeps the window offset small, so archive growth shifts it by only a few places.
 _ROTATION_EPOCH = date(2026, 12, 21)  # a Monday, the first day of an ISO week
@@ -35,7 +37,7 @@ _ROTATION_EPOCH = date(2026, 12, 21)  # a Monday, the first day of an ISO week
 _NOT_FOUND_SUFFIX = ": No such file or directory"
 _STAT_LINE_RE = re.compile(r"(\d+) (.+)", re.ASCII | re.DOTALL)
 _STAT_ERROR_RE = re.compile(r"stat: (?:cannot statx? |can't stat )?(.+)", re.DOTALL)
-_SHELL_TOKEN_RE = re.compile(rb"'([^']*)'|\$'((?:\\[0-7]{3}|[^'\\])*)'|\"([^\"]*)\"|\\(')")
+_SHELL_TOKEN_RE = re.compile(rb"'([^']*+)'|\$'((?:\\[0-7]{3}|[^'\\])*+)'|\"([^\"]*+)\"|\\(')")
 _C_ESCAPE_RE = re.compile(rb"\\([0-7]{3}|')")
 _DATE_DIR_RES = tuple(re.compile(p) for p in (r"[0-9]{4}", r"[0-9]{1,2}", r"[0-9]{1,2}"))
 _SAFE_SUFFIX_RE = re.compile(r"\.[A-Za-z0-9]{1,8}")
@@ -170,12 +172,14 @@ def parse_stat_reply(stdout: str, stderr: str, asked: Collection[str]) -> StatRe
     Lines are split on newline only, because names may contain other Unicode line separators.
     """
     sizes: dict[str, int] = {}
-    for line in stdout.split("\n"):
+    for raw_line in stdout.split("\n"):
+        line = raw_line.removesuffix("\r")
         found = _STAT_LINE_RE.fullmatch(line)
         if found and found.group(2) in asked:
             sizes[found.group(2)] = int(found.group(1))
     missing: set[str] = set()
-    for line in stderr.split("\n"):
+    for raw_line in stderr.split("\n"):
+        line = raw_line.removesuffix("\r")
         error = _STAT_ERROR_RE.fullmatch(line.removesuffix(_NOT_FOUND_SUFFIX))
         if error and line.endswith(_NOT_FOUND_SUFFIX):
             missing.update(p for p in _path_candidates(error.group(1)) if p in asked)
@@ -183,6 +187,13 @@ def parse_stat_reply(stdout: str, stderr: str, asked: Collection[str]) -> StatRe
 
 
 # --- results ------------------------------------------------------------------------------
+
+
+def _display_relpath(relpath: str) -> str:
+    """Make a relpath safe to print or serialise: no lone surrogates, escapes, or `Cf` chars."""
+    text = relpath.encode("utf-8", "replace").decode("utf-8")
+    text = terminal_safe_text(text)
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
 
 
 def summarize_drift(
@@ -199,9 +210,9 @@ def summarize_drift(
         expected = baselines.get(rel)
         no_baseline += expected is None
         if size is None:
-            issues.append(DriftExample("missing", rel))
+            issues.append(DriftExample("missing", _display_relpath(rel)))
         elif expected is not None and size != expected:
-            issues.append(DriftExample("size_mismatch", rel))
+            issues.append(DriftExample("size_mismatch", _display_relpath(rel)))
     missing = sum(issue.issue == "missing" for issue in issues)
     state = "drift" if issues else "ok"
     return RemoteDriftResult(
