@@ -305,8 +305,10 @@ def test_verify_remote_library_marker_rejects_other_library(tmp_path: Path) -> N
         side_effect=[
             subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
             subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
-            # readlink (unresolved), two parent markers (missing), then the subfolder listing.
-            subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
+            # readlink (physical path), two parent markers (missing), then the subfolder listing.
+            subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="/volume1/photos/cas\n", stderr=""
+            ),
             subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
             subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
             subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
@@ -906,3 +908,58 @@ def test_crlf_listing_still_finds_subfolder_markers(tmp_path: Path) -> None:
     )
     with pytest.raises(RemoteLibraryMismatchError, match=f"'{OWN_DIR}/b'"):
         _run_on(nas, tmp_path)
+
+
+def test_subfolder_find_uses_dash_L_bounded_to_depth_2(tmp_path: Path) -> None:
+    nas = FakeNas({OWN_DIR: _marker(LIB_UUID)})
+    _run_on(nas, tmp_path, dry_run=True)
+    find_cmd = next(cmd for cmd in nas.commands if cmd[0] == "find")
+    assert find_cmd == [
+        "find",
+        "-L",
+        OWN_DIR,
+        "-mindepth",
+        "2",
+        "-maxdepth",
+        "2",
+        "-name",
+        MARKER_FILENAME,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        (subprocess.TimeoutExpired(["ssh"], 20), "timed out while resolving NAS path"),
+        (_proc(255, err="ssh: connection lost"), "exit=255"),
+        (_proc(1, err="readlink: Permission denied"), "exit=1"),
+        (_proc(0, "/volume1/\x1b[31mbad\n"), "unsafe"),
+    ],
+)
+def test_readlink_failure_fails_closed_without_rsync(
+    tmp_path: Path, override: subprocess.CompletedProcess[str] | Exception, match: str
+) -> None:
+    nas = FakeNas({OWN_DIR: _marker(LIB_UUID)}, overrides={"readlink": override})
+    with pytest.raises(TransferError, match=match):
+        _run_on(nas, tmp_path)
+    assert "rsync" not in nas.programs
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        _proc(127, err="sh: readlink: not found"),
+        _proc(1, err="readlink: illegal option -- f"),
+        _proc(1, err="readlink: invalid option -- 'f'"),
+    ],
+)
+def test_unsupported_readlink_falls_back_to_logical_ancestors(
+    tmp_path: Path, override: subprocess.CompletedProcess[str]
+) -> None:
+    nas = FakeNas(
+        {"/volume1/photos": _marker(OTHER_UUID)},
+        overrides={"readlink": override},
+    )
+    with pytest.raises(RemoteLibraryMismatchError, match="'/volume1/photos'"):
+        _run_on(nas, tmp_path)
+    assert "rsync" not in nas.programs

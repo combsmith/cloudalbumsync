@@ -252,9 +252,9 @@ def _list_subfolder_markers(
     runner: Callable[..., subprocess.CompletedProcess[str]],
 ) -> tuple[list[str], str]:
     """List folders directly below `remote_dir` that hold a marker, plus any failure reason."""
-    # `-H` follows remote_dir itself when it is a symlink; otherwise find would list nothing.
+    # `-L` follows symlinked remote_dir and children; maxdepth 2 prevents cycles and deep walks.
     depth = ["-mindepth", "2", "-maxdepth", "2"]
-    find_cmd = build_ssh_cmd(config, ["find", "-H", remote_dir, *depth, "-name", MARKER_FILENAME])
+    find_cmd = build_ssh_cmd(config, ["find", "-L", remote_dir, *depth, "-name", MARKER_FILENAME])
     failure = ""
     try:
         res = runner(
@@ -293,7 +293,7 @@ def _physical_path(
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]],
 ) -> str | None:
-    """Resolve symlinks on the NAS; None when it cannot be resolved or validated."""
+    """Resolve symlinks on the NAS; fail closed unless `readlink -f` is unsupported."""
     try:
         res = runner(
             build_ssh_cmd(config, ["readlink", "-f", remote_dir]),
@@ -304,10 +304,24 @@ def _physical_path(
             timeout=MARKER_CHECK_TIMEOUT_SECONDS,
             check=False,
         )
-        lines = (res.stdout or "").splitlines() if res.returncode == 0 else []
-        return validate_remote_posix_path(lines[-1].strip()) if lines else None
-    except (subprocess.TimeoutExpired, UnsafePathError):
+    except subprocess.TimeoutExpired as exc:
+        raise TransferError(
+            f"SSH connection timed out while resolving NAS path {remote_dir!r}"
+        ) from exc
+    if res.returncode != 0:
+        stderr = (res.stderr or "").lower()
+        if res.returncode == 127 or "illegal option" in stderr or "invalid option" in stderr:
+            return None
+        raise TransferError(
+            f"Failed to resolve physical NAS path for {remote_dir!r} (exit={res.returncode})"
+        )
+    lines = (res.stdout or "").splitlines()
+    if not lines:
         return None
+    try:
+        return validate_remote_posix_path(lines[-1].strip())
+    except UnsafePathError as exc:
+        raise TransferError(f"Resolved physical NAS path for {remote_dir!r} is unsafe") from exc
 
 
 def _ancestor_dirs(

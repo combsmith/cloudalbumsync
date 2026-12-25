@@ -99,6 +99,10 @@ class FakeSsh:
         remote = cmd[-1]
         if remote.startswith("test "):
             return self.test_result[0], "", self.test_result[1]
+        if remote.startswith("readlink "):
+            return 0, f"{remote.rsplit(' ', 1)[-1]}\n", ""
+        if remote.startswith("find "):
+            return 0, "", ""
         assert remote.startswith("cat "), f"unexpected remote command: {remote}"
         if self.marker is None:
             return 1, "", self.marker_error
@@ -462,7 +466,9 @@ def test_ssh_checks_are_strict_and_read_only(env: Env) -> None:
     env.ssh.marker = json.dumps({"library_uuid": LIB_UUID})
     assert env.unattended() == 0
     calls = env.ssh.tool_calls("ssh")
-    assert [c[-1].split()[0] for c in calls] == ["test", "cat"]
+    verbs = [c[-1].split()[0] for c in calls]
+    assert verbs[:2] == ["test", "cat"]
+    assert set(verbs) <= {"test", "cat", "readlink", "find"}
     for cmd in calls:
         assert "StrictHostKeyChecking=yes" in cmd
         assert "BatchMode=yes" in cmd
