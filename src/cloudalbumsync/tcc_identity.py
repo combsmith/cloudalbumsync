@@ -28,6 +28,19 @@ BASELINE_FILE = "tcc_identity.json"
 SCHEMA_VERSION = 1
 MAX_BASELINE_BYTES = 64 * 1024
 CODESIGN_TIMEOUT_SECONDS = 10.0
+STATUS_TIMEOUT_SECONDS = 3.0  # evaluate_health runs every 15 minutes from SwiftBar
+DRIFT_SUMMARY = (
+    "An upgrade changed the Python binary that holds your macOS privacy grants. "
+    "Scheduled runs may fail until you grant access again."
+)
+# Each step stays below the 240-character cap that `mcp_safe_text` applies to one string.
+REGRANT_STEPS = (
+    "Open System Settings > Privacy & Security > Full Disk Access and grant access to every "
+    "listed binary.",
+    "Open System Settings > Privacy & Security > Automation and allow the same binaries to "
+    "control Photos.",
+)
+REINSTALL_STEP = "Then run `cas launchd install` again to record the new binary."
 _REASON_MAX_LEN = 200
 
 _CDHASH_RE = re.compile(r"^CDHash=([0-9A-Fa-f]{40,64})[ \t]*$", re.MULTILINE)
@@ -66,6 +79,11 @@ class InterpreterIdentity:
     cdhash: str
     designated_requirement: str
     team_id: str
+
+    @property
+    def binaries(self) -> tuple[str, ...]:
+        """Every recorded binary that macOS may attribute a privacy grant to."""
+        return tuple(dict.fromkeys(p for p in (self.executable, self.app_executable) if p))
 
     @property
     def is_adhoc(self) -> bool:
@@ -163,6 +181,14 @@ def parse_codesign_output(text: str) -> tuple[str, str, str]:
     return cdhash.group(1).lower(), designated.group(1), team_id
 
 
+def _python_framework() -> str:
+    """The `PYTHONFRAMEWORK` build variable, or "" when sysconfig cannot supply it."""
+    try:
+        return str(sysconfig.get_config_var("PYTHONFRAMEWORK") or "")
+    except (ImportError, OSError):
+        return ""
+
+
 def _framework_app_path(base_prefix: str, framework_name: str) -> str:
     if not framework_name:
         return ""
@@ -217,11 +243,7 @@ def capture_identity(
         real = str(Path(executable if executable is not None else sys.executable).resolve())
     except (OSError, RuntimeError) as exc:
         return _unavailable(f"cannot resolve interpreter path: {_short(str(exc))}")
-    framework = (
-        framework_name
-        if framework_name is not None
-        else str(sysconfig.get_config_var("PYTHONFRAMEWORK") or "")
-    )
+    framework = framework_name if framework_name is not None else _python_framework()
     app_executable = _framework_app_path(
         base_prefix if base_prefix is not None else sys.base_prefix, framework
     )
@@ -316,3 +338,68 @@ def compare_identity(capture: IdentityCapture, baseline: BaselineLoad) -> Identi
         changed_fields=changed,
         cdhash_changed=current.cdhash != saved.cdhash,
     )
+
+
+def check_identity(
+    state_dir: Path, *, timeout: float = CODESIGN_TIMEOUT_SECONDS
+) -> IdentityComparison:
+    """Compare the running interpreter with the saved baseline without writing anything."""
+    return compare_identity(capture_identity(timeout=timeout), load_baseline(state_dir))
+
+
+def record_baseline(state_dir: Path, identity: InterpreterIdentity) -> str:
+    """Save the baseline; return a failure reason instead of raising, or "" on success."""
+    try:
+        save_baseline(state_dir, identity)
+    except (OSError, UnsafePathError) as exc:
+        return f"could not save {BASELINE_FILE}: {_short(str(exc)) or type(exc).__name__}"
+    return ""
+
+
+def doctor_check(comparison: IdentityComparison) -> dict[str, Any]:
+    """Describe the comparison for the doctor report as a mapping of short strings."""
+    current = comparison.current
+    if current is None:
+        return {"status": "unavailable", "reason": comparison.reason}
+    binaries = list(current.binaries)
+    if comparison.is_drift and comparison.baseline is not None:
+        return {
+            "status": "WARN",
+            "summary": DRIFT_SUMMARY,
+            "changed": list(comparison.changed_fields),
+            "old_path": comparison.baseline.executable,
+            "new_path": current.executable,
+            "binaries": binaries,
+            "steps": [*REGRANT_STEPS, REINSTALL_STEP],
+        }
+    check: dict[str, Any] = {
+        "status": "ok",
+        "baseline": comparison.outcome.value,
+        "binaries": binaries,
+    }
+    if current.is_adhoc:
+        check["status"] = "WARN"
+        check["summary"] = (
+            "Python is ad-hoc signed, so its macOS privacy grants will not survive upgrades."
+        )
+    if comparison.outcome is IdentityOutcome.UNREADABLE:
+        check["status"] = "WARN"
+        check["reason"] = comparison.reason
+        check["steps"] = ["Run `cas launchd install` to replace the unreadable baseline."]
+    return check
+
+
+def regrant_lines(comparison: IdentityComparison) -> list[str]:
+    """Return terminal-safe re-grant instructions for a drifted identity, else nothing."""
+    current, baseline = comparison.current, comparison.baseline
+    if not comparison.is_drift or current is None or baseline is None:
+        return []
+    lines = [
+        f"WARN: {DRIFT_SUMMARY}",
+        f"  Old: {baseline.executable}",
+        f"  New: {current.executable}",
+        "  Binaries to grant again:",
+        *(f"    {path}" for path in current.binaries),
+        *(f"  {number}. {step}" for number, step in enumerate(REGRANT_STEPS, start=1)),
+    ]
+    return [terminal_safe_text(line) for line in lines]
