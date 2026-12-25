@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Redaction no longer turns Homebrew `/python@3.x/` path segments into `<USER>@<HOST>`.
+- The `Photos.sqlite` canary's WAL-copy fallback now opens macOS 27 libraries, whose FTS5 table uses Apple's private `_CoreDataTokenizer`: when that tokenizer stops the whole-database `quick_check`, the required tables are checked one by one. Integrity and other SQLite errors are no longer reported as a concurrent change, and the source files are copied through `PinnedDir`, which refuses symlinks and non-regular files (#77).
 - Read Immich album membership via `POST /api/search/metadata` (`albumIds`, following `assets.nextPage`) when `GET /api/albums/{id}` omits `assets` (Immich 3.x/4.x), so the bridge no longer plans removal of every album it wrote; albums whose search comes back empty despite `assetCount` > 0 are left untouched and reported in `BridgeRunResult.warnings` (#14).
 - Compare album names NFC-normalized when planning write-back, so a Photos NFD spelling of an Immich NFC name no longer bypasses the unverified-album removal block, re-plans albums that are already present, skips removals, or removes a still-wanted album (#92).
 - Stop Immich album search paging after `MAX_ALBUM_SEARCH_PAGES` (10,000) pages with an `ImmichApiError` instead of following an ever-advancing `nextPage` forever (#92).
