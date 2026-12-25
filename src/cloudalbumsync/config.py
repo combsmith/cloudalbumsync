@@ -323,7 +323,8 @@ photos:
   batch_size: 50
   snapshot_max_age_hours: 20
   # writeback_enabled is not set here on purpose. By default, write-back is on for the
-  # System Photo Library and off for any other library, which is then only exported.
+  # System Photo Library and off for a library confirmed to differ from it, which is then only
+  # exported. If that cannot be determined, write-back stays on; set it to false explicitly.
   # Set "writeback_enabled: false" to turn write-back off for the System Photo Library too.
   # EXPERIMENTAL: create new managed albums inside Photos folders, one folder per slash
   # ("Immich/Travel/2026-Alps" becomes album "2026-Alps" in folder "Immich" > "Travel").
