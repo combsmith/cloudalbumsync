@@ -267,6 +267,9 @@ class BridgeRunResult:
     snapshot_refreshed: bool = False
     warnings: tuple[str, ...] = ()
     detail: str = ""
+    immich_requests: int = 0
+    immich_retries: int = 0
+    immich_request_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonify_dict(asdict(self))

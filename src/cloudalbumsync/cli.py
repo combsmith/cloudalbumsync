@@ -27,6 +27,7 @@ from .immich import (
     OFFLINE_PAGE_SIZE,
     ExportDbPathIndex,
     ImmichClient,
+    ImmichRequestStats,
     read_jsonl_queue,
     record_immich_canary,
     strip_external_root,
@@ -152,7 +153,10 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         tombstones_added, quarantined = ledger.reconcile_snapshot_confirmation(
             snapshot, watermark=watermark
         )
-    asset_records, unverified_albums = _fetch_bridge_records(config, record_canary=not dry_run)
+    stats = ImmichRequestStats()
+    asset_records, unverified_albums = _fetch_bridge_records(
+        config, record_canary=not dry_run, stats=stats
+    )
     ops = reconcile_operations(
         asset_records,
         ledger=ledger,
@@ -169,6 +173,9 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
             tombstones_added=tombstones_added,
             snapshot_refreshed=refreshed,
             warnings=warnings,
+            immich_requests=stats.requests,
+            immich_retries=stats.retries,
+            immich_request_seconds=round(stats.seconds, 3),
         )
     applied, missing = apply_jxa_batches(ops, config=config, ledger=ledger, watermark=watermark)
     removed = run_photokit_removals(ops, config=config, ledger=ledger)
@@ -181,6 +188,9 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         tombstones_added=tombstones_added,
         snapshot_refreshed=refreshed,
         warnings=warnings,
+        immich_requests=stats.requests,
+        immich_retries=stats.retries,
+        immich_request_seconds=round(stats.seconds, 3),
     )
 
 
@@ -202,11 +212,14 @@ def _bridge_warnings(config: AppConfig, unverified_albums: frozenset[str]) -> tu
 BridgeRecords = tuple[list[dict[str, object]], frozenset[str]]
 
 
-def _fetch_bridge_records(config: AppConfig, *, record_canary: bool = False) -> BridgeRecords:
+def _fetch_bridge_records(
+    config: AppConfig, *, record_canary: bool = False, stats: ImmichRequestStats | None = None
+) -> BridgeRecords:
     """Return bridge records plus album names whose Immich membership could not be verified.
 
     With `record_canary`, the counts from this full sweep and one extra offline-asset request
     are written to `state_dir` as the Immich mount canary.
+    Immich traffic is added to `stats` when given; it stays untouched if no request is sent.
     """
     if config.immich.mode == "jsonl_queue":
         queue = config.immich.queue_path
@@ -225,6 +238,8 @@ def _fetch_bridge_records(config: AppConfig, *, record_canary: bool = False) -> 
     with ImmichClient(
         config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
     ) as client:
+        if stats is not None:
+            client.stats = stats
         membership, unverified = _album_membership(client)
         records: list[dict[str, object]] = []
         live_count = 0

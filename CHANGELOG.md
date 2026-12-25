@@ -32,6 +32,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The Full Disk Access error now points to `cas doctor` for the exact binary to re-authorize.
 
+- Report Immich traffic per bridge run: `BridgeRunResult` and the `bridge` JSON now carry `immich_requests`, `immich_retries` and `immich_request_seconds` (time in HTTP requests, excluding retry waits); all are zero in `jsonl_queue` and `disabled` modes. A synthetic Immich server and frozen v0.1.0 request-count baselines (`tests/immich_benchmark.py`, `tests/fixtures/`) back later request optimizations (#15).
+
+### Changed
+
+- Immich requests now retry on 429 and every 5xx status with increasing delay and honour `Retry-After` (seconds or HTTP date); waiting is capped at 10 seconds per request, and a longer server-requested wait fails with `ImmichApiError` instead of sleeping (#15).
+
 ### Fixed
 
 - Redaction no longer turns Homebrew `/python@3.x/` path segments into `<USER>@<HOST>`.
