@@ -17,6 +17,10 @@ class CredentialError(CloudAlbumSyncError):
     """Required credentials could not be resolved safely."""
 
 
+class PauseStateError(CloudAlbumSyncError):
+    """A pause request is invalid, or `pause_state.json` cannot be read or changed."""
+
+
 class LockHeldError(CloudAlbumSyncError):
     """Another live CloudAlbumSync process holds the run lock."""
 
