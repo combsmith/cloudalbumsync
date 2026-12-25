@@ -121,7 +121,9 @@ def _check_integrity(conn: sqlite3.Connection) -> None:
         _quick_check(conn)
         return
     except sqlite3.OperationalError as exc:
-        if "no such tokenizer" not in str(exc).lower():
+        # SQLite builds word this differently: "no such tokenizer" vs "vtable constructor failed".
+        message = str(exc).lower()
+        if "no such tokenizer" not in message and "vtable constructor failed" not in message:
             raise
     rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
     # Absent tables are skipped here; `verify_photos_library_schema` reports them by name.
