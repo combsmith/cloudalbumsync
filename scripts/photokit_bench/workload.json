@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "seed": 67,
+  "asset_sets": { "tuning": 500, "final": 5000 },
+  "album_prefix": "CAS-BENCH/",
+  "assets_per_album": 10,
+  "operations": ["create_album", "add_to_album", "favorite"],
+  "variants": [
+    { "name": "jxa", "engine": "jxa", "ops_per_call": 50 },
+    { "name": "photokit-1", "engine": "photokit", "ops_per_call": 1 },
+    { "name": "photokit-25", "engine": "photokit", "ops_per_call": 25 },
+    { "name": "photokit-50", "engine": "photokit", "ops_per_call": 50 }
+  ],
+  "threshold": { "metric": "p95_ms", "min_speedup": 5.0 }
+}
