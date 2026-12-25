@@ -66,6 +66,12 @@ def _cfg(root: Path, *, min_free_backup_bytes: int = 1) -> AppConfig:
     )
 
 
+def _healthy_nas(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+    """Every command succeeds, except that the library marker does not exist yet."""
+    returncode = 1 if cmd[-1].startswith("cat ") else 0
+    return subprocess.CompletedProcess(args=cmd, returncode=returncode, stdout="", stderr="")
+
+
 def _create_export_db(db_path: Path, rows: list[tuple[str, str, str]]) -> None:
     conn = sqlite3.connect(db_path)
     conn.execute("CREATE TABLE export_data (uuid TEXT, filepath TEXT, export_info TEXT)")
@@ -110,16 +116,13 @@ def test_skip_list_abort_leaves_spool_untouched(tmp_path: Path) -> None:
     media.write_bytes(b"photo-bytes")
     _create_export_db(cfg.state_dir / "export.db", [])
 
-    def ok_runner(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-
     with (
         patch(
             "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
         ),
         pytest.raises(SkipListAbortError, match="zero rows"),
     ):
-        run_transfer(cfg, store, library_uuid=LIB_UUID, runner=ok_runner)
+        run_transfer(cfg, store, library_uuid=LIB_UUID, runner=_healthy_nas)
     assert media.exists()
 
 
@@ -163,9 +166,7 @@ def test_transfer_updates_dynamic_skip_list_and_prunes_then_backs_up_db(tmp_path
         pre_manifest={},
         pre_signatures={U1: (100.0, sig)},
     )
-    ok_runner = MagicMock(
-        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-    )
+    ok_runner = _healthy_nas
     with patch(
         "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
     ):
@@ -212,9 +213,7 @@ def test_transfer_binds_export_time_signature_and_counts_mid_rsync_change(tmp_pa
         ),
         encoding="utf-8",
     )
-    ok_runner = MagicMock(
-        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-    )
+    ok_runner = _healthy_nas
     with patch(
         "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
     ):
@@ -246,7 +245,7 @@ def test_transfer_binds_export_time_signature_and_counts_mid_rsync_change(tmp_pa
     def mutate_during_rsync(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         if cmd[0].endswith("rsync"):
             media.write_bytes(b"mutated-mid-transfer")
-        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        return _healthy_nas(cmd)
 
     with patch(
         "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
@@ -320,9 +319,7 @@ U2 = "22222222-2222-4222-8222-222222222222"
 
 
 def _ok_runner() -> MagicMock:
-    return MagicMock(
-        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-    )
+    return MagicMock(side_effect=_healthy_nas)
 
 
 def _run(cfg: AppConfig, store: SyncStateStore, **kwargs: Any) -> TransferRunResult:
@@ -421,7 +418,7 @@ def test_no_expectations_for_changed_or_incomplete_assets(tmp_path: Path) -> Non
     def mutate_during_rsync(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         if cmd[0].endswith("rsync"):
             files["2026/a_11111111.heic.xmp"].write_bytes(b"edited-mid-transfer")
-        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+        return _healthy_nas(cmd)
 
     res = _run(cfg, store, runner=mutate_during_rsync)
     assert res.files_pruned == 0

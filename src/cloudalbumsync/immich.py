@@ -17,6 +17,7 @@ from .sync_db import is_valid_uuid
 
 _EMBEDDED_UUID8_RE = re.compile(r"_([0-9A-Fa-f]{8})(?:\.[^./]+)?$")
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
+MAX_ALBUM_SEARCH_PAGES = 10_000
 
 
 def normalize_nfc_relpath(raw_path: str) -> str:
@@ -189,11 +190,12 @@ class ImmichClient:
 
         Immich 3.0 removed `assets` from `GET /api/albums/{id}`; the search endpoint is the
         supported membership source on 3.x/4.x and accepts `albumIds` on 2.x as well.
+        Raises `ImmichApiError` when more than `MAX_ALBUM_SEARCH_PAGES` pages are needed.
         """
         path = "/api/search/metadata"
         items: list[dict[str, Any]] = []
         page = 1
-        while True:
+        for _ in range(MAX_ALBUM_SEARCH_PAGES):
             data = self._request_json(
                 "POST", path, json_body={"albumIds": [album_id], "page": page, "size": size}
             )
@@ -209,6 +211,7 @@ class ImmichClient:
             if next_page is None:
                 return items
             page = _parse_next_page(next_page, current=page)
+        raise ImmichApiError(f"Immich album search exceeded {MAX_ALBUM_SEARCH_PAGES} pages")
 
     def probe_sample_match_rate(
         self, index: ExportDbPathIndex, external_root: str, *, size: int = 50

@@ -159,7 +159,9 @@ def remote_marker_path(remote_dir: str) -> str:
 
 def parse_remote_marker(res: subprocess.CompletedProcess[str]) -> RemoteMarker:
     """Classify a remote `cat <marker>` result without side effects."""
-    if res.returncode == 0 and (res.stdout or "").strip():
+    if res.returncode == 0 and not (res.stdout or "").strip():
+        return RemoteMarker(state="corrupt", detail="empty marker file")
+    if res.returncode == 0:
         try:
             payload = json.loads(res.stdout)
         except json.JSONDecodeError as exc:

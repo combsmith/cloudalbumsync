@@ -364,12 +364,13 @@ def test_cli_status_plain_launchd_and_lock_darwin(
             "/usr/bin/caffeinate"
         )
     ok_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    missing = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
     assert (
         run_transfer(
             cfg,
             SyncStateStore(cfg.state_dir),
             library_uuid=U1,
-            runner=MagicMock(return_value=ok_proc),
+            runner=lambda cmd, **_kw: missing if cmd[-1].startswith("cat ") else ok_proc,
         ).status
         == "empty_spool"
     )
