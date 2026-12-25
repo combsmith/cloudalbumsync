@@ -38,8 +38,8 @@ from cloudalbumsync.sync_db import (
     save_export_signatures,
 )
 from cloudalbumsync.transfer import (
-    build_file_expectations,
     MARKER_FILENAME,
+    build_file_expectations,
     build_rsync_cmd,
     capture_spool_manifest,
     load_completed_export_records,
@@ -305,7 +305,8 @@ def test_verify_remote_library_marker_rejects_other_library(tmp_path: Path) -> N
         side_effect=[
             subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
             subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
-            # Two parent markers (missing), then the subfolder listing (empty).
+            # readlink (unresolved), two parent markers (missing), then the subfolder listing.
+            subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
             subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
             subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
             subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
@@ -315,7 +316,7 @@ def test_verify_remote_library_marker_rejects_other_library(tmp_path: Path) -> N
         "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
     ):
         verify_remote_library_marker(cfg, LIB_UUID, dry_run=True, runner=dry_runner)
-    assert dry_runner.call_count == 5
+    assert dry_runner.call_count == 6
     assert not any("tee" in call.args[0][-1] for call in dry_runner.call_args_list)
 
 
@@ -330,8 +331,8 @@ def test_maybe_backup_export_db_defers_on_low_disk(tmp_path: Path) -> None:
 U2 = "22222222-2222-4222-8222-222222222222"
 
 
-def _ok_runner() -> MagicMock:
-    return MagicMock(side_effect=_healthy_nas)
+def _ok_runner() -> FakeNas:
+    return FakeNas()
 
 
 def _run(cfg: AppConfig, store: SyncStateStore, **kwargs: Any) -> TransferRunResult:
@@ -430,8 +431,9 @@ def test_no_expectations_for_changed_or_incomplete_assets(tmp_path: Path) -> Non
     def mutate_during_rsync(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         if cmd[0].endswith("rsync"):
             files["2026/a_11111111.heic.xmp"].write_bytes(b"edited-mid-transfer")
-        return _healthy_nas(cmd)
+        return nas(cmd, **_kw)
 
+    nas = FakeNas()
     res = _run(cfg, store, runner=mutate_during_rsync)
     assert res.files_pruned == 0
     assert store.list_file_expectations() == {}
@@ -770,7 +772,7 @@ def test_nested_library_folders_are_refused(
         assert "<remote_root>/<name>" in str(err.value)
         assert "rsync" not in nas.programs
     if dry_run or conflict_dir is not None:
-        assert set(nas.programs) <= {"test", "cat", "find"}
+        assert set(nas.programs) <= {"test", "cat", "find", "readlink"}
         assert nas.markers == before
 
 
@@ -796,7 +798,7 @@ def test_same_library_markers_in_parent_and_subfolder_are_allowed(tmp_path: Path
     [
         (_proc(0, "{bad"), "corrupt"),
         (_proc(0, "{}"), "does not identify a library"),
-        (_proc(0, ""), "does not identify a library"),
+        (_proc(0, ""), "corrupt"),
         (_proc(1, err="cat: Permission denied"), "cannot be read"),
     ],
 )
@@ -884,3 +886,22 @@ def test_listed_marker_with_unsafe_path_is_refused_without_reading_it(
     assert repr(folder) in str(err.value)
     assert "\x1b" not in str(err.value)
     assert ["cat", f"{folder}/{MARKER_FILENAME}"] not in nas.commands
+
+
+def test_symlinked_destination_checks_physical_ancestors(tmp_path: Path) -> None:
+    nas = FakeNas(
+        {"/volume1/library-a": _marker(OTHER_UUID)},
+        overrides={"readlink": _proc(0, "/volume1/library-a/inner\n")},
+    )
+    with pytest.raises(RemoteLibraryMismatchError, match="'/volume1/library-a'"):
+        _run_on(nas, tmp_path, remote_path="/volume1/alias")
+    assert "rsync" not in nas.programs
+
+
+def test_crlf_listing_still_finds_subfolder_markers(tmp_path: Path) -> None:
+    nas = FakeNas(
+        {f"{OWN_DIR}/b": _marker(OTHER_UUID)},
+        overrides={"find": _proc(0, f"{OWN_DIR}/b/{MARKER_FILENAME}\r\n")},
+    )
+    with pytest.raises(RemoteLibraryMismatchError, match=f"'{OWN_DIR}/b'"):
+        _run_on(nas, tmp_path)

@@ -241,8 +241,7 @@ def _check_nested_marker(
         raise _nested_conflict(folder, f"has a corrupt {MARKER_FILENAME}")
     if marker.state == "unreadable":
         raise _nested_conflict(folder, f"has a {MARKER_FILENAME} that cannot be read")
-    # A successful `cat` with no output means the marker exists but is empty.
-    if marker.state == "unidentified" or (marker.state == "missing" and res.returncode == 0):
+    if marker.state == "unidentified":
         raise _nested_conflict(folder, f"has a {MARKER_FILENAME} that does not identify a library")
 
 
@@ -276,7 +275,7 @@ def _list_subfolder_markers(
         stdout = partial.decode("utf-8", "replace") if isinstance(partial, bytes) else partial
         failure = "timed out"
     suffix = f"/{MARKER_FILENAME}"
-    folders = [ln.removesuffix(suffix) for ln in stdout.split("\n") if ln.endswith(suffix)]
+    folders = [ln.removesuffix(suffix) for ln in stdout.splitlines() if ln.endswith(suffix)]
     return folders, failure
 
 
@@ -286,6 +285,48 @@ def _is_direct_subfolder(folder: str, remote_dir: str) -> bool:
     except UnsafePathError:
         return False
     return PurePosixPath(safe).parent == PurePosixPath(remote_dir)
+
+
+def _physical_path(
+    config: AppConfig,
+    remote_dir: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> str | None:
+    """Resolve symlinks on the NAS; None when it cannot be resolved or validated."""
+    try:
+        res = runner(
+            build_ssh_cmd(config, ["readlink", "-f", remote_dir]),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=MARKER_CHECK_TIMEOUT_SECONDS,
+            check=False,
+        )
+        lines = (res.stdout or "").splitlines() if res.returncode == 0 else []
+        return validate_remote_posix_path(lines[-1].strip()) if lines else None
+    except (subprocess.TimeoutExpired, UnsafePathError):
+        return None
+
+
+def _ancestor_dirs(
+    config: AppConfig,
+    remote_dir: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> list[str]:
+    """Logical and physical ancestors of `remote_dir`, nearest first, without the root."""
+    paths = [remote_dir]
+    physical = _physical_path(config, remote_dir, runner=runner)
+    if physical and physical != remote_dir:
+        paths.append(physical)
+    out: list[str] = []
+    for path in paths:
+        for parent in PurePosixPath(path).parents:
+            if parent != parent.parent and str(parent) not in out:
+                out.append(str(parent))
+    return out
 
 
 def _verify_not_nested(
@@ -300,9 +341,8 @@ def _verify_not_nested(
     The parent check is strict. The subfolder listing is best effort, because `find` exits
     non-zero on NAS system folders it cannot read even when it listed everything else.
     """
-    for parent in PurePosixPath(remote_dir).parents:
-        if parent != parent.parent:  # skip the filesystem root
-            _check_nested_marker(config, str(parent), library_uuid, runner=runner)
+    for parent in _ancestor_dirs(config, remote_dir, runner=runner):
+        _check_nested_marker(config, parent, library_uuid, runner=runner)
 
     folders, failure = _list_subfolder_markers(config, remote_dir, runner=runner)
     for folder in folders:
