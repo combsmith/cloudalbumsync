@@ -87,6 +87,9 @@ class Scripted:
 @pytest.fixture(autouse=True)
 def _no_system_library(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(setup_wizard, "detect_system_photo_library", lambda: None)
+    # The live checks have their own tests in test_setup_checks.py.
+    monkeypatch.setattr(setup_wizard, "ssh_config_port", lambda host, user: None)
+    monkeypatch.setattr(setup_wizard, "run_live_checks", lambda plan, io, *, interactive: None)
     monkeypatch.delenv(ENV_API_KEY, raising=False)
 
 
