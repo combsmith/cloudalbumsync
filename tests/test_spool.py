@@ -303,6 +303,7 @@ def test_non_integer_dest_size_is_not_bound_after_pause(tmp_path: Path, bad_size
     path = cfg.spool.dir / MEDIA
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"photo")
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(cfg.state_dir / "export.db")
     conn.execute("CREATE TABLE export_data (uuid, filepath, dest_size)")
     conn.execute("INSERT INTO export_data VALUES (?, ?, ?)", (U1, MEDIA, bad_size))

@@ -226,7 +226,9 @@ def _read_tail_info(log_path: Path, offset: int) -> tuple[str, str]:
     return tail, (matches[-1].upper() if matches else "")
 
 
-def _read_export_rows(export_db_path: Path) -> list[tuple[Any, Any, Any]]:
+def _read_export_rows(
+    export_db_path: Path, *, include_size: bool = False
+) -> list[tuple[Any, Any, Any]]:
     """Read `export_data` once, in a single read-only snapshot."""
     if not export_db_path.is_file():
         return []
@@ -234,7 +236,12 @@ def _read_export_rows(export_db_path: Path) -> list[tuple[Any, Any, Any]]:
         conn = sqlite3.connect(sqlite_ro_uri(export_db_path), uri=True, timeout=10.0)
         try:
             conn.execute("PRAGMA query_only = ON;")
-            return list(conn.execute("SELECT uuid, filepath, dest_size FROM export_data"))
+            if include_size:
+                return list(conn.execute("SELECT uuid, filepath, dest_size FROM export_data"))
+            return [
+                (uid, path, None)
+                for uid, path in conn.execute("SELECT uuid, filepath FROM export_data")
+            ]
         finally:
             conn.close()
     except sqlite3.Error:
@@ -270,7 +277,9 @@ def _load_finished_relpath_map(config: AppConfig) -> dict[str, str]:
     So every recorded file must have its recorded size and, if enabled, an XMP must be recorded.
     """
     spool_dir = config.spool.dir
-    rows = _export_rows_in_spool(_read_export_rows(config.state_dir / "export.db"), spool_dir)
+    rows = _export_rows_in_spool(
+        _read_export_rows(config.state_dir / "export.db", include_size=True), spool_dir
+    )
     recorded = {rel: uid for uid, rel, _size in rows}
     if not recorded:
         return {}
