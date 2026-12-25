@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added the experimental, default-off `photos.nested_album_folders` setting: new managed albums are created inside Photos folders (one folder per slash), existing albums are reused by recorded album id, full title, or exact folder path, and `AlbumRemoveHelper.swift` removes from nested albums only by recorded album id.
 - `TransferRunResult.warnings`, which reports when the check for other libraries in the subfolders of `nas.remote_path` could not finish (#60).
 - Report Immich traffic per bridge run: `BridgeRunResult` and the `bridge` JSON now carry `immich_requests`, `immich_retries` and `immich_request_seconds` (time in HTTP requests, excluding retry waits); all are zero in `jsonl_queue` and `disabled` modes. A synthetic Immich server and frozen v0.1.0 request-count baselines (`tests/immich_benchmark.py`, `tests/fixtures/`) back later request optimizations (#15).
+- The `Photos.sqlite` canary now checks the columns a sync depends on, not only three tables (`photos_contract.py`). If a macOS update renames or removes one, commands that read the library, including `cas sync` and `cas export`, stop before any work starts and name every missing `TABLE.COLUMN` plus the Photos model version; `cas doctor` shows the same message. Unknown model versions and extra tables or columns are accepted (#78).
 
 ### Changed
 
@@ -32,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas transfer`, `cas flush` and `cas sync` (including `--dry-run`) now stop before copying anything when `nas.remote_path` sits inside, or directly contains, a folder whose `.cas-library.json` names another library or cannot be trusted (#60). This intentionally stops existing v0.1.0 setups that are already nested: move each library to its own folder, such as `<remote_root>/<name>`.
 - The Full Disk Access error now points to `cas doctor` for the exact binary to re-authorize.
 - Immich requests now retry on 429 and every 5xx status with increasing delay and honour `Retry-After` (seconds or HTTP date); waiting is capped at 10 seconds per request, and a longer server-requested wait fails with `ImmichApiError` instead of sleeping (#15).
+- Write-back is now off by default for a library that is confirmed not to be the macOS System Photo Library: when `photos.writeback_enabled` is not set, `cas sync` exports and transfers such a library and reports the bridge as `disabled` instead of failing with `SystemLibraryMismatchError`, and `cas status` / `cas doctor` give the reason in the `bridge` summary. An explicit `writeback_enabled: true` is still refused for such a library. `cas init` and `cas setup` no longer write `writeback_enabled: true`; replacing an existing config with `cas setup` drops an explicit `true` and keeps an explicit `false` (#61).
 
 ### Fixed
 

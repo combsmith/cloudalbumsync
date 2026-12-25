@@ -68,6 +68,7 @@ from cloudalbumsync.transfer import (
     run_transfer,
     verify_remote_library_marker,
 )
+from tests.photos_schema import create_photos_schema
 
 U1 = "11111111-1111-4111-8111-111111111111"
 U2 = "22222222-2222-4222-8222-222222222222"
@@ -132,13 +133,7 @@ def _make_photos_sqlite(lib: Path) -> None:
     db_dir = lib / "database"
     db_dir.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_dir / "Photos.sqlite")
-    conn.executescript(
-        """
-        CREATE TABLE ZASSET (Z_PK INTEGER PRIMARY KEY, ZUUID TEXT);
-        CREATE TABLE ZADDITIONALASSETATTRIBUTES (Z_PK INTEGER PRIMARY KEY);
-        CREATE TABLE Z_METADATA (Z_UUID TEXT);
-        """
-    )
+    create_photos_schema(conn)
     conn.execute("INSERT INTO Z_METADATA (Z_UUID) VALUES (?)", (LIB_UUID,))
     conn.commit()
     conn.close()

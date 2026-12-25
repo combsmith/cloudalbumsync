@@ -19,6 +19,7 @@ This file is the single source of project-specific agent instructions, complemen
 - `src/cloudalbumsync/sanitizers.py`: ANSI/OSC stripping, SwiftBar `|` neutralization, MCP `Cf` stripping, CSV formula escaping, and log redaction.
 - `src/cloudalbumsync/credentials.py`: Hierarchical API-key resolution (env → `0600` secrets file → verified `shell=False` helper → macOS Keychain → `keyring`).
 - `src/cloudalbumsync/config.py`, `lock.py`, `canary.py`: XDG config validation, boot-time/PID-start run lock, WAL-safe `Photos.sqlite` canary, and System Photo Library + TCC checks.
+- `src/cloudalbumsync/photos_contract.py`: Declarative contract of the `Photos.sqlite` tables and columns a sync depends on (join tables matched by pattern), the missing-item check used by the canary, and the display-only `PLModelVersion` reader.
 - `src/cloudalbumsync/tcc_identity.py`: Interpreter code-signing identity (real path, `Python.app`, `cdhash`, designated requirement, team ID) captured via trusted `codesign`, `0600` `tcc_identity.json` baseline, and path/requirement drift detection; never opens `TCC.db`.
 - `src/cloudalbumsync/pause.py`: `cas pause` / `cas resume` state in `pause_state.json` (atomic, mode `0600`), with expiry evaluated at read time and no writes from status, doctor, or MCP.
 - `src/cloudalbumsync/sync_db.py`, `spool.py`, `transfer.py`: Signature-aware dynamic skip lists, exponential backoff quarantine, disk guard, `openrsync` transfer, skip-list-before-prune invariant, TOCTOU-safe pruning, and post-prune DR backup.

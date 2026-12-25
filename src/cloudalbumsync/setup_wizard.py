@@ -182,12 +182,20 @@ def _default_secrets_file(config_path: Path) -> str:
     return str(config_path.parent / "secrets.env")
 
 
+def _drop_explicit_writeback_true(settings: dict[str, Any]) -> None:
+    """Drop the `true` older starter configs always wrote, so the library decides the default."""
+    photos = settings.get("photos")
+    if isinstance(photos, dict) and photos.get("writeback_enabled") is True:
+        del photos["writeback_enabled"]
+
+
 def _starting_settings(config_path: Path, io: SetupIO) -> dict[str, Any]:
     if os.path.lexists(config_path):
         existing = _read_existing_settings(config_path)
         if existing is not None:
             if not existing.get("secrets_file"):
                 existing["secrets_file"] = _default_secrets_file(config_path)
+            _drop_explicit_writeback_true(existing)
             return existing
         io.output_fn("Note: the existing configuration could not be read; using starter defaults.")
     settings = starter_settings()
