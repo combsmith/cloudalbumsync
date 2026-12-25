@@ -417,3 +417,18 @@ def test_list_profiles_returns_default_then_sorted_valid_names() -> None:
         ProfileEntry(name="a", config_path=profile_config_path("a")),
         ProfileEntry(name="b", config_path=profile_config_path("b")),
     )
+
+
+def test_symlinked_profiles_dir_and_symlink_loop_are_handled_safely(home: Path) -> None:
+    elsewhere = home / "elsewhere"
+    elsewhere.mkdir()
+    profiles.PROFILES_DIR.parent.mkdir(parents=True, exist_ok=True)
+    profiles.PROFILES_DIR.symlink_to(elsewhere, target_is_directory=True)
+    assert main(["--profile", "archive", "init"]) == 1
+    assert list(elsewhere.iterdir()) == []
+    with pytest.raises(CloudAlbumSyncError, match="symlink"):
+        list_profiles()
+
+    loop = home / "loop"
+    loop.symlink_to(loop)
+    assert profile_from_config_path(loop / "archive.yaml") is None

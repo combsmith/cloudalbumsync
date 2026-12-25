@@ -474,7 +474,8 @@ def _handle_init(args: argparse.Namespace, profile: str | None) -> None:
     if profile is None:
         target, text = output.resolve(), render_default_config()
     else:
-        target, text = output.parent.resolve() / output.name, render_profile_config(profile)
+        profiles_dir = output.parent.parent.resolve() / output.parent.name
+        target, text = profiles_dir / output.name, render_profile_config(profile)
     with PinnedDir(target.parent, create=True, mode=0o700) as pinned:
         pinned.write_atomic(target.name, text, mode=0o600)
     print(f"Initialized starter config at {target} (mode 0600)")

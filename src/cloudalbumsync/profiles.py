@@ -74,8 +74,11 @@ def fold_path(path: Path) -> Path:
 
 
 def _is_profiles_dir(directory: Path) -> bool:
-    if fold_path(directory.resolve()) == fold_path(PROFILES_DIR.resolve()):
-        return True
+    try:
+        if fold_path(directory.resolve()) == fold_path(PROFILES_DIR.resolve()):
+            return True
+    except (OSError, RuntimeError):
+        pass
     try:
         return os.path.samefile(directory, PROFILES_DIR)
     except OSError:
@@ -109,7 +112,7 @@ def list_profiles() -> tuple[ProfileEntry, ...]:
     """
     default = ProfileEntry(name=None, config_path=CONFIG_DIR / "config.yaml")
     try:
-        with PinnedDir(PROFILES_DIR.resolve()) as pinned:
+        with PinnedDir(PROFILES_DIR.parent.resolve() / PROFILES_DIR.name) as pinned:
             files = [Path(entry) for entry in pinned.listdir()]
     except FileNotFoundError:
         return (default,)
