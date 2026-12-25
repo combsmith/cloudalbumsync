@@ -268,3 +268,9 @@ def test_no_warning_for_an_empty_queue(tmp_path: Path) -> None:
     queue = tmp_path / "queue.jsonl"
     queue.write_text("", encoding="utf-8")
     assert NO_MATCH not in _warnings(tmp_path, mode="jsonl_queue", queue_path=queue)
+
+
+def test_structured_album_search_rejects_full_page_without_next_cursor() -> None:
+    server = Recorder(STRUCTURED, {"items": _items(2)})
+    with server.client() as client, pytest.raises(ImmichApiError, match="without nextCursor"):
+        client.search_album_assets("alb1", size=2)

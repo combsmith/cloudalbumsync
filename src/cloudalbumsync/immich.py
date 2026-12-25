@@ -396,11 +396,18 @@ class ImmichClient:
             assets = data.get("assets") if isinstance(data, dict) else None
             if not isinstance(assets, dict) or not isinstance(assets.get("items"), list):
                 raise ImmichApiError(f"Immich returned malformed album search for POST {path}")
-            for item in assets["items"]:
+            page_items = assets["items"]
+            for item in page_items:
                 item_id = item.get("id") if isinstance(item, dict) else None
                 if not isinstance(item_id, str) or not item_id:
                     raise ImmichApiError(f"Immich returned unusable album asset for POST {path}")
                 items.append(dict(item))
+            if (
+                self._structured_search
+                and self._token_key not in assets
+                and len(page_items) >= size
+            ):
+                raise ImmichApiError("Immich returned a full search page without nextCursor")
             token = self._next_token(assets, token)
             if token is None:
                 return items
