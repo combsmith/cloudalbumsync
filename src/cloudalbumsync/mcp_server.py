@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from .config import load_config
-from .health import _configured_literals, evaluate_health, run_doctor
+from .health import _ENUM_KEYS, _configured_literals, evaluate_health, run_doctor
 from .ledger import ProvenanceLedger
 from .sandbox import SANDBOX_LEDGER, SANDBOX_PROBLEMS, sandbox_health_report
 from .sanitizers import mcp_safe_text, redact_literal_tokens, redact_sensitive_text
@@ -28,13 +28,16 @@ def _clean_payload(value: Any, literals: Mapping[str, str] | None = None) -> Any
     if isinstance(value, dict):
         cleaned: dict[str, Any] = {}
         for k, v in value.items():
-            base_key = str(_clean_payload(str(k), literals))
+            base_key = str(_clean_payload(str(k)))
             key = base_key
             suffix = 2
             while key in cleaned:
                 key = f"{base_key}#{suffix}"
                 suffix += 1
-            cleaned[key] = _clean_payload(v, literals)
+            if k in _ENUM_KEYS and isinstance(v, str):
+                cleaned[key] = mcp_safe_text(redact_sensitive_text(v))
+            else:
+                cleaned[key] = _clean_payload(v, literals)
         return cleaned
     return value
 

@@ -45,3 +45,21 @@ def test_mcp_health_redacts_configured_literals_in_pause_reason(
     assert "nashost" not in reason
     assert "syncuser" not in reason
     assert "/volume1/photos" not in reason
+
+
+def test_mcp_clean_payload_preserves_keys_and_enum_values() -> None:
+    literals = {"status": "<HOST>", "ok": "<USER>", "transfer": "<HOST>", "pause": "<USER>"}
+    payload = {
+        "overall": "ok",
+        "status": "ok",
+        "layer": "transfer",
+        "state": "pause",
+        "pause": {"reason": "host status on transfer ok"},
+    }
+    cleaned = mcp_server._clean_payload(payload, literals)
+    assert cleaned["overall"] == "ok"
+    assert cleaned["status"] == "ok"
+    assert cleaned["layer"] == "transfer"
+    assert cleaned["state"] == "pause"
+    assert "pause" in cleaned
+    assert cleaned["pause"]["reason"] == "host <HOST> on <HOST> <USER>"
