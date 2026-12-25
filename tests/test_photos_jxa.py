@@ -383,7 +383,9 @@ NODE = shutil.which("node")
 JXA_STUB_HARNESS = r"""
 function run(argv) {
   var state = JSON.parse(argv[0]);
-  var calls = {item_by_id: [], item_whose: [], album_whose: [], album_names: 0, made: []};
+  var calls = {
+    item_by_id: [], item_whose: [], item_scans: [], album_whose: [], album_names: 0, made: []
+  };
   function fail(number) {
     var e = new Error("stub error " + number);
     e.errorNumber = number;
@@ -426,8 +428,9 @@ function run(argv) {
       byId: function (id) { calls.item_by_id.push(id); return byId(state.items, id, mediaItem); },
       whose: function (q) {
         calls.item_whose.push(q.id._beginsWith);
+        var scan = function () { calls.item_scans.push(q.id._beginsWith); };
         return state.items.filter(function (r) { return r.id.startsWith(q.id._beginsWith); })
-          .map(function (r) { return mediaItem(r, noUse); });
+          .map(function (r) { return mediaItem(r, scan); });
       }
     },
     albums: {
@@ -544,6 +547,16 @@ def test_jxa_falls_back_to_prefix_search_before_reporting_missing(
     assert result["calls"]["item_whose"] == [U1, U2]
     assert [row["status"] for row in result["rows"]] == ["ok", "missing"]
     assert result["state"]["items"][0]["favorite"] is True
+
+
+def test_jxa_fallback_match_is_pinned_by_id_after_one_scan(js_engine: str) -> None:
+    op = _op(U1, "Immich/A", keywords_to_add=["new"], favorite=True)
+    result = _run_stubbed(
+        js_engine, items=[_item(U1, "/L0/other")], albums=[], ops=[op], exists_error=0
+    )
+    assert result["rows"][0]["status"] == "ok"
+    # Only the single read of the match's id may re-run the whole-library search.
+    assert result["calls"]["item_scans"] == [U1]
 
 
 def test_jxa_lookup_error_is_not_reported_as_missing(js_engine: str) -> None:

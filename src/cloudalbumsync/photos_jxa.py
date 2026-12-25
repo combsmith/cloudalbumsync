@@ -163,7 +163,8 @@ function findMediaItem(photos, uuid) {
   var item = existingById(photos.mediaItems, uuid + "/L0/001");
   if (item) { return item; }
   var found = photos.mediaItems.whose({id: {_beginsWith: uuid}});
-  return found.length > 0 ? found[0] : null;
+  // By id, because a `whose` match repeats its library scan every time it is used.
+  return found.length > 0 ? photos.mediaItems.byId(found[0].id()) : null;
 }
 
 function applyToItem(photos, item, op, out, cache) {
