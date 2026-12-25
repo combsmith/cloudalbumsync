@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import sqlite3
@@ -27,6 +28,7 @@ from cloudalbumsync.models import (
     PhotosConfig,
     RemoteDriftResult,
     RemoteProbeResult,
+    SidecarCheckResult,
     SpoolConfig,
     SyncedAssetRecord,
 )
@@ -44,6 +46,7 @@ from cloudalbumsync.remote_probe import (
 from cloudalbumsync.sanitizers import redact_literal_tokens
 from cloudalbumsync.sync_db import SYNC_STATE_DB_NAME, SyncStateStore
 from cloudalbumsync.transfer import (
+    LAST_BACKUP_STAMP,
     MARKER_FILENAME,
     parse_remote_marker,
     read_remote_library_marker,
@@ -948,9 +951,273 @@ def test_doctor_shows_examples_and_redacts_them(tmp_path: Path) -> None:
     assert "Anna" not in json.dumps(redacted)
 
 
+# --- sidecar hashes ------------------------------------------------------------------------
+
+XMP = "2024/07/05/Anna_ABCD1234.heic.xmp"
+PHOTO = "2024/07/05/Anna_ABCD1234.heic"
+EXPORTED = b"<x:xmpmeta>exported</x:xmpmeta>"
+EDITED = b"<x:xmpmeta>immich!!</x:xmpmeta>"
+
+
+def _digest(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()
+
+
+def _record(cfg: AppConfig, bodies: dict[str, bytes], *, at: float = 5.0) -> None:
+    """Record a transfer of `bodies`, hashing only the sidecars as `cas transfer` does."""
+    store = SyncStateStore(cfg.state_dir)
+    store.upsert_synced_assets([SyncedAssetRecord(ASSET_UUID, 1.0, "sig", tuple(bodies), at)])
+    store.replace_file_expectations(
+        [
+            FileExpectation(
+                rel,
+                ASSET_UUID,
+                len(body),
+                1,
+                _digest(body) if rel.lower().endswith(".xmp") else None,
+                at,
+            )
+            for rel, body in bodies.items()
+        ]
+    )
+
+
+class NasRunner(FakeRunner):
+    """Answers every probe command from an in-memory archive; `on_hash` runs before hashing."""
+
+    def __init__(
+        self,
+        files: dict[str, bytes],
+        *,
+        system: str = "Linux",
+        hash_step: Step | None = None,
+        on_hash: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(_ok_steps(_proc(out=f"{system}\n")))
+        self.files = {f"/volume1/photos/{rel}": body for rel, body in files.items()}
+        self.hash_step = hash_step
+        self.on_hash = on_hash
+
+    def _answer(self, argv: list[str]) -> Step:
+        paths = argv[argv.index("--") + 1 :]
+        found = [(path, self.files[path]) for path in paths if path in self.files]
+        if argv[0] == "stat":
+            err = "".join(
+                f"stat: can't stat '{path}': No such file or directory\n"
+                for path in paths
+                if path not in self.files
+            )
+            out = "".join(f"{len(body)} {path}\n" for path, body in found)
+            return _proc(1 if err else 0, out, err)
+        if self.on_hash is not None:
+            self.on_hash()
+        if self.hash_step is not None:
+            return self.hash_step
+        gap = "  " if argv[0] == "sha256sum" else " "
+        return _proc(out="".join(f"{_digest(body)}{gap}{path}\n" for path, body in found))
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if not self.steps:
+            self.steps.append(self._answer(shlex.split(cmd[-1])))
+        return super().__call__(cmd, **kwargs)
+
+    @property
+    def hash_calls(self) -> list[list[str]]:
+        return [c["remote"] for c in self.calls if c["remote"][0].startswith("sha256")]
+
+
+def _drift(cfg: AppConfig, runner: FakeRunner) -> RemoteDriftResult:
+    drift = probe_remote(cfg, LIB_UUID, runner=runner).drift
+    assert drift is not None
+    return drift
+
+
+@pytest.mark.parametrize(
+    ("system", "template"),
+    [("Linux", ["sha256sum", "--"]), ("FreeBSD", ["sha256", "-r", "--"])],
+)
+def test_only_sidecars_are_hashed(tmp_path: Path, system: str, template: list[str]) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    bodies = {PHOTO: b"pixels", XMP: EXPORTED, "2024/07/05/B \u00c9.XMP": EXPORTED}
+    _record(cfg, bodies)
+    runner = NasRunner(bodies, system=system)
+    drift = _drift(cfg, runner)
+    assert drift == RemoteDriftResult(
+        state="ok", checked=3, sidecars=SidecarCheckResult(state="ok", checked=2)
+    )
+    (sent,) = runner.hash_calls
+    assert sent[: len(template)] == template
+    assert set(sent[len(template) :]) == {f"/volume1/photos/{r}" for r in bodies if r != PHOTO}
+
+
+@pytest.mark.parametrize("remote", [EDITED, EXPORTED + b" longer"], ids=["same-size", "resized"])
+def test_changed_sidecar_is_counted_once(tmp_path: Path, remote: bytes) -> None:
+    assert len(EDITED) == len(EXPORTED)
+    cfg = _cfg(tmp_path.resolve())
+    _record(cfg, {PHOTO: b"pixels", XMP: EXPORTED})
+    drift = _drift(cfg, NasRunner({PHOTO: b"pix", XMP: remote}))
+    assert drift == RemoteDriftResult(
+        state="drift",
+        checked=2,
+        size_mismatch=1,  # the photo only
+        examples=(DriftExample("size_mismatch", PHOTO), DriftExample("sidecar_changed", XMP)),
+        sidecars=SidecarCheckResult(state="changed", checked=1, changed=1),
+    )
+
+
+def test_reexported_sidecar_uses_its_new_hash(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    _record(cfg, {XMP: EXPORTED})
+    _record(cfg, {XMP: EDITED}, at=6.0)
+    assert _drift(cfg, NasRunner({XMP: EDITED})).sidecars == SidecarCheckResult("ok", checked=1)
+    assert _drift(cfg, NasRunner({XMP: EXPORTED})).sidecars.changed == 1
+
+
+@pytest.mark.parametrize("hash_step", [None, _proc(127)], ids=["hashed", "no-hash-tool"])
+@pytest.mark.parametrize("event", ["replaced", "spooled"])
+def test_sidecar_reexported_mid_probe_is_not_flagged(
+    tmp_path: Path, event: str, hash_step: Step | None
+) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    _record(cfg, {XMP: EXPORTED})
+    newer = EXPORTED + b" newer"
+
+    def flush() -> None:
+        if event == "replaced":
+            _record(cfg, {XMP: newer}, at=6.0)
+            return
+        waiting = cfg.spool.dir / XMP
+        waiting.parent.mkdir(parents=True)
+        waiting.write_bytes(newer)
+
+    drift = _drift(cfg, NasRunner({XMP: newer}, hash_step=hash_step, on_hash=flush))
+    assert drift == RemoteDriftResult(
+        state="ok", checked=1, sidecars=SidecarCheckResult(state="unknown", not_verified=1)
+    )
+
+
+def test_sidecar_already_in_spool_is_not_hashed(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    _record(cfg, {PHOTO: b"pixels", XMP: EXPORTED})
+    waiting = cfg.spool.dir / XMP
+    waiting.parent.mkdir(parents=True)
+    waiting.write_bytes(EDITED)
+    runner = NasRunner({PHOTO: b"pixels", XMP: EDITED})
+    assert _drift(cfg, runner) == RemoteDriftResult(state="ok", checked=1)
+    assert runner.hash_calls == []
+
+
+def test_recheck_failure_never_confirms_a_change(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    _record(cfg, {XMP: EXPORTED})
+    db = cfg.state_dir / SYNC_STATE_DB_NAME
+
+    def corrupt() -> None:
+        db.write_bytes(b"not a database, just some text")
+
+    drift = _drift(cfg, NasRunner({XMP: EXPORTED + b"!"}, on_hash=corrupt))
+    # The size mismatch was already established, so it is still reported.
+    assert drift.size_mismatch == 1
+    assert drift.sidecars == SidecarCheckResult(state="unknown", not_verified=1)
+
+
+def test_no_recorded_hash_makes_the_check_not_available(tmp_path: Path) -> None:
+    cfg = _seed(tmp_path.resolve(), {XMP: len(EXPORTED), "b.xmp": None})
+    runner = NasRunner({XMP: EDITED, "b.xmp": EDITED})
+    result = probe_remote(cfg, LIB_UUID, runner=runner)
+    assert result.drift == RemoteDriftResult(state="ok", checked=2, no_baseline=1)
+    assert result.to_dict()["drift"]["sidecars"]["state"] == "not_available"
+    assert runner.hash_calls == []
+    transfer = _transfer_layer(cfg, result)
+    assert "sidecars not_available" in transfer.summary
+
+
+@pytest.mark.parametrize(
+    ("system", "step"),
+    [
+        ("Linux", _proc(127, err="sh: sha256sum: not found")),
+        ("Linux", _proc(1, err="sha256sum: Permission denied")),
+        ("Linux", _proc(255, err="Connection reset by peer")),
+        ("Linux", _timeout()),
+        ("Darwin", None),
+    ],
+)
+def test_unusable_hash_tool_keeps_other_results(
+    tmp_path: Path, system: str, step: Step | None
+) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    _record(cfg, {PHOTO: b"pixels", XMP: EXPORTED})
+    runner = NasRunner({XMP: EXPORTED + b"!"}, system=system, hash_step=step)
+    result = probe_remote(cfg, LIB_UUID, runner=runner)
+    assert result.state == "ok"
+    assert result.free_bytes == 600000000 * 1024
+    assert result.partial is isinstance(step, subprocess.TimeoutExpired)
+    assert result.drift is not None
+    assert (result.drift.missing, result.drift.size_mismatch) == (1, 1)
+    assert result.drift.sidecars == SidecarCheckResult(state="unknown", not_verified=1)
+    assert len(runner.hash_calls) == (0 if system == "Darwin" else 1)
+
+
+def test_missing_hash_tool_is_tried_only_once(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    bodies = {f"2024/07/05/{'x' * 200}_{n:04d}.xmp": EXPORTED for n in range(200)}
+    _record(cfg, bodies)
+    runner = NasRunner(bodies, hash_step=_proc(127))
+    assert _drift(cfg, runner).sidecars == SidecarCheckResult("unknown", not_verified=200)
+    assert len(runner.hash_calls) == 1
+
+
+def _transfer_layer(cfg: AppConfig, probe: RemoteProbeResult) -> HealthLayerStatus:
+    # A fresh DR backup stamp leaves the probe as the only possible reason for a warning.
+    (cfg.state_dir / LAST_BACKUP_STAMP).write_text("1000.0", encoding="utf-8")
+    report = evaluate_health(cfg, nas_probe=probe, now_ts=1000.0)
+    return next(layer for layer in report.layers if layer.layer == "transfer")
+
+
+@pytest.mark.parametrize(
+    ("sidecars", "status"),
+    [
+        (SidecarCheckResult("changed", checked=3, changed=2), "warn"),
+        (SidecarCheckResult("ok", checked=3), "ok"),
+        (SidecarCheckResult("unknown", not_verified=3), "ok"),
+        (SidecarCheckResult(), "ok"),
+    ],
+)
+def test_sidecars_set_transfer_status(
+    tmp_path: Path, sidecars: SidecarCheckResult, status: str
+) -> None:
+    drift = RemoteDriftResult(
+        state="drift" if sidecars.changed else "ok", checked=3, sidecars=sidecars
+    )
+    transfer = _transfer_layer(_cfg(tmp_path.resolve()), _probe_result("ok", drift=drift))
+    assert transfer.status == status
+    assert f"sidecars {sidecars.state}" in transfer.summary
+    assert ("2 changed" in transfer.summary) is bool(sidecars.changed)
+    cause = "likely cause: an Immich library mounted read-write"
+    assert (cause in transfer.summary) is bool(sidecars.changed)
+
+
+def test_doctor_redacts_changed_sidecar_names(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    _record(cfg, {XMP: EXPORTED})
+    canary_a, canary_b = _no_canary()
+    with canary_a, canary_b:
+        report = run_doctor(cfg, redact=True, probe_remote=True, runner=NasRunner({XMP: EDITED}))
+    drift = report["checks"]["nas_probe"]["drift"]
+    assert drift["examples"] == [{"issue": "sidecar_changed", "relpath": "2024/07/05/<FILE>.xmp"}]
+    assert drift["sidecars"]["state"] == "changed"
+    assert "Anna" not in json.dumps(report)
+
+
 def test_zz_every_issued_command_is_on_allow_list() -> None:
     # Last test in the module: covers every probe scenario above (pytest keeps file order).
     assert ISSUED_REMOTE_COMMANDS, "probe scenarios issued no commands"
-    assert frozenset({"test", "cat", "df", "uname", "stat"}) == READ_ONLY_PROGRAMS
+    hash_tools = {"sha256sum", "sha256"}
+    assert {"test", "cat", "df", "uname", "stat"} | hash_tools == READ_ONLY_PROGRAMS
+    hashed = [argv for argv in ISSUED_REMOTE_COMMANDS if argv[0] in hash_tools]
+    assert hashed
+    for argv in hashed:
+        paths = argv[argv.index("--") + 1 :]
+        assert paths and all(path.lower().endswith(".xmp") for path in paths)
     for argv in ISSUED_REMOTE_COMMANDS:
         assert argv[0] in READ_ONLY_PROGRAMS, argv

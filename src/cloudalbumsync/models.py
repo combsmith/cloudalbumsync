@@ -307,10 +307,27 @@ class RemoteMarker:
 
 @dataclass(frozen=True)
 class DriftExample:
-    """One sampled file that differs on the NAS (`issue`: `missing` or `size_mismatch`)."""
+    """One sampled file that differs on the NAS.
+
+    `issue` is `missing`, `size_mismatch`, or `sidecar_changed`.
+    """
 
     issue: str
     relpath: str
+
+
+@dataclass(frozen=True)
+class SidecarCheckResult:
+    """Outcome of hashing the sampled `.xmp` files that have a recorded SHA-256.
+
+    `state` is `ok`, `changed`, `unknown` (none could be compared), or `not_available` (none
+    has a recorded hash). `not_verified` counts those with a hash that were not compared.
+    """
+
+    state: str = "not_available"
+    checked: int = 0
+    changed: int = 0
+    not_verified: int = 0
 
 
 @dataclass(frozen=True)
@@ -319,6 +336,7 @@ class RemoteDriftResult:
 
     `state` is `ok`, `drift`, or `unknown` (nothing could be checked). `checked` counts files
     the NAS gave a definite answer for, so `checked + not_verified` is the sample size.
+    A changed sidecar is counted in `sidecars` only, never in `size_mismatch`.
     """
 
     state: str
@@ -328,10 +346,11 @@ class RemoteDriftResult:
     no_baseline: int = 0
     not_verified: int = 0
     examples: tuple[DriftExample, ...] = ()
+    sidecars: SidecarCheckResult = SidecarCheckResult()
 
     @property
     def found_drift(self) -> bool:
-        return self.missing > 0 or self.size_mismatch > 0
+        return self.missing > 0 or self.size_mismatch > 0 or self.sidecars.changed > 0
 
 
 @dataclass(frozen=True)
