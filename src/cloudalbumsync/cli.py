@@ -57,7 +57,10 @@ from .sync_db import SyncStateStore, load_current_signatures
 from .tcc_identity import BaselineStatus, check_identity, load_baseline, record_baseline
 from .transfer import run_transfer
 
-_PROBE_HELP = "Also run a read-only SSH probe of the NAS (reachability, marker, free space)."
+_PROBE_HELP = (
+    "Also run a read-only SSH probe of the NAS "
+    "(reachability, marker, free space, sample of archived files)."
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:

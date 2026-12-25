@@ -22,8 +22,9 @@ This file is the single source of project-specific agent instructions, complemen
 - `src/cloudalbumsync/tcc_identity.py`: Interpreter code-signing identity (real path, `Python.app`, `cdhash`, designated requirement, team ID) captured via trusted `codesign`, `0600` `tcc_identity.json` baseline, and path/requirement drift detection; never opens `TCC.db`.
 - `src/cloudalbumsync/pause.py`: `cas pause` / `cas resume` state in `pause_state.json` (atomic, mode `0600`), with expiry evaluated at read time and no writes from status, doctor, or MCP.
 - `src/cloudalbumsync/sync_db.py`, `spool.py`, `transfer.py`: Signature-aware dynamic skip lists, exponential backoff quarantine, disk guard, `openrsync` transfer, skip-list-before-prune invariant, TOCTOU-safe pruning, and post-prune DR backup.
-- `src/cloudalbumsync/remote_probe.py`: Opt-in `--probe-remote` NAS probe with a fixed read-only remote program allow-list, a shared 20-second SSH time budget, and host/user/path-free probe results.
 - `src/cloudalbumsync/power.py`: Failure-tolerant `pmset` reader for the power source and Low Power Mode (`unknown` off macOS or on any failure).
+- `src/cloudalbumsync/remote_probe.py`: Opt-in `--probe-remote` NAS probe with a fixed read-only remote program allow-list, a shared 20-second SSH time budget, and probe results free of host, user, and remote path.
+- `src/cloudalbumsync/remote_sample.py`: Pure helpers for the probe's weekly rotating archive sample (selection, path screening, size-bounded batches, GNU/BusyBox/FreeBSD `stat` parsing, example-path redaction).
 - `src/cloudalbumsync/ledger.py`, `immich.py`, `reconciler.py`, `photos_jxa.py`: NFC `export.db` path index, dual `immich_api`/`jsonl_queue` intake, two-phase WAL-lag confirmation, tombstones, non-interpolated JXA batches, and PhotoKit removal wrapper.
 - `src/cloudalbumsync/health.py`, `notify.py`, `launchd.py`, `sandbox.py`, `mcp_server.py`, `cli.py`: Four-layer observability, `Aqua` LaunchAgents, sandbox demo, and read-only `stdio` MCP server.
 - `src/cloudalbumsync/templates/`: `AlbumRemoveHelper.swift`, `swiftbar.15m.sh`, and CSP-protected `dashboard.html`.

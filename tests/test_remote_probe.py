@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import sqlite3
 import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -17,13 +18,17 @@ from cloudalbumsync.exceptions import CanaryFailedError, RemoteCommandNotAllowed
 from cloudalbumsync.health import _redact_obj, evaluate_health, run_doctor
 from cloudalbumsync.models import (
     AppConfig,
+    DriftExample,
+    FileExpectation,
     HealthLayerStatus,
     HealthReport,
     ImmichConfig,
     NasConfig,
     PhotosConfig,
+    RemoteDriftResult,
     RemoteProbeResult,
     SpoolConfig,
+    SyncedAssetRecord,
 )
 from cloudalbumsync.remote_probe import (
     CALL_TIMEOUT_SECONDS,
@@ -37,6 +42,7 @@ from cloudalbumsync.remote_probe import (
     run_remote_readonly,
 )
 from cloudalbumsync.sanitizers import redact_literal_tokens
+from cloudalbumsync.sync_db import SYNC_STATE_DB_NAME, SyncStateStore
 from cloudalbumsync.transfer import (
     MARKER_FILENAME,
     parse_remote_marker,
@@ -684,9 +690,267 @@ def test_cli_status_probe_with_unreadable_library(
     assert json.loads(capsys.readouterr().out)["checks"]["nas_probe"]["state"] == "unknown"
 
 
+# --- archive sample -----------------------------------------------------------------------
+
+ASSET_UUID = "11111111-2222-4333-8444-555555555555"
+AWKWARD = (
+    "2024/07/05/\u00c9t\u00e9 (1)_ABCD1234.heic",
+    '2024/07/05/it\'s "q" $HOME `id`.jpg',
+    "2024/07/05/-dash.jpg",
+    "-top.jpg",
+)
+
+
+def _seed(root: Path, files: dict[str, int | None], *, uuid: str = ASSET_UUID) -> AppConfig:
+    """Record one synced asset whose files have the given baseline sizes (None: no baseline)."""
+    cfg = _cfg(root)
+    store = SyncStateStore(cfg.state_dir)
+    store.upsert_synced_assets([SyncedAssetRecord(uuid, 1.0, "sig", tuple(files), 5.0)])
+    store.replace_file_expectations(
+        [
+            FileExpectation(rel, uuid, size, 1, None, 5.0)
+            for rel, size in files.items()
+            if size is not None
+        ]
+    )
+    return cfg
+
+
+def _ok_steps(*more: Step) -> list[Step]:
+    return [_proc(), _proc(out=MARKER_OK), _proc(out=DF_OUT), *more]
+
+
+def _stat_out(sizes: dict[str, int]) -> str:
+    return "".join(f"{size} /volume1/photos/{rel}\n" for rel, size in sizes.items())
+
+
+@pytest.mark.parametrize(
+    ("system", "template"),
+    [
+        ("Linux", ["stat", "-c", "%s %n", "--"]),
+        ("FreeBSD", ["stat", "-f", "%z %N", "--"]),
+    ],
+)
+def test_sample_checks_awkward_names(tmp_path: Path, system: str, template: list[str]) -> None:
+    files: dict[str, int | None] = dict.fromkeys(AWKWARD, 10)
+    cfg = _seed(tmp_path.resolve(), files)
+    runner = FakeRunner(
+        _ok_steps(_proc(out=f"{system}\n"), _proc(out=_stat_out(dict.fromkeys(AWKWARD, 10))))
+    )
+    result = probe_remote(cfg, LIB_UUID, runner=runner)
+    assert result.drift == RemoteDriftResult(state="ok", checked=4)
+    assert runner.programs == ["test", "cat", "df", "uname", "stat"]
+    assert runner.calls[3]["remote"] == ["uname", "-s"]
+    sent = runner.calls[4]["remote"]
+    assert sent[:4] == template
+    assert sorted(sent[4:]) == sorted(f"/volume1/photos/{rel}" for rel in AWKWARD)
+    assert runner.calls[4]["errors"] == "surrogateescape"
+
+
+def test_sample_reports_missing_mismatch_and_no_baseline(tmp_path: Path) -> None:
+    cfg = _seed(tmp_path.resolve(), {"a.jpg": 10, "b.jpg": 10, "c.jpg": None, "d.jpg": 10})
+    err = (
+        "stat: can't stat '/volume1/photos/a.jpg': No such file or directory\n"
+        "stat: can't stat '/volume1/photos/d.jpg': Permission denied\n"
+    )
+    stat = _proc(1, out=_stat_out({"b.jpg": 4, "c.jpg": 7}), err=err)
+    result = probe_remote(cfg, LIB_UUID, runner=FakeRunner(_ok_steps(_proc(out="Linux\n"), stat)))
+    assert result.state == "ok"
+    assert result.partial is False
+    assert result.drift == RemoteDriftResult(
+        state="drift",
+        checked=3,
+        missing=1,
+        size_mismatch=1,
+        no_baseline=1,
+        not_verified=1,
+        examples=(DriftExample("missing", "a.jpg"), DriftExample("size_mismatch", "b.jpg")),
+    )
+
+
+def test_unsendable_names_are_not_verified_and_never_sent(tmp_path: Path) -> None:
+    cfg = _seed(tmp_path.resolve(), {"a.jpg": 1, "b\nc.jpg": 1, "d\\e.jpg": 1, "../x.jpg": 1})
+    runner = FakeRunner(_ok_steps(_proc(out="Linux"), _proc(out=_stat_out({"a.jpg": 1}))))
+    drift = probe_remote(cfg, LIB_UUID, runner=runner).drift
+    assert drift == RemoteDriftResult(state="ok", checked=1, not_verified=3)
+    assert runner.calls[-1]["remote"][4:] == ["/volume1/photos/a.jpg"]
+
+    only_bad = _seed(tmp_path.resolve() / "bad", {"b\nc.jpg": 1})
+    quiet = FakeRunner(_ok_steps())
+    drift = probe_remote(only_bad, LIB_UUID, runner=quiet).drift
+    assert drift == RemoteDriftResult(state="unknown", not_verified=1)
+
+
+@pytest.mark.parametrize(
+    "uname", [_proc(out="Darwin\n"), _proc(out=""), _proc(127, err="sh: uname: not found")]
+)
+def test_unrecognised_system_issues_no_file_commands(
+    tmp_path: Path, uname: subprocess.CompletedProcess[str]
+) -> None:
+    cfg = _seed(tmp_path.resolve(), {"a.jpg": 1})
+    runner = FakeRunner(_ok_steps(uname))
+    result = probe_remote(cfg, LIB_UUID, runner=runner)
+    assert result.state == "ok"
+    assert result.drift == RemoteDriftResult(state="unknown", not_verified=1)
+    assert runner.programs == ["test", "cat", "df", "uname"]
+
+
+def test_sample_skipped_unless_state_is_ok(tmp_path: Path) -> None:
+    cfg = _seed(tmp_path.resolve(), {"a.jpg": 1})
+    runner = FakeRunner([_proc(), _proc(1), _proc(out=DF_OUT)])
+    result = probe_remote(cfg, LIB_UUID, runner=runner)
+    assert result.state == "marker_missing"
+    assert result.drift is None
+    assert "drift" not in result.to_dict()
+
+
+def test_spooled_files_are_left_out(tmp_path: Path) -> None:
+    cfg = _seed(tmp_path.resolve(), {"2024/a.jpg": 1, "2024/b.jpg": 1})
+    (cfg.spool.dir / "2024").mkdir()
+    (cfg.spool.dir / "2024" / "a.jpg").write_bytes(b"x")
+    runner = FakeRunner(_ok_steps(_proc(out="Linux"), _proc(out=_stat_out({"2024/b.jpg": 1}))))
+    drift = probe_remote(cfg, LIB_UUID, runner=runner).drift
+    assert drift == RemoteDriftResult(state="ok", checked=1)
+    assert runner.calls[-1]["remote"][4:] == ["/volume1/photos/2024/b.jpg"]
+
+    (cfg.spool.dir / "2024" / "b.jpg").write_bytes(b"x")
+    runner = FakeRunner(_ok_steps())
+    assert probe_remote(cfg, LIB_UUID, runner=runner).drift is None
+
+
+def test_old_database_without_expectations_checks_presence_only(tmp_path: Path) -> None:
+    cfg = _seed(tmp_path.resolve(), {"a.jpg": 1})
+    with sqlite3.connect(cfg.state_dir / SYNC_STATE_DB_NAME) as conn:
+        conn.execute("DROP TABLE file_expectations")
+    conn.close()
+    runner = FakeRunner(_ok_steps(_proc(out="Linux"), _proc(out=_stat_out({"a.jpg": 99}))))
+    result = probe_remote(cfg, LIB_UUID, runner=runner)
+    assert result.drift == RemoteDriftResult(state="ok", checked=1, no_baseline=1)
+
+
+def test_unreadable_database_reports_unknown_drift(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    (cfg.state_dir / SYNC_STATE_DB_NAME).write_bytes(b"not a database, just some text")
+    runner = FakeRunner(_ok_steps())
+    result = probe_remote(cfg, LIB_UUID, runner=runner)
+    assert result.state == "ok"
+    assert result.drift == RemoteDriftResult(state="unknown")
+
+
+def _seed_two_batches(root: Path) -> tuple[AppConfig, list[str]]:
+    names = [f"2024/07/05/{'x' * 200}_{n:04d}.jpg" for n in range(200)]
+    return _seed(root, dict.fromkeys(names, 1)), names
+
+
+def _echo_stat(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return _proc(out="".join(f"1 {path}\n" for path in shlex.split(cmd[-1])[4:]))
+
+
+class EchoRunner(FakeRunner):
+    """Scripted runner that answers `stat` with size 1 for every path once steps run out."""
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if not self.steps:
+            self.steps.append(_echo_stat(cmd))
+        return super().__call__(cmd, **kwargs)
+
+
+def test_probe_sample_follows_the_iso_week(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    SyncStateStore(cfg.state_dir).upsert_synced_assets(
+        [
+            SyncedAssetRecord(f"{n:08X}-2222-4333-8444-555555555555", 1.0, "s", (f"{n}.jpg",), 5.0)
+            for n in range(500)
+        ]
+    )
+    sunday = 1_804_982_400.0  # 2027-03-14T00:00Z; the next day starts a new ISO week
+    sent: list[set[str]] = []
+    for now_ts in (sunday, sunday + 3600, sunday + 86400):
+        runner = EchoRunner(_ok_steps(_proc(out="Linux")))
+        result = probe_remote(cfg, LIB_UUID, runner=runner, now_ts=now_ts)
+        assert result.drift is not None
+        assert result.drift.no_baseline == result.drift.checked >= 200
+        sent.append({p for c in runner.calls[4:] for p in c["remote"][4:]})
+    assert sent[0] == sent[1] != sent[2]
+
+
+def test_large_sample_is_split_into_batches(tmp_path: Path) -> None:
+    cfg, names = _seed_two_batches(tmp_path.resolve())
+    runner = EchoRunner(_ok_steps(_proc(out="Linux")))
+    result = probe_remote(cfg, LIB_UUID, runner=runner)
+    assert runner.programs[4:] == ["stat", "stat"]
+    assert result.drift == RemoteDriftResult(state="ok", checked=len(names))
+
+
+def test_budget_exhaustion_keeps_partial_counts(tmp_path: Path) -> None:
+    cfg, names = _seed_two_batches(tmp_path.resolve())
+    runner = EchoRunner(_ok_steps(_proc(out="Linux")), clock=FakeClock(per_call=4.0))
+    assert runner.clock is not None
+    result = probe_remote(cfg, LIB_UUID, runner=runner, clock=runner.clock)
+    # Five 4 s calls spend the 20 s budget, so the second batch never starts.
+    assert runner.programs == ["test", "cat", "df", "uname", "stat"]
+    assert result.partial is True
+    assert result.drift is not None
+    assert result.drift.state == "ok"
+    assert 0 < result.drift.checked < len(names)
+    assert result.drift.checked + result.drift.not_verified == len(names)
+
+
+@pytest.mark.parametrize("step", [_timeout(), _proc(255, err="Connection reset by peer")])
+def test_sample_call_failure_stops_the_comparison(tmp_path: Path, step: Step) -> None:
+    cfg, names = _seed_two_batches(tmp_path.resolve())
+    runner = FakeRunner(_ok_steps(_proc(out="Linux"), step))
+    result = probe_remote(cfg, LIB_UUID, runner=runner)
+    assert result.drift == RemoteDriftResult(state="unknown", not_verified=len(names))
+    assert result.partial is isinstance(step, subprocess.TimeoutExpired)
+
+    detect = FakeRunner(_ok_steps(step))
+    result = probe_remote(cfg, LIB_UUID, runner=detect)
+    assert detect.programs[-1] == "uname"
+    assert result.partial is isinstance(step, subprocess.TimeoutExpired)
+
+
+@pytest.mark.parametrize(
+    ("drift", "status"),
+    [
+        (RemoteDriftResult(state="drift", checked=2, missing=1), "warn"),
+        (RemoteDriftResult(state="drift", checked=2, size_mismatch=1), "warn"),
+        (RemoteDriftResult(state="ok", checked=2, no_baseline=2, not_verified=1), "ok"),
+        (RemoteDriftResult(state="unknown", not_verified=2), "ok"),
+    ],
+)
+def test_drift_sets_transfer_status(tmp_path: Path, drift: RemoteDriftResult, status: str) -> None:
+    report = evaluate_health(_cfg(tmp_path.resolve()), nas_probe=_probe_result("ok", drift=drift))
+    transfer = next(layer for layer in report.layers if layer.layer == "transfer")
+    assert transfer.status == status
+    assert f"{drift.missing} missing" in transfer.summary
+    assert f"{drift.not_verified} not verified" in transfer.summary
+    assert report.checks["nas_probe"]["drift"]["no_baseline"] == drift.no_baseline
+
+
+def test_doctor_shows_examples_and_redacts_them(tmp_path: Path) -> None:
+    name = "2024/07/05/Anna birthday_ABCD1234.heic"
+    cfg = _seed(tmp_path.resolve(), {name: 10})
+    err = f"stat: cannot statx '/volume1/photos/{name}': No such file or directory\n"
+    reports = []
+    for redact in (False, True):
+        runner = FakeRunner(_ok_steps(_proc(out="Linux"), _proc(1, err=err)))
+        canary_a, canary_b = _no_canary()
+        with canary_a, canary_b:
+            reports.append(run_doctor(cfg, redact=redact, probe_remote=True, runner=runner))
+    plain, redacted = reports
+    assert plain["checks"]["nas_probe"]["drift"]["examples"] == [
+        {"issue": "missing", "relpath": name}
+    ]
+    assert redacted["checks"]["nas_probe"]["drift"]["examples"] == [
+        {"issue": "missing", "relpath": "2024/07/05/<FILE>.heic"}
+    ]
+    assert "Anna" not in json.dumps(redacted)
+
+
 def test_zz_every_issued_command_is_on_allow_list() -> None:
     # Last test in the module: covers every probe scenario above (pytest keeps file order).
     assert ISSUED_REMOTE_COMMANDS, "probe scenarios issued no commands"
-    assert frozenset({"test", "cat", "df"}) == READ_ONLY_PROGRAMS
+    assert frozenset({"test", "cat", "df", "uname", "stat"}) == READ_ONLY_PROGRAMS
     for argv in ISSUED_REMOTE_COMMANDS:
         assert argv[0] in READ_ONLY_PROGRAMS, argv

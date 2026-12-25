@@ -299,17 +299,54 @@ class RemoteMarker:
 
 
 @dataclass(frozen=True)
+class DriftExample:
+    """One sampled file that differs on the NAS (`issue`: `missing` or `size_mismatch`)."""
+
+    issue: str
+    relpath: str
+
+
+@dataclass(frozen=True)
+class RemoteDriftResult:
+    """Counts from comparing a bounded sample of synced files with the NAS.
+
+    `state` is `ok`, `drift`, or `unknown` (nothing could be checked). `checked` counts files
+    the NAS gave a definite answer for, so `checked + not_verified` is the sample size.
+    """
+
+    state: str
+    checked: int = 0
+    missing: int = 0
+    size_mismatch: int = 0
+    no_baseline: int = 0
+    not_verified: int = 0
+    examples: tuple[DriftExample, ...] = ()
+
+    @property
+    def found_drift(self) -> bool:
+        return self.missing > 0 or self.size_mismatch > 0
+
+
+@dataclass(frozen=True)
 class RemoteProbeResult:
-    """Outcome of an opt-in NAS probe; never carries host, user, path, or raw stderr."""
+    """Outcome of an opt-in NAS probe; never carries host, user, remote path, or raw stderr.
+
+    `drift` is set only when a sample of synced files was due for comparison. Its examples are
+    the only file names here.
+    """
 
     state: str
     reachable: bool
     partial: bool = False
     free_bytes: int | None = None
     commands_run: int = 0
+    drift: RemoteDriftResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = _jsonify_dict(asdict(self))
+        if self.drift is None:
+            del payload["drift"]
+        return payload
 
 
 @dataclass(frozen=True)
