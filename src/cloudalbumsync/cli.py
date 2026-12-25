@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import sqlite3
 import sys
 import time
@@ -46,7 +47,13 @@ from .launchd import (
 )
 from .ledger import ProvenanceLedger
 from .lock import RunLock
-from .models import AppConfig, BridgeRunResult, SpoolRunResult, TransferRunResult
+from .models import (
+    AppConfig,
+    BridgeRunResult,
+    ImmichConfig,
+    SpoolRunResult,
+    TransferRunResult,
+)
 from .notify import send_notification
 from .pause import DEFAULT_PAUSE_HOURS, clear_pause, save_pause
 from .photos_jxa import (
@@ -195,7 +202,11 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         conflict_policy=config.photos.conflict_policy,
         unverified_albums=unverified_albums,
     )
-    warnings = _bridge_warnings(config, unverified_albums)
+    warnings = _bridge_warnings(
+        config,
+        unverified_albums,
+        matched_nothing=_scan_matched_nothing(config, asset_records),
+    )
     if dry_run:
         return BridgeRunResult(
             status="dry_run",
@@ -224,7 +235,17 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
     )
 
 
-def _bridge_warnings(config: AppConfig, unverified_albums: frozenset[str]) -> tuple[str, ...]:
+def _scan_matched_nothing(config: AppConfig, records: list[dict[str, object]]) -> bool:
+    """True when an Immich scan matched no exported asset although `export.db` has some."""
+    export_db = config.state_dir / "export.db"
+    if records or config.immich.mode != "immich_api" or not export_db.exists():
+        return False
+    return not ExportDbPathIndex.from_export_db(export_db, config.spool.dir).is_empty
+
+
+def _bridge_warnings(
+    config: AppConfig, unverified_albums: frozenset[str], *, matched_nothing: bool = False
+) -> tuple[str, ...]:
     warnings: list[str] = []
     if config.immich.expect_readonly_mount:
         warnings.append(
@@ -235,6 +256,11 @@ def _bridge_warnings(config: AppConfig, unverified_albums: frozenset[str]) -> tu
         warnings.append(
             "Immich album membership unverified (could not be confirmed); "
             f"skipped album removals for: {names}"
+        )
+    if matched_nothing:
+        warnings.append(
+            "The Immich scan matched no assets although export.db has entries, so nothing was "
+            "planned; check immich.external_root and that Immich has scanned the library."
         )
     return tuple(warnings)
 
@@ -274,7 +300,7 @@ def _fetch_bridge_records(
         membership, unverified = _album_membership(client)
         records: list[dict[str, object]] = []
         live_count = 0
-        for asset in _iter_external_assets(client):
+        for asset in _iter_external_assets(client, config.immich):
             live_count += _is_under_root(asset, config)
             uid = index.resolve(str(asset.get("originalPath", "")), config.immich.external_root)
             if not uid:
@@ -330,7 +356,7 @@ def _count_offline(client: ImmichClient, config: AppConfig) -> tuple[int, bool] 
     return sum(_is_under_root(item, config) for item in items), len(items) >= OFFLINE_PAGE_SIZE
 
 
-ASSET_PAGE_SIZE = 100
+MAX_SCAN_ASSETS = 10_000_000  # bounds a scan whose server never stops handing out tokens
 
 
 def _album_membership(client: ImmichClient) -> tuple[dict[str, set[str]], frozenset[str]]:
@@ -373,15 +399,19 @@ def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
     return 0, False
 
 
-def _iter_external_assets(client: ImmichClient) -> Iterator[dict[str, Any]]:
+def _iter_external_assets(client: ImmichClient, immich: ImmichConfig) -> Iterator[dict[str, Any]]:
     """Page through every external-library asset independently of album membership."""
-    page = 1
-    while True:
-        items = client.search_external_assets(page=page, size=ASSET_PAGE_SIZE)
-        yield from items
-        if len(items) < ASSET_PAGE_SIZE:
+    token: str | None = None
+    max_pages = math.ceil(MAX_SCAN_ASSETS / immich.page_size)
+    for _ in range(max_pages):
+        page = client.search_external_assets(
+            external_root=immich.external_root, token=token, size=immich.page_size
+        )
+        yield from page.items
+        token = page.next_token
+        if token is None:
             return
-        page += 1
+    raise ImmichApiError(f"Immich asset search exceeded {max_pages} pages")
 
 
 def _asset_keywords(asset: dict[str, Any]) -> list[str]:

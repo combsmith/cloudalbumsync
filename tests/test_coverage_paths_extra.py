@@ -28,6 +28,7 @@ from cloudalbumsync.exceptions import (
     MetadataBridgeError,
     UnsafePathError,
 )
+from cloudalbumsync.immich import AssetPage
 from cloudalbumsync.models import AppConfig, ImmichConfig, NasConfig, PhotosConfig, SpoolConfig
 from cloudalbumsync.notify import send_notification
 from cloudalbumsync.photos_jxa import (
@@ -220,7 +221,7 @@ def test_cli_immich_api_fetch_and_bridge_disabled(tmp_path: Path) -> None:
     }
     albumless = {"id": "as2", "originalPath": "/ext/2026/unmapped.heic"}
     fake_client.get_album.return_value = {"assets": [asset]}
-    fake_client.search_external_assets.return_value = [asset, albumless]
+    fake_client.search_external_assets.return_value = AssetPage([asset, albumless], None)
     with (
         patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
         patch("cloudalbumsync.cli.ImmichClient", return_value=fake_client),

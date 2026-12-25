@@ -13,6 +13,7 @@ import math
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Any, Literal
 
 import httpx
@@ -24,6 +25,7 @@ MAX_SEARCH_SIZE = 1000  # Immich rejects larger search pages.
 ALBUM_LIST = "GET /api/albums"
 ALBUM_DETAIL = "GET /api/albums/{id}"
 SEARCH = "POST /api/search/metadata"
+VERSION = "GET /api/server/version"
 
 AlbumShape = Literal["2.x", "3.x"]
 
@@ -100,12 +102,28 @@ HELD_OUT = LibrarySpec(
 )
 
 
+@cache
+def _library_indexes(spec: LibrarySpec) -> list[int]:
+    """Timeline indexes of the assets under `EXTERNAL_ROOT`, computed once per library."""
+    prefix = f"{EXTERNAL_ROOT}/"
+    return [
+        index
+        for index in range(spec.timeline_assets)
+        if spec.asset(index)["originalPath"].startswith(prefix)
+    ]
+
+
 @dataclass
 class SyntheticImmichServer:
-    """In-process Immich answering with the 2.x (`assets`) or 3.x+ (no `assets`) album shape."""
+    """In-process Immich answering with the 2.x (`assets`) or 3.x+ (no `assets`) album shape.
+
+    Without `version` the version request is answered 404. From 3.2.0 on, searches also accept
+    the structured `filter` + `cursor` body, which may not be combined with flat fields.
+    """
 
     spec: LibrarySpec
     album_shape: AlbumShape
+    version: tuple[int, int, int] | None = None
     requests: Counter[str] = field(default_factory=Counter)
 
     def transport(self) -> httpx.MockTransport:
@@ -121,7 +139,14 @@ class SyntheticImmichServer:
             return self._album_detail(path.removeprefix("/api/albums/"))
         if request.method == "POST" and path == "/api/search/metadata":
             self.requests[SEARCH] += 1
-            return self._search(json.loads(request.content))
+            body = json.loads(request.content)
+            if body.keys() & {"filter", "cursor"}:
+                return self._structured_search(body)
+            return self._search(body)
+        if request.method == "GET" and path == "/api/server/version" and self.version:
+            self.requests[VERSION] += 1
+            major, minor, patch = self.version
+            return httpx.Response(200, json={"major": major, "minor": minor, "patch": patch})
         self.requests[f"{request.method} {path}"] += 1
         return httpx.Response(404)
 
@@ -149,30 +174,68 @@ class SyntheticImmichServer:
         page, size = body.get("page", 1), body.get("size", 250)
         # An ignored filter would make a later request pattern look valid when it is not.
         if (
-            body.keys() - {"page", "size", "albumIds"}
+            body.keys() - {"page", "size", "albumIds", "originalPath"}
             or page < 1
             or not 1 <= size <= MAX_SEARCH_SIZE
         ):
             return httpx.Response(400)
         first = (page - 1) * size
-        album_ids = body.get("albumIds")
-        if not album_ids:
-            total = self.spec.timeline_assets
-            indexes = list(range(first, min(first + size, total)))
-        else:
+        found = self._select(body.get("albumIds"), body.get("originalPath"), first, size)
+        if found is None:
+            return httpx.Response(400)
+        indexes, more = found
+        return self._page(indexes, next_page=str(page + 1) if more else None)
+
+    def _structured_search(self, body: dict[str, Any]) -> httpx.Response:
+        size, cursor, tree = body.get("size", 250), body.get("cursor", "at-0"), body.get("filter")
+        if (
+            self.version is None
+            or self.version < (3, 2, 0)
+            or body.keys() - {"filter", "cursor", "size"}
+            or not 1 <= size <= MAX_SEARCH_SIZE
+            or not isinstance(tree, dict)
+            or tree.keys() - {"originalPath", "albumIds", "trashedAt"}
+            # Without this condition a real server would also return trashed assets.
+            or tree.get("trashedAt") != {"eq": None}
+        ):
+            return httpx.Response(400)
+        first = int(cursor.removeprefix("at-"))
+        path = tree.get("originalPath", {}).get("startsWith")
+        found = self._select(tree.get("albumIds", {}).get("any"), path, first, size)
+        if found is None:
+            return httpx.Response(400)
+        indexes, more = found
+        return self._page(indexes, next_cursor=f"at-{first + size}" if more else None)
+
+    def _select(
+        self, album_ids: list[str] | None, path: str | None, first: int, size: int
+    ) -> tuple[list[int], bool] | None:
+        """Return one page of timeline indexes and whether more follow, or None if unmodelled."""
+        if album_ids:
             number = self._album_number(album_ids[0])
-            if number is None or len(album_ids) != 1:
-                return httpx.Response(400)
+            if number is None or len(album_ids) != 1 or path is not None:
+                return None
             total = self.spec.album_size(number)
-            indexes = [
-                self.spec.album_asset_index(number, position)
-                for position in range(first, min(first + size, total))
-            ]
-        assets = {
+            positions = range(first, min(first + size, total))
+            return [self.spec.album_asset_index(number, p) for p in positions], first + size < total
+        if path is None:
+            total = self.spec.timeline_assets
+            return list(range(first, min(first + size, total))), first + size < total
+        if path.rstrip("/") != EXTERNAL_ROOT:
+            return None
+        matches = _library_indexes(self.spec)
+        return matches[first : first + size], first + size < len(matches)
+
+    def _page(
+        self, indexes: list[int], *, next_page: str | None = None, next_cursor: str | None = None
+    ) -> httpx.Response:
+        assets: dict[str, Any] = {
             "items": [self.spec.asset(index) for index in indexes],
             "count": len(indexes),
-            "nextPage": str(page + 1) if first + size < total else None,
+            "nextPage": next_page,
         }
+        if self.version is not None and self.version >= (3, 2, 0):
+            assets["nextCursor"] = next_cursor
         return httpx.Response(200, json={"assets": assets})
 
 

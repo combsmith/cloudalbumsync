@@ -119,6 +119,8 @@ class FakeImmich:
         self.sizes: list[int] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/server/version":
+            return httpx.Response(404)
         self.keys.append(request.headers["x-api-key"])
         self.sizes.append(json.loads(request.content)["size"])
         if self.error is not None:

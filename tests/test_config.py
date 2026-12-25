@@ -350,3 +350,20 @@ def test_non_dict_plist_and_detect_runtime_error_keep_writeback_enabled(tmp_path
         photos = load_config(_library_cfg(root, archive)).photos
     assert photos.writeback_enabled is True
     assert photos.writeback_disabled_reason == ""
+
+
+def test_immich_page_size_is_an_integer_from_1_to_1000(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    starter = render_default_config()
+    line = "  page_size: 1000\n"
+    assert starter.count(line) == 1
+    assert load_config(_write_cfg(root / "a.yaml", starter)).immich.page_size == 1000
+    omitted = starter.replace(line, "")
+    assert load_config(_write_cfg(root / "b.yaml", omitted)).immich.page_size == 1000
+    for good in (1, 250):
+        body = starter.replace(line, f"  page_size: {good}\n")
+        assert load_config(_write_cfg(root / "c.yaml", body)).immich.page_size == good
+    for bad in ("0", "-1", "1001", "true", "null", "10.5", '"500"', "[]"):
+        body = starter.replace(line, f"  page_size: {bad}\n")
+        with pytest.raises(ConfigError, match=r"immich\.page_size"):
+            load_config(_write_cfg(root / "d.yaml", body))

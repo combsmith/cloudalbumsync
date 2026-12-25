@@ -92,6 +92,8 @@ def _server(
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/albums":
             return httpx.Response(200, json=[])
+        if request.url.path == "/api/server/version":
+            return httpx.Response(404)
         body: dict[str, Any] = json.loads(request.content)
         calls.append(body)
         if body.get("isOffline"):

@@ -11,6 +11,7 @@ import unicodedata
 from dataclasses import asdict, dataclass
 from datetime import UTC
 from email.utils import parsedate_to_datetime
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -22,6 +23,8 @@ from .sync_db import is_valid_uuid
 
 _EMBEDDED_UUID8_RE = re.compile(r"_([0-9A-Fa-f]{8})(?:\.[^./]+)?$")
 MAX_ALBUM_SEARCH_PAGES = 10_000
+_SEARCH_PATH = "/api/search/metadata"
+_STRUCTURED_SEARCH_VERSION = (3, 2, 0)  # first release with the `filter` + `cursor` body
 _RETRYABLE_STATUS = frozenset({429, *range(500, 600)})
 _MAX_ATTEMPTS = 3
 _BACKOFF_STEP_SECONDS = 0.5
@@ -62,6 +65,18 @@ def strip_external_root(original_path: str, external_root: str) -> str | None:
     return normalize_nfc_relpath(rel.as_posix())
 
 
+def _server_path_prefix(external_root: str) -> str | None:
+    """Return the `originalPath` search prefix for `external_root`, or None to scan everything.
+
+    The filter may return too much but must never miss an asset `strip_external_root` accepts:
+    non-ASCII roots can be stored in another Unicode form, and `\\` is an escape in SQL LIKE.
+    """
+    root = str(PurePosixPath(external_root.rstrip("/") or "/"))
+    if root == "/" or not root.isascii() or "\\" in root:
+        return None
+    return f"{root}/"
+
+
 class ExportDbPathIndex:
     """O(1) path -> Apple Photos UUID mapper built from `osxphotos` `export.db`."""
 
@@ -73,6 +88,10 @@ class ExportDbPathIndex:
         if not self._by_prefix:
             for uid in self._by_relpath.values():
                 self._by_prefix.setdefault(uid[:8].upper(), set()).add(uid)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self._by_relpath
 
     @classmethod
     def from_export_db(cls, export_db_path: Path, spool_dir: Path) -> ExportDbPathIndex:
@@ -132,6 +151,23 @@ def _parse_next_page(raw: object, *, current: int) -> int:
     if nxt <= current:
         raise ImmichApiError("Immich returned a non-advancing search nextPage")
     return nxt
+
+
+def _parse_next_cursor(raw: object, *, current: str | None) -> str:
+    """Validate an opaque Immich `nextCursor`, rejecting one that would repeat the same page."""
+    if not isinstance(raw, str) or not raw:
+        raise ImmichApiError("Immich returned a malformed search nextCursor")
+    if raw == current:
+        raise ImmichApiError("Immich returned a non-advancing search nextCursor")
+    return raw
+
+
+@dataclass(frozen=True)
+class AssetPage:
+    """One page of search results; `next_token` is opaque and None on the last page."""
+
+    items: list[dict[str, Any]]
+    next_token: str | None
 
 
 @dataclass
@@ -251,23 +287,90 @@ class ImmichClient:
         data = self._request_json("GET", f"/api/albums/{album_id}")
         return dict(data) if isinstance(data, dict) else {}
 
-    def search_external_assets(self, *, page: int = 1, size: int = 100) -> list[dict[str, Any]]:
-        data = self._request_json(
-            "POST", "/api/search/metadata", json_body={"page": page, "size": size}
-        )
+    @cached_property
+    def _structured_search(self) -> bool:
+        """Whether the server takes the structured search body; asked once per client.
+
+        A failed or unusable version answer means the flat body, which every release accepts.
+        """
+        try:
+            data = self._request_json("GET", "/api/server/version")
+        except ImmichApiError:
+            return False
         if not isinstance(data, dict):
-            return []
-        assets = data.get("assets", {})
-        if isinstance(assets, dict) and isinstance(assets.get("items"), list):
-            return [dict(item) for item in assets["items"]]
-        return []
+            return False
+        version = tuple(data.get(key) for key in ("major", "minor", "patch"))
+        return all(_is_count(part) for part in version) and version >= _STRUCTURED_SEARCH_VERSION
+
+    def _search_body(
+        self,
+        *,
+        size: int,
+        token: str | None,
+        path_prefix: str | None = None,
+        album_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a search body in the server's shape; Immich rejects a mix of the two."""
+        if not self._structured_search:
+            flat: dict[str, Any] = {"page": int(token or 1), "size": size}
+            if path_prefix is not None:
+                flat["originalPath"] = path_prefix
+            if album_id is not None:
+                flat["albumIds"] = [album_id]
+            return flat
+        # Flat searches leave out trashed assets by default; structured ones have to ask for it.
+        tree: dict[str, Any] = {"trashedAt": {"eq": None}}
+        if path_prefix is not None:
+            tree["originalPath"] = {"startsWith": path_prefix}
+        if album_id is not None:
+            tree["albumIds"] = {"any": [album_id]}
+        body: dict[str, Any] = {"filter": tree, "size": size}
+        if token is not None:
+            body["cursor"] = token
+        return body
+
+    @property
+    def _token_key(self) -> str:
+        return "nextCursor" if self._structured_search else "nextPage"
+
+    def _next_token(self, assets: dict[str, Any], token: str | None) -> str | None:
+        raw = assets.get(self._token_key)
+        if raw is None:
+            return None
+        if self._structured_search:
+            return _parse_next_cursor(raw, current=token)
+        return str(_parse_next_page(raw, current=int(token or 1)))
+
+    def search_external_assets(
+        self, *, external_root: str = "/", token: str | None = None, size: int = 100
+    ) -> AssetPage:
+        """Return one page of the timeline, filtered by the server to roughly `external_root`.
+
+        The filter can return assets outside the root, so callers must still check each path.
+        Pass `next_token` of the previous page as `token` to get the following one.
+        """
+        body = self._search_body(
+            size=size, token=token, path_prefix=_server_path_prefix(external_root)
+        )
+        data = self._request_json("POST", _SEARCH_PATH, json_body=body)
+        assets = data.get("assets") if isinstance(data, dict) else None
+        if not isinstance(assets, dict) or not isinstance(assets.get("items"), list):
+            return AssetPage([], None)
+        items = [dict(item) for item in assets["items"]]
+        if self._token_key in assets:
+            return AssetPage(items, self._next_token(assets, token))
+        if len(items) < size:
+            return AssetPage(items, None)
+        if self._structured_search:
+            raise ImmichApiError("Immich returned a full search page without nextCursor")
+        return AssetPage(items, str(int(token or 1) + 1))
 
     def search_offline_assets(self, *, size: int = OFFLINE_PAGE_SIZE) -> list[dict[str, Any]]:
         """Return one page of offline assets, including trashed ones, in a single request.
 
         Never retried, and a malformed answer raises instead of reading as "nothing offline".
         """
-        path = "/api/search/metadata"
+        path = _SEARCH_PATH
         data = self._request_json(
             "POST", path, json_body={"isOffline": True, "page": 1, "size": size}, max_attempts=1
         )
@@ -278,19 +381,18 @@ class ImmichClient:
         return [dict(item) for item in items]
 
     def search_album_assets(self, album_id: str, *, size: int = 100) -> list[dict[str, Any]]:
-        """Return every asset in `album_id` via search `albumIds`, following `nextPage`.
+        """Return every asset in `album_id` via search `albumIds`, following the next token.
 
         Immich 3.0 removed `assets` from `GET /api/albums/{id}`; the search endpoint is the
         supported membership source on 3.x/4.x and accepts `albumIds` on 2.x as well.
         Raises `ImmichApiError` when more than `MAX_ALBUM_SEARCH_PAGES` pages are needed.
         """
-        path = "/api/search/metadata"
+        path = _SEARCH_PATH
         items: list[dict[str, Any]] = []
-        page = 1
+        token: str | None = None
         for _ in range(MAX_ALBUM_SEARCH_PAGES):
-            data = self._request_json(
-                "POST", path, json_body={"albumIds": [album_id], "page": page, "size": size}
-            )
+            body = self._search_body(size=size, token=token, album_id=album_id)
+            data = self._request_json("POST", path, json_body=body)
             assets = data.get("assets") if isinstance(data, dict) else None
             if not isinstance(assets, dict) or not isinstance(assets.get("items"), list):
                 raise ImmichApiError(f"Immich returned malformed album search for POST {path}")
@@ -299,17 +401,19 @@ class ImmichClient:
                 if not isinstance(item_id, str) or not item_id:
                     raise ImmichApiError(f"Immich returned unusable album asset for POST {path}")
                 items.append(dict(item))
-            next_page = assets.get("nextPage")
-            if next_page is None:
+            token = self._next_token(assets, token)
+            if token is None:
                 return items
-            page = _parse_next_page(next_page, current=page)
         raise ImmichApiError(f"Immich album search exceeded {MAX_ALBUM_SEARCH_PAGES} pages")
 
     def probe_sample_match_rate(
         self, index: ExportDbPathIndex, external_root: str, *, size: int = 50
     ) -> float:
-        """Return fraction of sampled Immich assets matching `export.db`."""
-        items = self.search_external_assets(page=1, size=size)
+        """Return fraction of sampled Immich assets matching `export.db`.
+
+        The sample is not filtered by path, so a wrong `external_root` lowers the rate.
+        """
+        items = self.search_external_assets(size=size).items
         if not items:
             return 1.0
         matched = sum(

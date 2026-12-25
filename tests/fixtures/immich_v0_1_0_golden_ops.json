@@ -1,0 +1,238 @@
+{
+  "notice": "FROZEN: written by release v0.1.0 (commit 6544a66). Never regenerate from newer code.",
+  "bridge_version": "0.1.0",
+  "operations": {
+    "/ext/Photos": [
+      {
+        "uuid": "00000001-1111-4111-8111-111111111111",
+        "op_hash": "05d7c194c75116df",
+        "albums_to_add": [
+          "Immich/Trips"
+        ],
+        "albums_to_remove": [],
+        "album_ids_to_remove": {},
+        "keywords_to_add": [
+          "immich:tag1"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as1"
+        ]
+      },
+      {
+        "uuid": "00000002-1111-4111-8111-111111111111",
+        "op_hash": "ba12e0d54aa6835b",
+        "albums_to_add": [
+          "Immich/Trips"
+        ],
+        "albums_to_remove": [],
+        "album_ids_to_remove": {},
+        "keywords_to_add": [
+          "immich:tag2"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as2"
+        ]
+      },
+      {
+        "uuid": "00000003-1111-4111-8111-111111111111",
+        "op_hash": "16961478cdf91841",
+        "albums_to_add": [],
+        "albums_to_remove": [
+          "Immich/Old"
+        ],
+        "album_ids_to_remove": {
+          "Immich/Old": "ID-old"
+        },
+        "keywords_to_add": [
+          "immich:tag3"
+        ],
+        "favorite": null,
+        "source_assets": [
+          "as3"
+        ]
+      },
+      {
+        "uuid": "00000006-1111-4111-8111-111111111111",
+        "op_hash": "77c71ff1c4c62234",
+        "albums_to_add": [
+          "Immich/Pets"
+        ],
+        "albums_to_remove": [],
+        "album_ids_to_remove": {},
+        "keywords_to_add": [
+          "immich:tag10"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as10"
+        ]
+      }
+    ],
+    "/ext/Caf\u00e9": [
+      {
+        "uuid": "00000001-1111-4111-8111-111111111111",
+        "op_hash": "05d7c194c75116df",
+        "albums_to_add": [
+          "Immich/Trips"
+        ],
+        "albums_to_remove": [],
+        "album_ids_to_remove": {},
+        "keywords_to_add": [
+          "immich:tag1"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as1"
+        ]
+      },
+      {
+        "uuid": "00000002-1111-4111-8111-111111111111",
+        "op_hash": "ba12e0d54aa6835b",
+        "albums_to_add": [
+          "Immich/Trips"
+        ],
+        "albums_to_remove": [],
+        "album_ids_to_remove": {},
+        "keywords_to_add": [
+          "immich:tag2"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as2"
+        ]
+      },
+      {
+        "uuid": "00000003-1111-4111-8111-111111111111",
+        "op_hash": "16961478cdf91841",
+        "albums_to_add": [],
+        "albums_to_remove": [
+          "Immich/Old"
+        ],
+        "album_ids_to_remove": {
+          "Immich/Old": "ID-old"
+        },
+        "keywords_to_add": [
+          "immich:tag3"
+        ],
+        "favorite": null,
+        "source_assets": [
+          "as3"
+        ]
+      },
+      {
+        "uuid": "00000006-1111-4111-8111-111111111111",
+        "op_hash": "77c71ff1c4c62234",
+        "albums_to_add": [
+          "Immich/Pets"
+        ],
+        "albums_to_remove": [],
+        "album_ids_to_remove": {},
+        "keywords_to_add": [
+          "immich:tag10"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as10"
+        ]
+      }
+    ],
+    "/": [
+      {
+        "uuid": "00000001-1111-4111-8111-111111111111",
+        "op_hash": "05d7c194c75116df",
+        "albums_to_add": [
+          "Immich/Trips"
+        ],
+        "albums_to_remove": [],
+        "album_ids_to_remove": {},
+        "keywords_to_add": [
+          "immich:tag1"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as1"
+        ]
+      },
+      {
+        "uuid": "00000002-1111-4111-8111-111111111111",
+        "op_hash": "ba12e0d54aa6835b",
+        "albums_to_add": [
+          "Immich/Trips"
+        ],
+        "albums_to_remove": [],
+        "album_ids_to_remove": {},
+        "keywords_to_add": [
+          "immich:tag2"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as2"
+        ]
+      },
+      {
+        "uuid": "00000003-1111-4111-8111-111111111111",
+        "op_hash": "16961478cdf91841",
+        "albums_to_add": [],
+        "albums_to_remove": [
+          "Immich/Old"
+        ],
+        "album_ids_to_remove": {
+          "Immich/Old": "ID-old"
+        },
+        "keywords_to_add": [
+          "immich:tag3"
+        ],
+        "favorite": null,
+        "source_assets": [
+          "as3"
+        ]
+      },
+      {
+        "uuid": "00000004-1111-4111-8111-111111111111",
+        "op_hash": "c8b6678a48a9ecb1",
+        "albums_to_add": [
+          "Immich/Trips"
+        ],
+        "albums_to_remove": [
+          "Immich/Old"
+        ],
+        "album_ids_to_remove": {
+          "Immich/Old": "ID-old"
+        },
+        "keywords_to_add": [
+          "immich:tag4",
+          "immich:tag5",
+          "immich:tag6",
+          "immich:tag7",
+          "immich:tag8"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as4",
+          "as5",
+          "as6",
+          "as7",
+          "as8"
+        ]
+      },
+      {
+        "uuid": "00000006-1111-4111-8111-111111111111",
+        "op_hash": "77c71ff1c4c62234",
+        "albums_to_add": [
+          "Immich/Pets"
+        ],
+        "albums_to_remove": [],
+        "album_ids_to_remove": {},
+        "keywords_to_add": [
+          "immich:tag10"
+        ],
+        "favorite": true,
+        "source_assets": [
+          "as10"
+        ]
+      }
+    ]
+  }
+}

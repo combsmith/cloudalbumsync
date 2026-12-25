@@ -411,6 +411,8 @@ def test_search_album_assets_stops_at_page_cap() -> None:
     requests: list[int] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/server/version":
+            return httpx.Response(404)
         requests.append(int(json.loads(request.content)["page"]))
         if len(requests) > 10:
             raise AssertionError("paging was not bounded")
