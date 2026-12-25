@@ -511,7 +511,7 @@ def test_cli_sync_bridge_doctor_and_mcp_live(
     )
     cfg_path = _write_cfg_yaml(cfg, root / "config.yaml")
 
-    assert _fetch_bridge_records(cfg)
+    assert _fetch_bridge_records(cfg)[0]
     with (
         patch("cloudalbumsync.cli.verify_system_photo_library", return_value=None),
         patch("cloudalbumsync.cli.check_photos_automation_tcc", return_value=None),

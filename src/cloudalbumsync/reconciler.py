@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 from typing import Any
 
 from .ledger import ProvenanceLedger
@@ -63,8 +64,13 @@ def reconcile_operations(
     tombstones: set[tuple[str, str, str]] | None = None,
     quarantined_ops: set[str] | None = None,
     conflict_policy: str = "fill_empty_only",
+    unverified_albums: Collection[str] = frozenset(),
 ) -> list[WritebackOperation]:
-    """Collapse multi-asset Apple UUID records into safe, idempotent write-back operations."""
+    """Collapse multi-asset Apple UUID records into safe, idempotent write-back operations.
+
+    Album names in `unverified_albums` had membership that could not be read reliably from
+    Immich; no operation removes any asset from them (fail closed).
+    """
     grouped: dict[str, list[dict[str, Any]]] = {}
     for rec in asset_records:
         uid = str(rec.get("uuid", "")).strip().upper()
@@ -87,6 +93,7 @@ def reconcile_operations(
             tombstones=active_tombstones,
             written_albums=written_map.get(uid, {}),
             conflict_policy=conflict_policy,
+            unverified_albums=unverified_albums,
         )
         if op is None:
             continue
@@ -105,6 +112,7 @@ def _build_uuid_operation(
     tombstones: set[tuple[str, str, str]],
     written_albums: dict[str, str],
     conflict_policy: str,
+    unverified_albums: Collection[str],
 ) -> WritebackOperation | None:
     desired_albums: set[str] = set()
     requested_remove_albums: set[str] = set()
@@ -144,6 +152,7 @@ def _build_uuid_operation(
             for a in (requested_remove_albums | (set(written_albums.keys()) - desired_albums))
             if ledger.is_managed_album(a)
             and a in written_albums
+            and a not in unverified_albums
             and (existing is None or a in existing_albums)
         )
     )

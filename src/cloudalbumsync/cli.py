@@ -38,7 +38,7 @@ from .photos_jxa import (
     snapshot_watermark,
 )
 from .reconciler import reconcile_operations
-from .sanitizers import redact_sensitive_text
+from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .spool import run_spool_export
 from .sync_db import SyncStateStore, load_current_signatures
 from .transfer import run_transfer
@@ -115,19 +115,16 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         tombstones_added, quarantined = ledger.reconcile_snapshot_confirmation(
             snapshot, watermark=watermark
         )
-    asset_records = _fetch_bridge_records(config)
+    asset_records, unverified_albums = _fetch_bridge_records(config)
     ops = reconcile_operations(
         asset_records,
         ledger=ledger,
         snapshot=snapshot,
         quarantined_ops=quarantined,
         conflict_policy=config.photos.conflict_policy,
+        unverified_albums=unverified_albums,
     )
-    warnings = (
-        ("Ensure Immich external library is mounted :ro to prevent XMP sidecar ping-pong.",)
-        if config.immich.expect_readonly_mount
-        else ()
-    )
+    warnings = _bridge_warnings(config, unverified_albums)
     if dry_run:
         return BridgeRunResult(
             status="dry_run",
@@ -150,9 +147,29 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
     )
 
 
-def _fetch_bridge_records(config: AppConfig) -> list[dict[str, object]]:
+def _bridge_warnings(config: AppConfig, unverified_albums: frozenset[str]) -> tuple[str, ...]:
+    warnings: list[str] = []
+    if config.immich.expect_readonly_mount:
+        warnings.append(
+            "Ensure Immich external library is mounted :ro to prevent XMP sidecar ping-pong."
+        )
+    if unverified_albums:
+        names = ", ".join(terminal_safe_text(name) for name in sorted(unverified_albums))
+        warnings.append(
+            "Immich album membership unverified (could not be confirmed); "
+            f"skipped album removals for: {names}"
+        )
+    return tuple(warnings)
+
+
+BridgeRecords = tuple[list[dict[str, object]], frozenset[str]]
+
+
+def _fetch_bridge_records(config: AppConfig) -> BridgeRecords:
+    """Return bridge records plus album names whose Immich membership could not be verified."""
     if config.immich.mode == "jsonl_queue":
-        return list(read_jsonl_queue(config.immich.queue_path)) if config.immich.queue_path else []
+        queue = config.immich.queue_path
+        return (list(read_jsonl_queue(queue)) if queue else []), frozenset()
     api_key = resolve_immich_api_key(
         secrets_file=config.secrets_file,
         credential_helper=config.immich.credential_helper,
@@ -162,12 +179,12 @@ def _fetch_bridge_records(config: AppConfig) -> list[dict[str, object]]:
         raise CloudAlbumSyncError("Immich API key not configured.")
     export_db = config.state_dir / "export.db"
     if not export_db.exists():
-        return []
+        return [], frozenset()
     index = ExportDbPathIndex.from_export_db(export_db, config.spool.dir)
     with ImmichClient(
         config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
     ) as client:
-        membership = _album_membership(client)
+        membership, unverified = _album_membership(client)
         records: list[dict[str, object]] = []
         for asset in _iter_external_assets(client):
             uid = index.resolve(str(asset.get("originalPath", "")), config.immich.external_root)
@@ -187,22 +204,50 @@ def _fetch_bridge_records(config: AppConfig) -> list[dict[str, object]]:
                     "isEdited": bool(asset.get("isEdited", False)),
                 }
             )
-    return records
+    return records, unverified
 
 
 ASSET_PAGE_SIZE = 100
 
 
-def _album_membership(client: ImmichClient) -> dict[str, set[str]]:
+def _album_membership(client: ImmichClient) -> tuple[dict[str, set[str]], frozenset[str]]:
+    """Map asset id -> album names, plus album names whose membership is unverified.
+
+    Immich 2.x embeds `assets` in `GET /api/albums/{id}` (an explicit `[]` is a real answer).
+    Immich 3.x+ omits the key; membership then comes from search `albumIds`, and once one album
+    lacks `assets` the per-album GET is skipped for the rest of the run. Membership is marked
+    unverified if: assetCount is missing/invalid or if search returns fewer/no assets than expected.
+    """
     membership: dict[str, set[str]] = {}
+    unverified: set[str] = set()
+    use_search = False
     for album in client.list_albums():
         album_id = str(album.get("id", ""))
         album_name = str(album.get("albumName", ""))
         if not album_id or not album_name:
             continue
-        for asset in client.get_album(album_id).get("assets", []):
+        assets: Any = None
+        if not use_search:
+            detail = client.get_album(album_id)
+            use_search = "assets" not in detail
+            assets = detail.get("assets")
+        if not isinstance(assets, list):
+            assets = client.search_album_assets(album_id)
+            asset_count, has_valid_count = _asset_count(album)
+            distinct_ids = {str(a.get("id", "")) for a in assets}
+            if not has_valid_count or len(distinct_ids) < asset_count:
+                unverified.add(album_name)
+        for asset in assets:
             membership.setdefault(str(asset.get("id", "")), set()).add(album_name)
-    return membership
+    return membership, frozenset(unverified)
+
+
+def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
+    """Return (count, is_valid); is_valid means assetCount was present and an integer."""
+    count = album.get("assetCount")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        return count, True
+    return 0, False
 
 
 def _iter_external_assets(client: ImmichClient) -> Iterator[dict[str, Any]]:
