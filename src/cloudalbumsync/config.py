@@ -175,7 +175,7 @@ def _is_confirmed_secondary_library(library_path: Path) -> bool:
 
 def _resolve_writeback(raw: dict[str, Any], library_path: Path) -> tuple[bool, str]:
     """Return (enabled, reason); the reason is set only when the default was switched off."""
-    if "writeback_enabled" in raw:
+    if raw.get("writeback_enabled") is not None:
         return _as_bool(raw["writeback_enabled"], "photos.writeback_enabled"), ""
     if _is_confirmed_secondary_library(library_path):
         return False, NOT_SYSTEM_LIBRARY_REASON

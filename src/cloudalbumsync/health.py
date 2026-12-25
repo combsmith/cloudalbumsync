@@ -182,6 +182,8 @@ def evaluate_health(
                 "ledger_entries": len(entries),
                 "quarantined_ops": quarantined_ops,
                 "immich_canary": canary_details,
+                "writeback_enabled": config.photos.writeback_enabled,
+                "writeback_disabled_reason": config.photos.writeback_disabled_reason,
             },
         ),
         HealthLayerStatus(

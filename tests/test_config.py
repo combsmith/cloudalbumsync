@@ -211,6 +211,15 @@ def test_explicit_writeback_value_is_kept_without_detection(
     detect.assert_not_called()
 
 
+def test_null_writeback_is_treated_as_unset(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    archive, system = _libraries(root)
+    with patch(DETECT, return_value=system):
+        photos = load_config(_library_cfg(root, archive, "null")).photos
+    assert photos.writeback_enabled is False
+    assert "not the System Photo Library" in photos.writeback_disabled_reason
+
+
 def test_starter_config_explains_writeback_default_in_a_comment() -> None:
     assert "writeback_enabled" not in starter_settings()["photos"]
     comments = [ln for ln in render_default_config().splitlines() if ln.lstrip().startswith("#")]
