@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import sqlite3
 import sys
 import time
 from collections.abc import Iterator
@@ -246,14 +248,26 @@ def _fetch_bridge_records(config: AppConfig, *, record_canary: bool = False) -> 
                 }
             )
         if record_canary:
-            record_immich_canary(
-                config.state_dir,
-                offline=_count_offline(client, config),
-                live_count=live_count,
-                matched_count=len(records),
-                synced_count=SyncStateStore(config.state_dir, read_only=True).synced_count(),
-            )
+            _record_bridge_canary(client, config, live_count=live_count, matched_count=len(records))
     return records, unverified
+
+
+def _record_bridge_canary(
+    client: ImmichClient, config: AppConfig, *, live_count: int, matched_count: int
+) -> None:
+    """Record the Immich mount canary without ever failing metadata reconciliation."""
+    try:
+        synced_count = SyncStateStore(config.state_dir, read_only=True).synced_count()
+    except (OSError, sqlite3.Error, CloudAlbumSyncError):
+        synced_count = 0
+    with contextlib.suppress(OSError, CloudAlbumSyncError):
+        record_immich_canary(
+            config.state_dir,
+            offline=_count_offline(client, config),
+            live_count=live_count,
+            matched_count=matched_count,
+            synced_count=synced_count,
+        )
 
 
 def _is_under_root(asset: dict[str, Any], config: AppConfig) -> bool:
@@ -385,6 +399,9 @@ def _handle_doctor(args: argparse.Namespace) -> None:
         print(f"Note: {problem}", file=sys.stderr)
 
 
+_BENIGN_CHECK_STATES = frozenset({"ok", "not_available"})
+
+
 def _check_failed(value: Any) -> bool:
     """True for `ERROR...` strings and structured checks with an error or non-ok status/state."""
     if isinstance(value, str):
@@ -392,7 +409,9 @@ def _check_failed(value: Any) -> bool:
     if isinstance(value, dict):
         if value.get("error"):
             return True
-        return any(key in value and value[key] != "ok" for key in ("status", "state"))
+        return any(
+            key in value and value[key] not in _BENIGN_CHECK_STATES for key in ("status", "state")
+        )
     return False
 
 

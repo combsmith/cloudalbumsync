@@ -397,3 +397,18 @@ def test_canary_accepts_integer_timestamp_and_rejects_oversize(tmp_path: Path) -
     assert load_immich_canary(tmp_path) is None
     path.write_text(" " * (70 * 1024) + json.dumps(data))
     assert load_immich_canary(tmp_path) is None
+
+
+def test_canary_storage_errors_do_not_abort_bridge_tick(tmp_path: Path) -> None:
+    import sqlite3
+
+    cfg = _cfg(tmp_path.resolve())
+    _mark_synced(cfg)
+    with patch(
+        "cloudalbumsync.cli.SyncStateStore.synced_count", side_effect=sqlite3.OperationalError("io")
+    ):
+        _tick(cfg, _assets(1), httpx.Response(200))
+    loaded = load_immich_canary(cfg.state_dir)
+    assert loaded is not None and loaded.live_count == 1
+    with patch("cloudalbumsync.cli.record_immich_canary", side_effect=OSError("disk full")):
+        _tick(cfg, _assets(1), httpx.Response(200))
