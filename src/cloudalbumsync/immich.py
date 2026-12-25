@@ -99,6 +99,19 @@ class ExportDbPathIndex:
         return None
 
 
+def _parse_next_page(raw: object, *, current: int) -> int:
+    """Parse an Immich `nextPage` cursor, rejecting values that would not advance paging."""
+    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
+        raise ImmichApiError("Immich returned a malformed search nextPage")
+    try:
+        nxt = int(raw)
+    except ValueError as exc:
+        raise ImmichApiError("Immich returned a malformed search nextPage") from exc
+    if nxt <= current:
+        raise ImmichApiError("Immich returned a non-advancing search nextPage")
+    return nxt
+
+
 class ImmichClient:
     """Typed REST client for Immich external-library metadata reads and diagnostics."""
 
@@ -170,6 +183,28 @@ class ImmichClient:
         if isinstance(assets, dict) and isinstance(assets.get("items"), list):
             return [dict(item) for item in assets["items"]]
         return []
+
+    def search_album_assets(self, album_id: str, *, size: int = 100) -> list[dict[str, Any]]:
+        """Return every asset in `album_id` via search `albumIds`, following `nextPage`.
+
+        Immich 3.0 removed `assets` from `GET /api/albums/{id}`; the search endpoint is the
+        supported membership source on 3.x/4.x and accepts `albumIds` on 2.x as well.
+        """
+        path = "/api/search/metadata"
+        items: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            data = self._request_json(
+                "POST", path, json_body={"albumIds": [album_id], "page": page, "size": size}
+            )
+            assets = data.get("assets") if isinstance(data, dict) else None
+            if not isinstance(assets, dict) or not isinstance(assets.get("items"), list):
+                raise ImmichApiError(f"Immich returned malformed album search for POST {path}")
+            items.extend(dict(item) for item in assets["items"])
+            next_page = assets.get("nextPage")
+            if next_page is None:
+                return items
+            page = _parse_next_page(next_page, current=page)
 
     def probe_sample_match_rate(
         self, index: ExportDbPathIndex, external_root: str, *, size: int = 50

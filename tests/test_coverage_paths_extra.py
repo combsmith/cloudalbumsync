@@ -225,7 +225,7 @@ def test_cli_immich_api_fetch_and_bridge_disabled(tmp_path: Path) -> None:
         patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
         patch("cloudalbumsync.cli.ImmichClient", return_value=fake_client),
     ):
-        recs = _fetch_bridge_records(cfg)
+        recs, _unverified = _fetch_bridge_records(cfg)
     assert len(recs) == 1 and recs[0]["uuid"] == U1
     assert recs[0]["albums"] == ["Immich/Trips"]
     assert recs[0]["keywords"] == ["immich:trip", "immich:x", "plain"]
@@ -236,7 +236,7 @@ def test_cli_immich_api_fetch_and_bridge_disabled(tmp_path: Path) -> None:
         patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
         patch("cloudalbumsync.cli.ImmichClient", return_value=fake_client),
     ):
-        recs = _fetch_bridge_records(cfg)
+        recs, _unverified = _fetch_bridge_records(cfg)
     assert recs[0]["albums"] == []
 
     with (
