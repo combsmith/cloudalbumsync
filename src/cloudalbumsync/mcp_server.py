@@ -83,7 +83,9 @@ def get_recent_ledger_entries(limit: int = 20) -> list[dict[str, Any]]:
     if _is_sandbox():
         return _clean_payload(list(SANDBOX_LEDGER)[-bounded:])  # type: ignore[no-any-return]
     cfg = load_config()
-    ledger = ProvenanceLedger(cfg.state_dir, create=False)
+    ledger = ProvenanceLedger(
+        cfg.state_dir, folder_albums=cfg.photos.nested_album_folders, create=False
+    )
     entries = ledger.read_recent_entries(bounded)
     return _clean_payload([e.to_dict() for e in entries], _configured_literals(cfg))  # type: ignore[no-any-return]
 

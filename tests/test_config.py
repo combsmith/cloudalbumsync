@@ -107,3 +107,20 @@ photos:
 
     with pytest.raises(ConfigError, match="not found"):
         load_config(root / "missing.yaml")
+
+
+def test_nested_album_folders_is_a_strict_boolean_defaulting_to_false(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    starter = render_default_config()
+    assert "nested_album_folders: false" in starter
+    assert load_config(_write_cfg(root / "a.yaml", starter)).photos.nested_album_folders is False
+
+    line = "  nested_album_folders: false\n"
+    omitted = starter.replace(line, "")
+    assert load_config(_write_cfg(root / "b.yaml", omitted)).photos.nested_album_folders is False
+    enabled = starter.replace(line, "  nested_album_folders: true\n")
+    assert load_config(_write_cfg(root / "c.yaml", enabled)).photos.nested_album_folders is True
+    for bad in ('"true"', "1", "null"):
+        body = starter.replace(line, f"  nested_album_folders: {bad}\n")
+        with pytest.raises(ConfigError, match=r"photos\.nested_album_folders must be a YAML bool"):
+            load_config(_write_cfg(root / "bad.yaml", body))
