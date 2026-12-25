@@ -265,7 +265,7 @@ def test_failed_offline_request_does_not_hide_an_empty_library(tmp_path: Path) -
     _mark_synced(cfg)
     _tick(cfg, [], httpx.Response(500))
     layer = _bridge(cfg)
-    assert layer.details["immich_canary"]["state"] == "unknown"
+    assert layer.details["immich_canary"]["state"] == "warn"
     assert layer.status == "warn" and "no live assets" in layer.summary
 
 
@@ -361,3 +361,39 @@ def test_status_and_doctor_read_the_record_without_http(tmp_path: Path) -> None:
     canary = report["checks"]["immich_canary"]
     assert canary["warnings"] == ["offline_spike"]
     assert canary["age_seconds"] >= 0
+
+
+def test_full_offline_page_outside_external_root_is_not_a_spike(tmp_path: Path) -> None:
+    """Another library's 1000 offline assets must not page OFFLINE_SPIKE for this root."""
+    record = record_immich_canary(
+        tmp_path, offline=(0, True), live_count=100, matched_count=100, synced_count=100
+    )
+    assert record is not None
+    assert record.warnings == ()
+    assert record.state == "unknown"
+
+
+def test_warnings_take_precedence_over_unknown_offline(tmp_path: Path) -> None:
+    record = record_immich_canary(
+        tmp_path, offline=None, live_count=0, matched_count=0, synced_count=5
+    )
+    assert record is not None
+    assert record.state == "warn"
+    assert "no_live_assets" in record.warnings[0] or record.warnings
+
+
+def test_canary_accepts_integer_timestamp_and_rejects_oversize(tmp_path: Path) -> None:
+    record_immich_canary(
+        tmp_path, offline=(0, False), live_count=1, matched_count=1, synced_count=1
+    )
+    path = tmp_path / IMMICH_CANARY_FILE
+    data = json.loads(path.read_text())
+    data["checked_at"] = 1700000000
+    path.write_text(json.dumps(data))
+    loaded = load_immich_canary(tmp_path)
+    assert loaded is not None and loaded.checked_at == 1700000000.0
+    data["checked_at"] = True
+    path.write_text(json.dumps(data))
+    assert load_immich_canary(tmp_path) is None
+    path.write_text(" " * (70 * 1024) + json.dumps(data))
+    assert load_immich_canary(tmp_path) is None

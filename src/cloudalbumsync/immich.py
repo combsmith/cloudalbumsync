@@ -23,6 +23,7 @@ _RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
 MAX_ALBUM_SEARCH_PAGES = 10_000
 
 IMMICH_CANARY_FILE = "immich_canary.json"
+MAX_CANARY_BYTES = 64 * 1024
 OFFLINE_PAGE_SIZE = 1000  # largest page `/api/search/metadata` accepts
 OFFLINE_SHARE_THRESHOLD = 0.05  # warn when more than this share of assets is offline
 MATCH_RATE_FLOOR = 0.9  # warn when fewer than this share of live assets match export.db
@@ -290,7 +291,10 @@ def _canary_warnings(
         offline_count, truncated = offline
         total = offline_count + live_count
         # A full page is only a lower bound on the offline count, so it always counts as a spike.
-        if truncated or (total and offline_count / total > OFFLINE_SHARE_THRESHOLD):
+        # Zero matches on a full page means the offline assets belong to another library.
+        if offline_count > 0 and (
+            truncated or (total and offline_count / total > OFFLINE_SHARE_THRESHOLD)
+        ):
             warnings.append(OFFLINE_SPIKE)
     if live_count == 0:
         if synced_count > 0:
@@ -321,9 +325,11 @@ def record_immich_canary(
             return None
         live_count, matched_count = baseline.live_count, baseline.matched_count
     warnings = _canary_warnings(offline, live_count, matched_count, synced_count)
-    state = "warn" if warnings else "ok"
+    # A full page with no match under the root cannot be judged: unknown, not a spike.
+    unknown = offline is None or (offline[0] == 0 and offline[1])
+    state = "warn" if warnings else ("unknown" if unknown else "ok")
     record = ImmichCanary(
-        state="unknown" if offline is None else state,
+        state=state,
         offline_count=None if offline is None else offline[0],
         offline_truncated=offline is not None and offline[1],
         live_count=live_count,
@@ -345,9 +351,12 @@ def _is_count(value: object) -> bool:
 def load_immich_canary(state_dir: Path) -> ImmichCanary | None:
     """Read the recorded canary, or None when it is missing, unreadable, or malformed."""
     try:
-        with PinnedDir(state_dir) as pinned:
-            raw = json.loads(pinned.read_text(IMMICH_CANARY_FILE))
-    except (OSError, ValueError, UnsafePathError):
+        with PinnedDir(state_dir) as pinned, pinned.open_text(IMMICH_CANARY_FILE) as handle:
+            text = handle.read(MAX_CANARY_BYTES + 1)
+        if len(text.encode("utf-8")) > MAX_CANARY_BYTES:
+            return None
+        raw = json.loads(text)
+    except (OSError, ValueError, RecursionError, UnsafePathError):
         return None
     if not isinstance(raw, dict):
         return None
@@ -359,7 +368,8 @@ def load_immich_canary(state_dir: Path) -> ImmichCanary | None:
         or not (offline is None or _is_count(offline))
         or not _is_count(raw.get("live_count"))
         or not _is_count(raw.get("matched_count"))
-        or not isinstance(checked_at, float)
+        or not isinstance(checked_at, (int, float))
+        or isinstance(checked_at, bool)
         or not math.isfinite(checked_at)
         or not isinstance(warnings, list)
         or not all(code in _CANARY_WARNINGS for code in warnings)
@@ -371,7 +381,7 @@ def load_immich_canary(state_dir: Path) -> ImmichCanary | None:
         offline_truncated=raw.get("offline_truncated") is True,
         live_count=raw["live_count"],
         matched_count=raw["matched_count"],
-        checked_at=checked_at,
+        checked_at=float(checked_at),
         warnings=tuple(warnings),
     )
 
