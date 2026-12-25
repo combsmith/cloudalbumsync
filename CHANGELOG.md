@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas doctor --redact` keeps the fixed `overall`, `status`, `layer` and `state` values intact when `nas.host` or `nas.user` happens to match one of them (#92).
 - Treat an empty `.cas-library.json` on the NAS as corrupt: transfers refuse to run instead of overwriting it, and `--probe-remote` reports `marker_corrupt` (#92).
 - `cas setup` with an existing custom `--config` that omits `secrets_file` now stores the API key in `secrets.env` next to that config instead of the default secrets file (#92).
+- Stop exporting and transferring unselected burst frames again on every run: the Photos snapshot now lists every frame of a burst, so a synced frame stays in `skip_uuids.txt` until it changes. Frames synced by earlier versions are exported one more time and then settle (#80).
 
 ## [0.1.0] - 2026-12-23
 

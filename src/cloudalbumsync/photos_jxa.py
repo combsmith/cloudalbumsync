@@ -103,6 +103,9 @@ function run(argv) {
 # (`Immich/Travel/2026-Alps`) IN ADDITION to the plain title: replacing the plain title would
 # make every managed album vanish between snapshots and create phantom tombstones on upgrade.
 # Segments that are empty or contain `/` would not split back unambiguously, so they are skipped.
+# `db.photos()` leaves out unselected burst frames, but `osxphotos export` adds them back through
+# `burst_photos`, so they need rows here too or they never reach the skip list. Trashed frames are
+# kept because the export does not filter them either.
 SNAPSHOT_PY_SNIPPET = r"""
 import json, sys, osxphotos
 def joined_paths(p):
@@ -117,7 +120,7 @@ def joined_paths(p):
     return out
 db = osxphotos.PhotosDB(dbfile=sys.argv[1])
 items = {}
-for p in db.photos():
+def add_item(p):
     items[p.uuid.upper()] = {
         "uuid": p.uuid.upper(),
         "original_filename": p.original_filename or "",
@@ -127,6 +130,12 @@ for p in db.photos():
         "favorite": bool(p.favorite),
         "mod_ts": p.date_modified.timestamp() if p.date_modified else 0.0,
     }
+for photo in db.photos():
+    add_item(photo)
+    if getattr(photo, "burst", False):
+        for frame in photo.burst_photos:
+            if frame.uuid.upper() not in items:
+                add_item(frame)
 print(json.dumps(items, sort_keys=True))
 """.strip()
 
