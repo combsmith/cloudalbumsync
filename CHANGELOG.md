@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Recognize managed albums inside Photos folders: new `album_paths.split_album_path` (NFC-normalized, one folder per slash), the Photos snapshot now also lists foldered albums under their joined path (`Immich/Travel/2026-Alps`) next to the plain title, snapshot confirmation and tombstone diffs compare album names NFC-normalized, and `ProvenanceLedger(folder_albums=True)` opt-in guards the full path, every parent path and the leaf title against `protected_albums`.
+
 ### Fixed
 
 - Read Immich album membership via `POST /api/search/metadata` (`albumIds`, following `assets.nextPage`) when `GET /api/albums/{id}` omits `assets` (Immich 3.x/4.x), so the bridge no longer plans removal of every album it wrote; albums whose search comes back empty despite `assetCount` > 0 are left untouched and reported in `BridgeRunResult.warnings` (#14).

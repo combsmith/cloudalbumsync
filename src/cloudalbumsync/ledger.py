@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ._safe_io import PinnedDir, bounded_iter_jsonl
+from .album_paths import normalize_album_name, split_album_path
 from .models import LedgerEntry, PhotoSnapshotItem, TombstoneRecord
 
 LEDGER_FILE = "bridge_writes.jsonl"
@@ -31,6 +32,7 @@ class ProvenanceLedger:
         managed_album_prefixes: tuple[str, ...] = ("Immich/",),
         managed_keyword_prefixes: tuple[str, ...] = ("immich:",),
         protected_albums: tuple[str, ...] = (),
+        folder_albums: bool = False,
         create: bool = True,
     ) -> None:
         self.state_dir = state_dir.resolve()
@@ -39,11 +41,27 @@ class ProvenanceLedger:
         self.managed_album_prefixes = managed_album_prefixes
         self.managed_keyword_prefixes = managed_keyword_prefixes
         self.protected_albums = frozenset(protected_albums)
+        self.folder_albums = folder_albums
+        self._protected_nfc = frozenset(normalize_album_name(a) for a in protected_albums)
+        self._album_prefixes_nfc = tuple(normalize_album_name(p) for p in managed_album_prefixes)
 
     def is_managed_album(self, album_name: str) -> bool:
+        if self.folder_albums:
+            return self._is_managed_folder_album(album_name)
         if not album_name or album_name in self.protected_albums:
             return False
         return any(album_name.startswith(prefix) for prefix in self.managed_album_prefixes)
+
+    def _is_managed_folder_album(self, album_name: str) -> bool:
+        """Folder-aware check: guard the full path, every parent path, and the leaf title."""
+        name = normalize_album_name(album_name)
+        if not name:
+            return False
+        path = split_album_path(name)
+        guarded = (name, path.title, *path.parent_paths)
+        if any(candidate in self._protected_nfc for candidate in guarded):
+            return False
+        return any(name.startswith(prefix) for prefix in self._album_prefixes_nfc)
 
     def is_managed_keyword(self, keyword: str) -> bool:
         if not keyword:
@@ -258,8 +276,11 @@ class ProvenanceLedger:
             cur_item = current_snapshot.get(uid)
             if cur_item is None:
                 continue
-            for album in set(prev_item.albums) - set(cur_item.albums):
-                if bridge_removed.pop((uid.upper(), album), None) is not None:
+            cur_albums = _normalized_albums(cur_item.albums)
+            for album in sorted(set(prev_item.albums)):
+                if normalize_album_name(album) in cur_albums:
+                    continue  # still present, possibly in another Unicode spelling
+                if _pop_bridge_removal(bridge_removed, uid, album):
                     continue  # our own PhotoKit removal, not a user deletion
                 if self.is_managed_album(album) and (uid, "album", album) not in tombstones:
                     tombstones.add((uid, "album", album))
@@ -276,7 +297,7 @@ class ProvenanceLedger:
             cur_item = current_snapshot.get(uid)
             if (
                 cur_item is not None
-                and album not in cur_item.albums
+                and normalize_album_name(album) not in _normalized_albums(cur_item.albums)
                 and watermark > float(meta["at"])
             ):
                 bridge_removed.pop(key, None)
@@ -361,8 +382,21 @@ def _latest_entries_by_op(entries: list[LedgerEntry]) -> dict[tuple[str, str], L
     return latest
 
 
+def _normalized_albums(albums: tuple[str, ...]) -> frozenset[str]:
+    return frozenset(normalize_album_name(a) for a in albums)
+
+
+def _pop_bridge_removal(live: dict[tuple[str, str], dict[str, Any]], uid: str, album: str) -> bool:
+    """Pop every removal marker for `(uid, album)`, matching the album in any Unicode spelling."""
+    target = (uid.upper(), normalize_album_name(album))
+    keys = [k for k in live if (k[0], normalize_album_name(k[1])) == target]
+    for key in keys:
+        live.pop(key, None)
+    return bool(keys)
+
+
 def _entry_visible_in_snapshot(entry: LedgerEntry, snapshot_item: PhotoSnapshotItem) -> bool:
-    albums_ok = set(entry.albums_added).issubset(set(snapshot_item.albums))
+    albums_ok = _normalized_albums(entry.albums_added) <= _normalized_albums(snapshot_item.albums)
     keywords_ok = set(entry.keywords_added).issubset(set(snapshot_item.keywords))
     fav_ok = entry.favorite is None or snapshot_item.favorite == entry.favorite
     return albums_ok and keywords_ok and fav_ok

@@ -98,8 +98,23 @@ function run(argv) {
 }
 """.strip()
 
+# Runs under `osxphotos`'s interpreter with `-E -I`, so it must stay self-contained (no
+# `cloudalbumsync` import). Albums inside Photos folders are listed under their joined path
+# (`Immich/Travel/2026-Alps`) IN ADDITION to the plain title: replacing the plain title would
+# make every managed album vanish between snapshots and create phantom tombstones on upgrade.
+# Segments that are empty or contain `/` would not split back unambiguously, so they are skipped.
 SNAPSHOT_PY_SNIPPET = r"""
 import json, sys, osxphotos
+def joined_paths(p):
+    out = set()
+    for info in getattr(p, "album_info", None) or []:
+        parts = [str(x) for x in (info.folder_names or [])]
+        if not parts:
+            continue
+        parts.append(str(info.title or ""))
+        if all(parts) and not any("/" in x for x in parts):
+            out.add("/".join(parts))
+    return out
 db = osxphotos.PhotosDB(dbfile=sys.argv[1])
 items = {}
 for p in db.photos():
@@ -107,7 +122,7 @@ for p in db.photos():
         "uuid": p.uuid.upper(),
         "original_filename": p.original_filename or "",
         "date": p.date.isoformat() if p.date else "",
-        "albums": sorted(set(p.albums or [])),
+        "albums": sorted(set(p.albums or []) | joined_paths(p)),
         "keywords": sorted(set(p.keywords or [])),
         "favorite": bool(p.favorite),
         "mod_ts": p.date_modified.timestamp() if p.date_modified else 0.0,
