@@ -20,6 +20,7 @@ from ._safe_io import (
     validate_ssh_user,
     verify_owner_only_file,
 )
+from .canary import detect_system_photo_library
 from .exceptions import ConfigError
 from .models import AppConfig, ImmichConfig, NasConfig, PhotosConfig, SpoolConfig
 
@@ -32,6 +33,7 @@ DEFAULT_PHOTOS_LIBRARY = Path.home() / "Pictures" / "Photos Library.photoslibrar
 VALID_IMMICH_MODES = frozenset({"immich_api", "jsonl_queue", "disabled"})
 VALID_CONFLICT_POLICIES = frozenset({"fill_empty_only", "immich_wins"})
 PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
+NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
 
 
 def _expand_path(raw: Any, label: str) -> Path:
@@ -162,6 +164,24 @@ def _parse_immich(raw: dict[str, Any]) -> ImmichConfig:
     )
 
 
+def _is_confirmed_secondary_library(library_path: Path) -> bool:
+    """Return True only when both libraries are readable and differ; False if undetermined."""
+    try:
+        system_library = detect_system_photo_library()
+        return system_library is not None and not os.path.samefile(library_path, system_library)
+    except (OSError, RuntimeError, AttributeError, ValueError):
+        return False
+
+
+def _resolve_writeback(raw: dict[str, Any], library_path: Path) -> tuple[bool, str]:
+    """Return (enabled, reason); the reason is set only when the default was switched off."""
+    if raw.get("writeback_enabled") is not None:
+        return _as_bool(raw["writeback_enabled"], "photos.writeback_enabled"), ""
+    if _is_confirmed_secondary_library(library_path):
+        return False, NOT_SYSTEM_LIBRARY_REASON
+    return True, ""
+
+
 def _parse_photos(raw: dict[str, Any]) -> PhotosConfig:
     library_path = _expand_path(
         raw.get("library_path", str(DEFAULT_PHOTOS_LIBRARY)), "photos.library_path"
@@ -172,6 +192,7 @@ def _parse_photos(raw: dict[str, Any]) -> PhotosConfig:
             f"photos.conflict_policy must be one of {sorted(VALID_CONFLICT_POLICIES)}, "
             f"got {conflict_policy!r}"
         )
+    writeback_enabled, writeback_disabled_reason = _resolve_writeback(raw, library_path)
     return PhotosConfig(
         library_path=library_path,
         managed_album_prefixes=_as_str_tuple(
@@ -184,7 +205,8 @@ def _parse_photos(raw: dict[str, Any]) -> PhotosConfig:
         conflict_policy=conflict_policy,
         batch_size=max(1, min(200, int(raw.get("batch_size", 50)))),
         snapshot_max_age_hours=max(1, int(raw.get("snapshot_max_age_hours", 20))),
-        writeback_enabled=_as_bool(raw.get("writeback_enabled", True), "photos.writeback_enabled"),
+        writeback_enabled=writeback_enabled,
+        writeback_disabled_reason=writeback_disabled_reason,
         nested_album_folders=_as_bool(
             raw.get("nested_album_folders", False), "photos.nested_album_folders"
         ),
@@ -300,7 +322,10 @@ photos:
   conflict_policy: "fill_empty_only"
   batch_size: 50
   snapshot_max_age_hours: 20
-  writeback_enabled: true
+  # writeback_enabled is not set here on purpose. By default, write-back is on for the
+  # System Photo Library and off for a library confirmed to differ from it, which is then only
+  # exported. If that cannot be determined, write-back stays on; set it to false explicitly.
+  # Set "writeback_enabled: false" to turn write-back off for the System Photo Library too.
   # EXPERIMENTAL: create new managed albums inside Photos folders, one folder per slash
   # ("Immich/Travel/2026-Alps" becomes album "2026-Alps" in folder "Immich" > "Travel").
   # Existing flat albums are reused where they are, never moved.

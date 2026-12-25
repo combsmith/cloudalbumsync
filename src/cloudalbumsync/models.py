@@ -67,6 +67,8 @@ class PhotosConfig:
     snapshot_max_age_hours: int = 20
     writeback_enabled: bool = True
     nested_album_folders: bool = False
+    # Derived by `load_config` (not a YAML key): why write-back was switched off by default.
+    writeback_disabled_reason: str = ""
 
 
 @dataclass(frozen=True)

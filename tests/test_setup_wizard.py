@@ -90,6 +90,7 @@ def _no_system_library(monkeypatch: pytest.MonkeyPatch) -> None:
     # The live checks have their own tests in test_setup_checks.py.
     monkeypatch.setattr(setup_wizard, "ssh_config_port", lambda host, user: None)
     monkeypatch.setattr(setup_wizard, "run_live_checks", lambda plan, io, *, interactive: None)
+    monkeypatch.setattr("cloudalbumsync.config.detect_system_photo_library", lambda: None)
     monkeypatch.delenv(ENV_API_KEY, raising=False)
 
 
@@ -288,6 +289,28 @@ def test_existing_config_values_become_defaults(tmp_path: Path) -> None:
     assert run_setup(p["config"], io=s.io()) == 0
     assert any("[nas.lan.test]" in pr for pr in s.prompts)
     assert load_config(p["config"]).nas.port == 2222
+
+
+def test_setup_does_not_write_explicit_writeback(tmp_path: Path) -> None:
+    p = _paths(tmp_path)
+    run_setup(p["config"], io=Scripted(_good_answers(p), [SENTINEL]).io())
+    written = yaml.safe_load(p["config"].read_text(encoding="utf-8"))
+    assert "writeback_enabled" not in written["photos"]
+
+
+@pytest.mark.parametrize(("existing", "kept"), [(True, False), (False, True), ("no", True)])
+def test_setup_rerun_drops_only_explicit_true_writeback(
+    tmp_path: Path, existing: object, kept: bool
+) -> None:
+    p = _paths(tmp_path)
+    p["config"].parent.mkdir(parents=True)
+    old = {"photos": {"library_path": str(p["library"]), "writeback_enabled": existing}}
+    p["config"].write_text(yaml.safe_dump(old), encoding="utf-8")
+    photos = setup_wizard._starting_settings(p["config"], SetupIO())["photos"]
+    assert photos["library_path"] == str(p["library"])
+    assert ("writeback_enabled" in photos) is kept
+    if kept:
+        assert photos["writeback_enabled"] == existing
 
 
 def test_prompt_default_is_terminal_sanitized() -> None:

@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas transfer`, `cas flush` and `cas sync` (including `--dry-run`) now stop before copying anything when `nas.remote_path` sits inside, or directly contains, a folder whose `.cas-library.json` names another library or cannot be trusted (#60). This intentionally stops existing v0.1.0 setups that are already nested: move each library to its own folder, such as `<remote_root>/<name>`.
 - The Full Disk Access error now points to `cas doctor` for the exact binary to re-authorize.
 - Immich requests now retry on 429 and every 5xx status with increasing delay and honour `Retry-After` (seconds or HTTP date); waiting is capped at 10 seconds per request, and a longer server-requested wait fails with `ImmichApiError` instead of sleeping (#15).
+- Write-back is now off by default for a library that is confirmed not to be the macOS System Photo Library: when `photos.writeback_enabled` is not set, `cas sync` exports and transfers such a library and reports the bridge as `disabled` instead of failing with `SystemLibraryMismatchError`, and `cas status` / `cas doctor` give the reason in the `bridge` summary. An explicit `writeback_enabled: true` is still refused for such a library. `cas init` and `cas setup` no longer write `writeback_enabled: true`; replacing an existing config with `cas setup` drops an explicit `true` and keeps an explicit `false` (#61).
 
 ### Fixed
 
