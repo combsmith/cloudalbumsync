@@ -159,12 +159,19 @@ def _read_existing_settings(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _default_secrets_file(config_path: Path) -> str:
+    """Keep a custom config's secrets next to it, away from the default installation's file."""
+    if config_path == _normalize_path(DEFAULT_CONFIG_PATH):
+        return str(DEFAULT_SECRETS_PATH)
+    return str(config_path.parent / "secrets.env")
+
+
 def _starting_settings(config_path: Path, io: SetupIO) -> dict[str, Any]:
     if os.path.lexists(config_path):
         existing = _read_existing_settings(config_path)
         if existing is not None:
             if not existing.get("secrets_file"):
-                existing["secrets_file"] = str(DEFAULT_SECRETS_PATH)
+                existing["secrets_file"] = _default_secrets_file(config_path)
             return existing
         io.output_fn("Note: the existing configuration could not be read; using starter defaults.")
     settings = starter_settings()
@@ -172,7 +179,7 @@ def _starting_settings(config_path: Path, io: SetupIO) -> dict[str, Any]:
     if detected is not None:
         _set(settings, "photos.library_path", str(detected))
     if config_path != _normalize_path(DEFAULT_CONFIG_PATH):
-        settings["secrets_file"] = str(config_path.parent / "secrets.env")
+        settings["secrets_file"] = _default_secrets_file(config_path)
     return settings
 
 

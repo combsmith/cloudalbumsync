@@ -14,7 +14,7 @@ import pytest
 
 from cloudalbumsync.cli import main
 from cloudalbumsync.exceptions import CanaryFailedError, RemoteCommandNotAllowedError
-from cloudalbumsync.health import evaluate_health, run_doctor
+from cloudalbumsync.health import _redact_obj, evaluate_health, run_doctor
 from cloudalbumsync.models import (
     AppConfig,
     HealthLayerStatus,
@@ -225,7 +225,7 @@ def test_probe_marker_mismatch(tmp_path: Path) -> None:
     assert OTHER_UUID not in json.dumps(result.to_dict())
 
 
-@pytest.mark.parametrize("body", ["{not json", "{}", '{"library_uuid": ""}', "[1]"])
+@pytest.mark.parametrize("body", ["", " \n", "{not json", "{}", '{"library_uuid": ""}', "[1]"])
 def test_probe_marker_corrupt(tmp_path: Path, body: str) -> None:
     result, _ = _probe(tmp_path, [_proc(), _proc(out=body), _proc(out=DF_OUT)])
     assert result.state == "marker_corrupt"
@@ -412,7 +412,7 @@ def test_parse_remote_marker_states() -> None:
     assert parse_remote_marker(_proc(out=MARKER_OK)).library_uuid == LIB_UUID
     assert parse_remote_marker(_proc(out=MARKER_OK)).state == "present"
     assert parse_remote_marker(_proc(1)).state == "missing"
-    assert parse_remote_marker(_proc(0, out="  ")).state == "missing"
+    assert parse_remote_marker(_proc(0, out="  ")).state == "corrupt"
     assert parse_remote_marker(_proc(1, err="No such file or directory")).state == "missing"
     assert parse_remote_marker(_proc(1, err="Permission denied")).state == "unreadable"
     assert parse_remote_marker(_proc(2)).state == "unreadable"
@@ -435,6 +435,16 @@ def test_transfer_still_creates_marker_on_first_use(tmp_path: Path) -> None:
     write = runner.call_args_list[2]
     assert shlex.split(write.args[0][-1]) == ["tee", f"/volume1/photos/{MARKER_FILENAME}"]
     assert json.loads(write.kwargs["input"])["library_uuid"] == LIB_UUID
+
+
+@pytest.mark.parametrize("body", ["", " \n"])
+def test_transfer_refuses_empty_marker_without_overwriting(tmp_path: Path, body: str) -> None:
+    from cloudalbumsync.exceptions import RemoteLibraryMismatchError
+
+    runner = MagicMock(side_effect=[_proc(), _proc(out=body)])
+    with pytest.raises(RemoteLibraryMismatchError, match="empty marker file"):
+        verify_remote_library_marker(_cfg(tmp_path.resolve()), LIB_UUID, runner=runner)
+    assert runner.call_count == 2
 
 
 def test_transfer_marker_errors_unchanged(tmp_path: Path) -> None:
@@ -551,6 +561,35 @@ def test_doctor_redacts_configured_nas_values(tmp_path: Path) -> None:
     assert '"sync"' not in text and "for sync;" not in text
     assert "3 synced" in text
     assert "<HOST>" in text and "<USER>" in text and "<REMOTE_PATH>" in text
+
+
+@pytest.mark.parametrize(
+    ("host", "user"), [("transfer", "ok"), ("bridge", "warn"), ("spool", "marker_missing")]
+)
+def test_doctor_redaction_keeps_enum_fields(tmp_path: Path, host: str, user: str) -> None:
+    cfg = _cfg(tmp_path.resolve(), host=host, user=user)
+    probe = RemoteProbeResult(state="marker_missing", reachable=True)
+    plain = evaluate_health(cfg, nas_probe=probe).to_dict()
+    canary_a, canary_b = _no_canary()
+    with (
+        canary_a,
+        canary_b,
+        patch("cloudalbumsync.health.remote_probe.probe_remote", return_value=probe),
+    ):
+        report = run_doctor(cfg, redact=True, probe_remote=True)
+    assert report["overall"] == plain["overall"]
+    assert [(la["layer"], la["status"]) for la in report["layers"]] == [
+        (la["layer"], la["status"]) for la in plain["layers"]
+    ]
+    assert report["checks"]["nas_probe"]["state"] == "marker_missing"
+
+
+def test_redact_obj_enum_keys_still_scrub_sensitive_text() -> None:
+    literals = {"sync": "<USER>"}
+    out = _redact_obj(
+        {"status": f"sync {LIB_UUID}", "note": "sync", "state": {"note": "sync"}}, literals
+    )
+    assert out == {"status": "sync <UUID>", "note": "<USER>", "state": {"note": "<USER>"}}
 
 
 def test_redact_literal_tokens_matches_whole_tokens() -> None:

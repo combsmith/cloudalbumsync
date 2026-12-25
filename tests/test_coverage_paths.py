@@ -286,18 +286,28 @@ def test_transfer_extra_error_and_backup_branches(tmp_path: Path) -> None:
     media.write_bytes(b"img")
     ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
     fail = subprocess.CompletedProcess(args=[], returncode=23, stdout="", stderr="err")
+    missing = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+
+    def rsync_fails(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd[0].endswith("rsync"):
+            return fail
+        return missing if cmd[-1].startswith("cat ") else ok
+
+    def rsync_never_runs(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        assert not cmd[0].endswith("rsync")
+        return missing if cmd[-1].startswith("cat ") else ok
 
     with (
         patch(
             "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
         ),
-        pytest.raises(TransferError),
+        pytest.raises(TransferError, match="rsync failed"),
     ):
         run_transfer(
             cfg,
             store,
             library_uuid=LIB_UUID,
-            runner=MagicMock(side_effect=[ok, ok, ok, fail]),
+            runner=rsync_fails,
         )
 
     assert (
@@ -306,7 +316,7 @@ def test_transfer_extra_error_and_backup_branches(tmp_path: Path) -> None:
             store,
             library_uuid=LIB_UUID,
             dry_run=True,
-            runner=MagicMock(return_value=ok),
+            runner=rsync_never_runs,
         ).status
         == "dry_run"
     )

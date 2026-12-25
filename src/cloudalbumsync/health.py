@@ -226,13 +226,22 @@ def _configured_literals(config: AppConfig) -> dict[str, str]:
     }
 
 
+# Fixed program-defined values that a NAS host or user name could match by coincidence.
+_ENUM_KEYS = frozenset({"overall", "status", "layer", "state"})
+
+
 def _redact_obj(value: Any, literals: dict[str, str]) -> Any:
     if isinstance(value, str):
         return redact_sensitive_text(redact_literal_tokens(value, literals))
     if isinstance(value, list):
         return [_redact_obj(item, literals) for item in value]
     if isinstance(value, dict):
-        return {str(k): _redact_obj(v, literals) for k, v in value.items()}
+        return {
+            str(k): redact_sensitive_text(v)
+            if k in _ENUM_KEYS and isinstance(v, str)
+            else _redact_obj(v, literals)
+            for k, v in value.items()
+        }
     return value
 
 
