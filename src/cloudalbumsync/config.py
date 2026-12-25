@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 import unicodedata
+import urllib.parse
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +31,7 @@ DEFAULT_SPOOL_DIR = Path.home() / "Library" / "Caches" / "CloudAlbumSync" / "spo
 DEFAULT_PHOTOS_LIBRARY = Path.home() / "Pictures" / "Photos Library.photoslibrary"
 VALID_IMMICH_MODES = frozenset({"immich_api", "jsonl_queue", "disabled"})
 VALID_CONFLICT_POLICIES = frozenset({"fill_empty_only", "immich_wins"})
+PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
 
 
 def _expand_path(raw: Any, label: str) -> Path:
@@ -93,13 +97,17 @@ def _parse_spool(raw: dict[str, Any], state_dir: Path) -> SpoolConfig:
     )
 
 
+def _check_port(port: int) -> int:
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"nas.port must be between 1 and 65535, got {port}")
+    return port
+
+
 def _parse_nas(raw: dict[str, Any]) -> NasConfig:
     host = validate_ssh_host(str(raw.get("host", "")).strip())
     user = validate_ssh_user(str(raw.get("user", "")).strip())
     remote_path = validate_remote_posix_path(str(raw.get("remote_path", "")).strip())
-    port = int(raw.get("port", 22))
-    if not 1 <= port <= 65535:
-        raise ConfigError(f"nas.port must be between 1 and 65535, got {port}")
+    port = _check_port(int(raw.get("port", 22)))
     return NasConfig(
         host=host,
         user=user,
@@ -113,6 +121,20 @@ def _parse_nas(raw: dict[str, Any]) -> NasConfig:
     )
 
 
+def _check_immich_url(url: str) -> str:
+    if not url.startswith(("https://", "http://")):
+        raise ConfigError("immich.url must start with https:// or http:// in immich_api mode")
+    return url
+
+
+def _check_external_root(external_root: str) -> str:
+    if not external_root.startswith("/"):
+        raise ConfigError(
+            "immich.external_root must be an absolute container path in immich_api mode"
+        )
+    return external_root
+
+
 def _parse_immich(raw: dict[str, Any]) -> ImmichConfig:
     mode = str(raw.get("mode", "immich_api")).strip()
     if mode not in VALID_IMMICH_MODES:
@@ -122,12 +144,8 @@ def _parse_immich(raw: dict[str, Any]) -> ImmichConfig:
     queue_raw = raw.get("queue_path")
     queue_path = _expand_path(queue_raw, "immich.queue_path") if queue_raw else None
     if mode == "immich_api":
-        if not url.startswith(("https://", "http://")):
-            raise ConfigError("immich.url must start with https:// or http:// in immich_api mode")
-        if not external_root.startswith("/"):
-            raise ConfigError(
-                "immich.external_root must be an absolute container path in immich_api mode"
-            )
+        _check_immich_url(url)
+        _check_external_root(external_root)
     if mode == "jsonl_queue" and queue_path is None:
         raise ConfigError("immich.queue_path is required in jsonl_queue mode")
     return ImmichConfig(
@@ -208,18 +226,21 @@ def _paths_overlap(a: Path, b: Path) -> bool:
     return fa == fb or fa.is_relative_to(fb) or fb.is_relative_to(fa)
 
 
+def _check_spool_library_disjoint(spool_dir: Path, library_path: Path) -> None:
+    if _paths_overlap(spool_dir, library_path):
+        raise ConfigError(
+            "spool.dir must not overlap photos.library_path so Photos library files "
+            "are never transferred or pruned as spool files"
+        )
+
+
 def _build_config(raw: dict[str, Any], cfg_path: Path) -> AppConfig:
     state_dir = _expand_path(raw.get("state_dir", str(DEFAULT_STATE_DIR)), "state_dir")
     secrets_raw = raw.get("secrets_file", str(DEFAULT_SECRETS_PATH))
     secrets_file = _expand_lexical_file(secrets_raw, "secrets_file") if secrets_raw else None
     spool = _parse_spool(_as_dict(raw, "spool"), state_dir)
     photos = _parse_photos(_as_dict(raw, "photos"))
-    lib = photos.library_path
-    if _paths_overlap(spool.dir, lib):
-        raise ConfigError(
-            "spool.dir must not overlap photos.library_path so Photos library files "
-            "are never transferred or pruned as spool files"
-        )
+    _check_spool_library_disjoint(spool.dir, photos.library_path)
     return AppConfig(
         state_dir=state_dir,
         spool=spool,
@@ -278,3 +299,129 @@ photos:
   snapshot_max_age_hours: 20
   writeback_enabled: true
 """
+
+
+# --------------------------------------------------------------------------- setup helpers
+
+_CONFIG_HEADER = """# CloudAlbumSync configuration (written by 'cas setup', mode 0600)
+# Never store API keys here — use CLOUDALBUMSYNC_IMMICH_API_KEY,
+# ~/.config/cloudalbumsync/secrets.env (mode 0600), or macOS Keychain.
+
+"""
+
+
+def starter_settings() -> dict[str, Any]:
+    """Return the starter configuration as a fresh nested settings mapping."""
+    data = yaml.safe_load(render_default_config())
+    if not isinstance(data, dict):  # pragma: no cover - static template
+        raise ConfigError("Starter configuration template is not a mapping")
+    return data
+
+
+def is_placeholder_host(host: str) -> bool:
+    """Return True for documentation placeholder hosts (``*.example.invalid``)."""
+    return host.strip().rstrip(".").lower().endswith(PLACEHOLDER_HOST_SUFFIX)
+
+
+def check_not_placeholder_host(host: str, label: str) -> str:
+    """Reject placeholder hosts copied from the starter template."""
+    if is_placeholder_host(host):
+        raise ConfigError(
+            f"{label} still uses a placeholder host ending in {PLACEHOLDER_HOST_SUFFIX}; "
+            "enter your real host name or SSH alias"
+        )
+    return host
+
+
+def _url_host(url: str) -> str:
+    try:
+        return urllib.parse.urlsplit(url).hostname or ""
+    except ValueError as exc:
+        raise ConfigError(f"immich.url is not a valid URL: {exc}") from exc
+
+
+def _section(settings: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    val = settings.get(name, {})
+    return val if isinstance(val, Mapping) else {}
+
+
+def _field_path(raw: str, label: str) -> str:
+    _expand_path(raw, label)
+    return raw.strip()
+
+
+def _field_spool_dir(raw: str, settings: Mapping[str, Any]) -> str:
+    state_dir = _expand_path(settings.get("state_dir", str(DEFAULT_STATE_DIR)), "state_dir")
+    spool = _parse_spool({"dir": raw}, state_dir)
+    library = _section(settings, "photos").get("library_path", str(DEFAULT_PHOTOS_LIBRARY))
+    _check_spool_library_disjoint(spool.dir, _expand_path(library, "photos.library_path"))
+    return raw.strip()
+
+
+def _field_port(raw: str, settings: Mapping[str, Any]) -> int:
+    try:
+        port = int(raw.strip())
+    except ValueError as exc:
+        raise ConfigError("nas.port must be a whole number between 1 and 65535") from exc
+    return _check_port(port)
+
+
+def _field_host(raw: str, settings: Mapping[str, Any]) -> str:
+    return check_not_placeholder_host(validate_ssh_host(raw.strip()), "nas.host")
+
+
+def _field_url(raw: str, settings: Mapping[str, Any]) -> str:
+    url = _check_immich_url(raw.strip().rstrip("/"))
+    check_not_placeholder_host(_url_host(url), "immich.url")
+    return url
+
+
+_FieldValidator = Callable[[str, Mapping[str, Any]], Any]
+_SETUP_FIELDS: dict[str, _FieldValidator] = {
+    "photos.library_path": lambda v, s: _field_path(v, "photos.library_path"),
+    "state_dir": lambda v, s: _field_path(v, "state_dir"),
+    "spool.dir": _field_spool_dir,
+    "nas.host": _field_host,
+    "nas.user": lambda v, s: validate_ssh_user(v.strip()),
+    "nas.port": _field_port,
+    "nas.remote_path": lambda v, s: validate_remote_posix_path(v.strip()),
+    "immich.url": _field_url,
+    "immich.external_root": lambda v, s: _check_external_root(v.strip()),
+}
+SETUP_FIELD_KEYS: tuple[str, ...] = tuple(_SETUP_FIELDS)
+
+
+def validate_setup_field(key: str, raw: str, settings: Mapping[str, Any]) -> Any:
+    """Validate one ``cas setup`` answer with the same rules ``load_config`` applies.
+
+    ``settings`` supplies earlier answers (e.g. ``state_dir`` for the spool overlap check).
+    Returns the normalized value to store; raises ``CloudAlbumSyncError`` on invalid input.
+    """
+    validator = _SETUP_FIELDS.get(key)
+    if validator is None:
+        raise ConfigError(f"Unknown setup field: {key!r}")
+    return validator(str(raw), settings)
+
+
+def validate_settings(settings: Mapping[str, Any], cfg_path: Path) -> AppConfig:
+    """Validate a full settings mapping exactly as ``load_config`` would, plus placeholders."""
+    raw = copy.deepcopy(dict(settings))
+    try:
+        cfg = _build_config(raw, cfg_path)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ConfigError(f"Invalid value in settings: {exc}") from exc
+    check_not_placeholder_host(cfg.nas.host, "nas.host")
+    if cfg.immich.mode == "immich_api":
+        check_not_placeholder_host(_url_host(cfg.immich.url), "immich.url")
+    return cfg
+
+
+def render_config(settings: Mapping[str, Any]) -> str:
+    """Render a settings mapping as YAML via ``yaml.safe_dump`` with a safety header."""
+    body = yaml.safe_dump(
+        copy.deepcopy(dict(settings)),
+        sort_keys=False,
+        default_flow_style=False,
+        allow_unicode=True,
+    )
+    return _CONFIG_HEADER + body

@@ -42,6 +42,7 @@ from .photos_jxa import (
 from .reconciler import reconcile_operations
 from .remote_probe import probe_remote
 from .sanitizers import redact_sensitive_text, terminal_safe_text
+from .setup_wizard import run_setup
 from .spool import run_spool_export
 from .sync_db import SyncStateStore, load_current_signatures
 from .transfer import run_transfer
@@ -59,6 +60,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     init_p = sub.add_parser("init", help="Write starter config YAML (mode 0600).")
     init_p.add_argument("--output", type=Path, default=DEFAULT_CONFIG_PATH)
+
+    setup_p = sub.add_parser(
+        "setup",
+        help="Ask for each setting and write config.yaml and the secrets file (mode 0600).",
+    )
+    setup_p.add_argument(
+        "--answers",
+        type=Path,
+        default=None,
+        help="YAML answers file for unattended setup (the API key is never read from it).",
+    )
 
     for name, help_text in (
         ("sync", "Run Phase 1 spool -> Phase 2 transfer -> Phase 3 bridge."),
@@ -375,6 +387,8 @@ def main(argv: list[str] | None = None) -> int:
                 pinned.write_atomic(target.name, render_default_config(), mode=0o600)
             print(f"Initialized starter config at {target} (mode 0600)")
             return 0
+        if args.command == "setup":
+            return run_setup(args.config, answers_path=args.answers)
         if args.command == "status":
             _handle_status(args)
             return 0
