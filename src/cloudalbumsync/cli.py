@@ -40,7 +40,7 @@ from .launchd import (
 )
 from .ledger import ProvenanceLedger
 from .lock import RunLock
-from .models import AppConfig, BridgeRunResult
+from .models import AppConfig, BridgeRunResult, SpoolRunResult, TransferRunResult
 from .notify import send_notification
 from .pause import DEFAULT_PAUSE_HOURS, clear_pause, save_pause
 from .photos_jxa import (
@@ -51,6 +51,7 @@ from .photos_jxa import (
 )
 from .reconciler import reconcile_operations
 from .remote_probe import probe_remote
+from .run_gate import RunGate, evaluate_run_gate
 from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .setup_wizard import run_setup
 from .spool import run_spool_export
@@ -58,6 +59,7 @@ from .sync_db import SyncStateStore, load_current_signatures
 from .tcc_identity import BaselineStatus, check_identity, load_baseline, record_baseline
 from .transfer import run_transfer
 
+_PAUSABLE_COMMANDS = ("sync", "export", "flush")
 _PROBE_HELP = (
     "Also run a read-only SSH probe of the NAS "
     "(reachability, marker, free space, sample of archived files)."
@@ -95,6 +97,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--dry-run", action="store_true")
+        if name in _PAUSABLE_COMMANDS:
+            p.add_argument(
+                "--ignore-pause",
+                action="store_true",
+                help="Run even while `cas pause` is active; the saved pause is kept.",
+            )
 
     pause_p = sub.add_parser("pause", help="Save a pause (4 hours unless told otherwise).")
     length = pause_p.add_mutually_exclusive_group()
@@ -486,6 +494,20 @@ def _handle_resume(args: argparse.Namespace) -> None:
     print("Resumed: no pause is active.")
 
 
+def _pause_applies(args: argparse.Namespace) -> bool:
+    return args.command in _PAUSABLE_COMMANDS and not (args.dry_run or args.ignore_pause)
+
+
+def _print_held_run(command: str, gate: RunGate) -> None:
+    """Report a held run in the same JSON shape as the first phase it would have run."""
+    if command == "flush":
+        transfer = TransferRunResult(status=gate.status, detail=gate.detail)
+        payload = {"transfer": transfer.to_dict()}
+    else:
+        payload = {"spool": SpoolRunResult(status=gate.status, detail=gate.detail).to_dict()}
+    print(json.dumps(payload, indent=2, sort_keys=True))
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `cloudalbumsync` and `cas`."""
     parser = _build_parser()
@@ -520,6 +542,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         cfg = load_config(args.config)
+
+        def check_gate() -> RunGate:
+            return evaluate_run_gate(cfg.state_dir, now_ts=time.time())
+
+        pause_applies = _pause_applies(args)
+        if pause_applies and (held := check_gate()).mode == "pause":
+            _print_held_run(args.command, held)
+            return 0
         store = SyncStateStore(cfg.state_dir)
         with RunLock(cfg.state_dir, command=args.command) as lock:
             if args.command in ("sync", "export"):
@@ -527,9 +557,16 @@ def main(argv: list[str] | None = None) -> int:
                 meta = verify_photos_library_schema(cfg.photos.library_path)
                 if not args.dry_run:
                     refresh_photos_snapshot(cfg, force=True)  # live signatures for skip list
-                spool_res = run_spool_export(cfg, store, dry_run=args.dry_run)
+                spool_res = run_spool_export(
+                    cfg,
+                    store,
+                    dry_run=args.dry_run,
+                    gate=check_gate if pause_applies else None,
+                )
                 print(json.dumps({"spool": spool_res.to_dict()}, indent=2, sort_keys=True))
                 lock.heartbeat()
+                if spool_res.status == "paused_user":
+                    return 0  # the user asked for this: no transfer and no notification
                 if not args.dry_run and spool_res.quarantined_uuids:
                     send_notification(
                         "CloudAlbumSync",
