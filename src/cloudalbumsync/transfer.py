@@ -30,7 +30,13 @@ from .exceptions import (
     TransferError,
     UnsafePathError,
 )
-from .models import AppConfig, FileStatStamp, SyncedAssetRecord, TransferRunResult
+from .models import (
+    AppConfig,
+    FileStatStamp,
+    RemoteMarker,
+    SyncedAssetRecord,
+    TransferRunResult,
+)
 from .sync_db import (
     SyncStateStore,
     is_valid_uuid,
@@ -134,6 +140,51 @@ def capture_spool_manifest(spool_dir: Path) -> dict[str, FileStatStamp]:
     return manifest
 
 
+def remote_marker_path(remote_dir: str) -> str:
+    """Return the validated `.cas-library.json` path inside a validated remote directory."""
+    return validate_remote_posix_path(f"{remote_dir.rstrip('/')}/{MARKER_FILENAME}")
+
+
+def parse_remote_marker(res: subprocess.CompletedProcess[str]) -> RemoteMarker:
+    """Classify a remote `cat <marker>` result without side effects."""
+    if res.returncode == 0 and (res.stdout or "").strip():
+        try:
+            payload = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            return RemoteMarker(state="corrupt", detail=str(exc))
+        remote_uuid = payload.get("library_uuid") if isinstance(payload, dict) else None
+        if not isinstance(remote_uuid, str) or not remote_uuid.strip():
+            return RemoteMarker(state="unidentified")
+        return RemoteMarker(state="present", library_uuid=remote_uuid)
+
+    stderr = (res.stderr or "").strip()
+    if (res.returncode != 0 and stderr and "no such file" not in stderr.lower()) or (
+        res.returncode not in (0, 1)
+    ):
+        return RemoteMarker(state="unreadable", returncode=res.returncode)
+    return RemoteMarker(state="missing", returncode=res.returncode)
+
+
+def read_remote_library_marker(
+    config: AppConfig,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout: float = 20,
+) -> RemoteMarker:
+    """Read (never create) the remote library marker over hardened SSH."""
+    remote_dir = validate_remote_posix_path(config.nas.remote_path)
+    cat_cmd = build_ssh_cmd(config, ["cat", remote_marker_path(remote_dir)])
+    res = runner(
+        cat_cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    return parse_remote_marker(res)
+
+
 def verify_remote_library_marker(
     config: AppConfig,
     library_uuid: str,
@@ -143,7 +194,7 @@ def verify_remote_library_marker(
 ) -> None:
     """Confirm the remote NAS destination belongs to this Photos library UUID."""
     remote_dir = validate_remote_posix_path(config.nas.remote_path)
-    marker_path = validate_remote_posix_path(f"{remote_dir.rstrip('/')}/{MARKER_FILENAME}")
+    marker_path = remote_marker_path(remote_dir)
     check_cmd = build_ssh_cmd(config, ["test", "-d", remote_dir])
     res = runner(
         check_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False
@@ -151,38 +202,25 @@ def verify_remote_library_marker(
     if res.returncode != 0:
         raise TransferError(f"Remote NAS path unavailable or SSH failed: {remote_dir}")
 
-    cat_cmd = build_ssh_cmd(config, ["cat", marker_path])
-    cat_res = runner(
-        cat_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=False
-    )
-    if cat_res.returncode == 0 and cat_res.stdout.strip():
-        try:
-            payload = json.loads(cat_res.stdout)
-        except json.JSONDecodeError as exc:
+    marker = read_remote_library_marker(config, runner=runner)
+    if marker.state == "present":
+        if marker.library_uuid != library_uuid:
             raise RemoteLibraryMismatchError(
-                f"Corrupt remote marker {MARKER_FILENAME}: {exc}"
-            ) from exc
-        remote_uuid = payload.get("library_uuid") if isinstance(payload, dict) else None
-        if not isinstance(remote_uuid, str) or not remote_uuid.strip():
-            raise RemoteLibraryMismatchError(
-                f"Remote marker {MARKER_FILENAME} does not identify a library."
-            )
-        if remote_uuid != library_uuid:
-            raise RemoteLibraryMismatchError(
-                f"Remote NAS directory belongs to library {remote_uuid}, not {library_uuid}. "
-                "Configure a dedicated remote_path per macOS Photos library."
+                f"Remote NAS directory belongs to library {marker.library_uuid}, "
+                f"not {library_uuid}. Configure a dedicated remote_path per macOS Photos library."
             )
         return
-
-    stderr = (cat_res.stderr or "").strip()
-    if cat_res.returncode != 0 and stderr and "no such file" not in stderr.lower():
-        raise TransferError(
-            f"Cannot read remote marker {MARKER_FILENAME} (exit={cat_res.returncode}); "
-            "refusing to overwrite it"
+    if marker.state == "corrupt":
+        raise RemoteLibraryMismatchError(
+            f"Corrupt remote marker {MARKER_FILENAME}: {marker.detail}"
         )
-    if cat_res.returncode not in (0, 1):
+    if marker.state == "unidentified":
+        raise RemoteLibraryMismatchError(
+            f"Remote marker {MARKER_FILENAME} does not identify a library."
+        )
+    if marker.state == "unreadable":
         raise TransferError(
-            f"Cannot read remote marker {MARKER_FILENAME} (exit={cat_res.returncode}); "
+            f"Cannot read remote marker {MARKER_FILENAME} (exit={marker.returncode}); "
             "refusing to overwrite it"
         )
 

@@ -49,6 +49,10 @@ class RemoteLibraryMismatchError(TransferError):
     """Remote destination marker belongs to a different Photos library UUID."""
 
 
+class RemoteCommandNotAllowedError(UnsafePathError):
+    """A remote probe command is not on the fixed read-only program allow-list."""
+
+
 class ImmichApiError(CloudAlbumSyncError):
     """An Immich REST API call failed."""
 
