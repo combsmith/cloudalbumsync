@@ -146,11 +146,15 @@ class ImmichRequestStats:
 def _parse_retry_after(raw: str | None) -> float | None:
     """Return the seconds asked for by `Retry-After` (delta or HTTP date), or None if unusable."""
     value = (raw or "").strip()
+    if not value:
+        return None
     if value.isascii() and value.isdigit():
         return float(value)
     try:
         when = parsedate_to_datetime(value)
     except (TypeError, ValueError, OverflowError):
+        return None
+    if when is None:
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)

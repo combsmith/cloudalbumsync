@@ -279,3 +279,15 @@ def test_metrics_are_zero_when_writeback_is_off_and_by_default(tmp_path: Path) -
     off = replace(cfg, photos=replace(cfg.photos, writeback_enabled=False))
     for result in (_run_bridge_phase(off), BridgeRunResult(status="ok")):
         assert [result.to_dict()[name] for name in METRICS] == [0, 0, 0.0]
+
+
+def test_parse_retry_after_rejects_empty_and_none() -> None:
+    from unittest.mock import patch
+
+    from cloudalbumsync.immich import _parse_retry_after
+
+    assert _parse_retry_after(None) is None
+    assert _parse_retry_after("") is None
+    assert _parse_retry_after("   ") is None
+    with patch("cloudalbumsync.immich.parsedate_to_datetime", return_value=None):
+        assert _parse_retry_after("not-a-date") is None
