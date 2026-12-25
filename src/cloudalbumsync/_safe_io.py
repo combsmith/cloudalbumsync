@@ -255,9 +255,15 @@ class PinnedDir:
             raise
         return fd
 
-    def read_text(self, name: str, *, encoding: str = "utf-8") -> str:
+    def read_text(self, name: str, *, encoding: str = "utf-8", max_bytes: int | None = None) -> str:
+        """Read a whole file; with `max_bytes`, raise `ValueError` if it is larger."""
         with self.open_text(name, encoding=encoding) as handle:
-            return handle.read()
+            if max_bytes is None:
+                return handle.read()
+            text = handle.read(max_bytes + 1)
+        if len(text.encode(encoding)) > max_bytes:
+            raise ValueError(f"file is too large (> {max_bytes} bytes)")
+        return text
 
     def write_atomic(
         self,
