@@ -22,6 +22,8 @@ _API_KEY_RE = re.compile(
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 # A Homebrew `/python@3.12/` path segment is a formula name, not `user@host`; doctor must show it.
+# The negative lookahead excludes Homebrew formula paths like /opt/homebrew/Cellar/python@3.X/
+# while allowing redaction of actual user@host patterns like user@nas-host or python@nas-host.
 _USER_HOST_RE = re.compile(
     r"(?<![A-Za-z0-9._-])(?!(?<=/)python[a-z0-9-]*@\d+(?:\.\d+)*(?=/|$))[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\b"
 )

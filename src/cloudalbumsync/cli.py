@@ -332,7 +332,7 @@ def _handle_doctor(args: argparse.Namespace) -> None:
     identity = check_identity(cfg.state_dir)
     report = run_doctor(cfg, redact=args.redact, probe_remote=args.probe_remote, identity=identity)
     print(json.dumps(report, indent=2, sort_keys=True))
-    if identity.current is None or _has_error_check(report["checks"]):
+    if identity.current is None or _has_error_check(report.get("checks", {})):
         return
     if load_baseline(cfg.state_dir).status is not BaselineStatus.MISSING:
         return
