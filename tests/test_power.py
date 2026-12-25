@@ -74,6 +74,19 @@ def test_power_source_from_sample(fixture: str, expected: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("  Now drawing from 'AC Power'\n", "ac"),
+        ("\n\n  Now drawing from 'Battery Power'\n -InternalBattery-0", "battery"),
+    ],
+)
+def test_power_source_ignores_leading_whitespace_and_blank_lines(
+    output: str, expected: str
+) -> None:
+    assert parse_power_source(output) == expected
+
+
+@pytest.mark.parametrize(
     "output", ["", "\n", "AC Power", "Now drawing from ''", "Now drawing from 'ac power'"]
 )
 def test_power_source_is_unknown_for_other_text(output: str) -> None:

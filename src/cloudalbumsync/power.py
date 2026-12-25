@@ -32,7 +32,8 @@ class PowerState:
 
 def parse_power_source(output: str) -> PowerSource:
     """Read the quoted source name from the first line of `pmset -g batt` output."""
-    match = _SOURCE_RE.match(output)
+    first = next((ln.strip() for ln in output.splitlines() if ln.strip()), "")
+    match = _SOURCE_RE.match(first)
     return _SOURCES.get(match.group(1), "unknown") if match else "unknown"
 
 
