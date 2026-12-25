@@ -2,16 +2,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shlex
 import sqlite3
 import subprocess
 import time
-from pathlib import Path
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from cloudalbumsync.exceptions import RemoteLibraryMismatchError, SkipListAbortError
+from cloudalbumsync.exceptions import (
+    RemoteLibraryMismatchError,
+    SkipListAbortError,
+    TransferError,
+)
 from cloudalbumsync.models import (
     AppConfig,
     FileExpectation,
@@ -32,6 +38,7 @@ from cloudalbumsync.sync_db import (
     save_export_signatures,
 )
 from cloudalbumsync.transfer import (
+    MARKER_FILENAME,
     build_file_expectations,
     build_rsync_cmd,
     capture_spool_manifest,
@@ -122,7 +129,7 @@ def test_skip_list_abort_leaves_spool_untouched(tmp_path: Path) -> None:
         ),
         pytest.raises(SkipListAbortError, match="zero rows"),
     ):
-        run_transfer(cfg, store, library_uuid=LIB_UUID, runner=_healthy_nas)
+        run_transfer(cfg, store, library_uuid=LIB_UUID, runner=FakeNas())
     assert media.exists()
 
 
@@ -166,7 +173,7 @@ def test_transfer_updates_dynamic_skip_list_and_prunes_then_backs_up_db(tmp_path
         pre_manifest={},
         pre_signatures={U1: (100.0, sig)},
     )
-    ok_runner = _healthy_nas
+    ok_runner = FakeNas()
     with patch(
         "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
     ):
@@ -213,7 +220,7 @@ def test_transfer_binds_export_time_signature_and_counts_mid_rsync_change(tmp_pa
         ),
         encoding="utf-8",
     )
-    ok_runner = _healthy_nas
+    ok_runner = FakeNas()
     with patch(
         "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
     ):
@@ -245,7 +252,7 @@ def test_transfer_binds_export_time_signature_and_counts_mid_rsync_change(tmp_pa
     def mutate_during_rsync(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         if cmd[0].endswith("rsync"):
             media.write_bytes(b"mutated-mid-transfer")
-        return _healthy_nas(cmd)
+        return ok_runner(cmd, **_kw)
 
     with patch(
         "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
@@ -298,13 +305,21 @@ def test_verify_remote_library_marker_rejects_other_library(tmp_path: Path) -> N
         side_effect=[
             subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
             subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
+            # readlink (physical path), two parent markers (missing), then the subfolder listing.
+            subprocess.CompletedProcess(
+                args=[], returncode=0, stdout="/volume1/photos/cas\n", stderr=""
+            ),
+            subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
+            subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr=""),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
         ]
     )
     with patch(
         "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
     ):
         verify_remote_library_marker(cfg, LIB_UUID, dry_run=True, runner=dry_runner)
-    assert dry_runner.call_count == 2
+    assert dry_runner.call_count == 6
+    assert not any("tee" in call.args[0][-1] for call in dry_runner.call_args_list)
 
 
 def test_maybe_backup_export_db_defers_on_low_disk(tmp_path: Path) -> None:
@@ -316,10 +331,15 @@ def test_maybe_backup_export_db_defers_on_low_disk(tmp_path: Path) -> None:
 # --- file_expectations (issue #32) -------------------------------------------------------------
 
 U2 = "22222222-2222-4222-8222-222222222222"
+OWN_DIR = "/volume1/photos/cas"
 
 
-def _ok_runner() -> MagicMock:
-    return MagicMock(side_effect=_healthy_nas)
+def _marker(library_uuid: str) -> str:
+    return json.dumps({"library_uuid": library_uuid, "created_at": 1.0})
+
+
+def _ok_runner() -> FakeNas:
+    return FakeNas({OWN_DIR: _marker(LIB_UUID)})
 
 
 def _run(cfg: AppConfig, store: SyncStateStore, **kwargs: Any) -> TransferRunResult:
@@ -415,10 +435,12 @@ def test_no_expectations_for_changed_or_incomplete_assets(tmp_path: Path) -> Non
         ],
     )
 
+    nas = FakeNas({OWN_DIR: _marker(LIB_UUID)})
+
     def mutate_during_rsync(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         if cmd[0].endswith("rsync"):
             files["2026/a_11111111.heic.xmp"].write_bytes(b"edited-mid-transfer")
-        return _healthy_nas(cmd)
+        return nas(cmd, **_kw)
 
     res = _run(cfg, store, runner=mutate_during_rsync)
     assert res.files_pruned == 0
@@ -621,3 +643,323 @@ def test_build_file_expectations_deduplicates_relpath_upstream(tmp_path: Path) -
     assert len(out) == 1
     assert out[0].relpath == "shared_11111111.heic"
     assert out[0].uuid == U2
+
+
+# --- nested library folders ---------------------------------------------------------------
+
+OTHER_UUID = "99999999-8888-4777-8666-555555555555"
+TRUSTED = "cloudalbumsync.transfer.resolve_trusted_binary"
+
+
+def _proc(rc: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=rc, stdout=out, stderr=err)
+
+
+class FakeNas:
+    """Small remote tree answering the `test`, `cat`, `find`, `tee`, and rsync calls of a run.
+
+    `markers` maps a folder to the text of its `.cas-library.json`. `overrides` maps a remote
+    program, or a `cat` target folder, to a canned result or exception.
+    """
+
+    def __init__(
+        self,
+        markers: dict[str, str] | None = None,
+        *,
+        case_insensitive: bool = False,
+        overrides: dict[str, subprocess.CompletedProcess[str] | Exception] | None = None,
+    ) -> None:
+        self.case_insensitive = case_insensitive
+        self.markers = {self._key(d): text for d, text in (markers or {}).items()}
+        self.overrides = overrides or {}
+        self.commands: list[list[str]] = []
+
+    def _key(self, folder: str) -> str:
+        return folder.casefold() if self.case_insensitive else folder
+
+    @property
+    def programs(self) -> list[str]:
+        return [cmd[0] for cmd in self.commands]
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        argv = ["rsync"] if cmd[0].endswith("rsync") else shlex.split(cmd[-1])
+        self.commands.append(argv)
+        folder = str(PurePosixPath(argv[-1]).parent)
+        canned = self.overrides.get(argv[0]) or (
+            self.overrides.get(folder) if argv[0] == "cat" else None
+        )
+        if isinstance(canned, Exception):
+            raise canned
+        if canned is not None:
+            return canned
+        if argv[0] == "cat":
+            text = self.markers.get(self._key(folder))
+            return (
+                _proc(1, err="cat: No such file or directory") if text is None else _proc(0, text)
+            )
+        if argv[0] == "find":
+            return _proc(0, self._find(argv))
+        if argv[0] == "tee":
+            self.markers[self._key(folder)] = kwargs["input"]
+        return _proc()
+
+    def _find(self, argv: list[str]) -> str:
+        assert argv[-6:] == ["-mindepth", "2", "-maxdepth", "2", "-name", MARKER_FILENAME]
+        root = argv[-7]
+        hits = [d for d in self.markers if str(PurePosixPath(d).parent) == self._key(root)]
+        return "".join(f"{root}/{PurePosixPath(d).name}/{MARKER_FILENAME}\n" for d in hits)
+
+
+def _run_on(
+    nas: FakeNas, root: Path, *, remote_path: str = OWN_DIR, dry_run: bool = False
+) -> TransferRunResult:
+    """Run a transfer with one unaccounted photo in the spool, so only rsync can copy it."""
+    cfg = _cfg(root.resolve())
+    cfg = replace(cfg, nas=replace(cfg.nas, remote_path=remote_path))
+    (cfg.spool.dir / "a.heic").write_bytes(b"photo")
+    _create_export_db(cfg.state_dir / "export.db", [(U1, "not-in-spool.heic", "{}")])
+    with patch(TRUSTED, side_effect=lambda n: f"/usr/bin/{n}"):
+        return run_transfer(
+            cfg,
+            SyncStateStore(cfg.state_dir),
+            library_uuid=LIB_UUID,
+            dry_run=dry_run,
+            runner=nas,
+            sleeper=lambda _: None,
+        )
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    ("remote_path", "other_dir", "case_insensitive", "conflict_dir"),
+    [
+        pytest.param("/volume1/photos/b", "/volume1/photos", False, "/volume1/photos", id="parent"),
+        pytest.param("/volume1/a/b/c", "/volume1", False, "/volume1", id="three-levels-up"),
+        pytest.param("/volume1/photos", "/volume1/photos/b", False, "/volume1/photos/b", id="sub"),
+        pytest.param(
+            "/volume1/photos/b/", "/volume1/photos", False, "/volume1/photos", id="slash-parent"
+        ),
+        pytest.param(
+            "/volume1/photos/", "/volume1/photos/b", False, "/volume1/photos/b", id="slash-sub"
+        ),
+        pytest.param("/volume1/photos/a", "/volume1/photos/b", False, None, id="siblings"),
+        pytest.param("/volume1/photos", "/volume1/photos-b", False, None, id="shared-prefix"),
+        pytest.param(
+            "/volume1/Photos/b", "/volume1/photos", True, "/volume1/Photos", id="nocase-parent"
+        ),
+        pytest.param(
+            "/volume1/Photos", "/volume1/photos/b", True, "/volume1/Photos/b", id="nocase-sub"
+        ),
+        pytest.param("/volume1/Photos/b", "/volume1/photos", False, None, id="case-sensitive"),
+    ],
+)
+def test_nested_library_folders_are_refused(
+    tmp_path: Path,
+    remote_path: str,
+    other_dir: str,
+    case_insensitive: bool,
+    conflict_dir: str | None,
+    dry_run: bool,
+) -> None:
+    nas = FakeNas({other_dir: _marker(OTHER_UUID)}, case_insensitive=case_insensitive)
+    before = dict(nas.markers)
+    if conflict_dir is None:
+        res = _run_on(nas, tmp_path, remote_path=remote_path, dry_run=dry_run)
+        assert res.status == ("dry_run" if dry_run else "ok")
+        assert res.warnings == ()
+        assert ("rsync" in nas.programs) is not dry_run
+    else:
+        with pytest.raises(RemoteLibraryMismatchError) as err:
+            _run_on(nas, tmp_path, remote_path=remote_path, dry_run=dry_run)
+        assert f"'{conflict_dir}'" in str(err.value)
+        assert "<remote_root>/<name>" in str(err.value)
+        assert "rsync" not in nas.programs
+    if dry_run or conflict_dir is not None:
+        assert set(nas.programs) <= {"test", "cat", "find", "readlink"}
+        assert nas.markers == before
+
+
+def test_nested_check_also_stops_an_already_initialized_library(tmp_path: Path) -> None:
+    nas = FakeNas({OWN_DIR: _marker(LIB_UUID), "/volume1/photos": _marker(OTHER_UUID)})
+    with pytest.raises(RemoteLibraryMismatchError, match="'/volume1/photos'"):
+        _run_on(nas, tmp_path)
+    assert "rsync" not in nas.programs
+
+
+def test_same_library_markers_in_parent_and_subfolder_are_allowed(tmp_path: Path) -> None:
+    same = _marker(LIB_UUID)
+    nas = FakeNas({"/volume1": same, f"{OWN_DIR}/old": same})
+    assert _run_on(nas, tmp_path).status == "ok"
+    # `/` is never inspected, and the listing is a single command.
+    assert ["cat", f"/{MARKER_FILENAME}"] not in nas.commands
+    assert nas.programs.count("find") == 1
+
+
+@pytest.mark.parametrize("folder", ["/volume1", f"{OWN_DIR}/b"])
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (_proc(0, "{bad"), "corrupt"),
+        (_proc(0, "{}"), "does not identify a library"),
+        (_proc(0, ""), "corrupt"),
+        (_proc(1, err="cat: Permission denied"), "cannot be read"),
+    ],
+)
+def test_untrustworthy_nested_marker_is_refused(
+    tmp_path: Path, folder: str, answer: subprocess.CompletedProcess[str], reason: str
+) -> None:
+    nas = FakeNas({folder: "present"}, overrides={folder: answer})
+    with pytest.raises(RemoteLibraryMismatchError, match=reason) as err:
+        _run_on(nas, tmp_path)
+    assert f"'{folder}'" in str(err.value)
+    assert not {"rsync", "tee"} & set(nas.programs)
+
+
+@pytest.mark.parametrize("folder", ["/volume1", f"{OWN_DIR}/b"])
+@pytest.mark.parametrize(
+    "answer", [_proc(255, err="Connection reset"), subprocess.TimeoutExpired("ssh", 20)]
+)
+def test_lost_connection_while_reading_nested_marker_is_a_transfer_error(
+    tmp_path: Path, folder: str, answer: subprocess.CompletedProcess[str] | Exception
+) -> None:
+    nas = FakeNas({folder: _marker(LIB_UUID)}, overrides={folder: answer})
+    with pytest.raises(TransferError, match="connection") as err:
+        _run_on(nas, tmp_path)
+    assert not isinstance(err.value, RemoteLibraryMismatchError)
+    assert not {"rsync", "tee"} & set(nas.programs)
+
+
+LISTED = f"{OWN_DIR}/b/{MARKER_FILENAME}\n"
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        _proc(1, err="find: Permission denied"),
+        _proc(255, err="Connection reset"),
+        subprocess.TimeoutExpired("ssh", 20),
+        subprocess.TimeoutExpired("ssh", 20, output=LISTED.encode()),
+        _proc(1, out=LISTED),
+    ],
+)
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_incomplete_subfolder_listing_is_only_a_warning(
+    tmp_path: Path, listing: subprocess.CompletedProcess[str] | Exception, dry_run: bool
+) -> None:
+    nas = FakeNas({f"{OWN_DIR}/b": _marker(LIB_UUID)}, overrides={"find": listing})
+    res = _run_on(nas, tmp_path, dry_run=dry_run)
+    assert res.status == ("dry_run" if dry_run else "ok")
+    assert len(res.warnings) == 1
+    assert "subfolders" in res.warnings[0]
+    assert res.to_dict()["warnings"]
+
+
+def test_empty_spool_result_keeps_the_listing_warning(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    nas = FakeNas(overrides={"find": _proc(1)})
+    with patch(TRUSTED, side_effect=lambda n: f"/usr/bin/{n}"):
+        res = run_transfer(cfg, SyncStateStore(cfg.state_dir), library_uuid=LIB_UUID, runner=nas)
+    assert res.status == "empty_spool"
+    assert len(res.warnings) == 1
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        _proc(1, out=LISTED),
+        subprocess.TimeoutExpired("ssh", 20, output=LISTED.encode()),
+        subprocess.TimeoutExpired("ssh", 20, output=LISTED),
+    ],
+)
+def test_conflict_shown_by_an_incomplete_listing_is_refused(
+    tmp_path: Path, listing: subprocess.CompletedProcess[str] | Exception
+) -> None:
+    nas = FakeNas({f"{OWN_DIR}/b": _marker(OTHER_UUID)}, overrides={"find": listing})
+    with pytest.raises(RemoteLibraryMismatchError, match=f"'{OWN_DIR}/b'"):
+        _run_on(nas, tmp_path)
+
+
+@pytest.mark.parametrize("folder", [f"{OWN_DIR}/b c", f"{OWN_DIR}/\x1b[31mb", "/etc/b"])
+def test_listed_marker_with_unsafe_path_is_refused_without_reading_it(
+    tmp_path: Path, folder: str
+) -> None:
+    nas = FakeNas(overrides={"find": _proc(0, f"login banner\n{folder}/{MARKER_FILENAME}\n")})
+    with pytest.raises(RemoteLibraryMismatchError) as err:
+        _run_on(nas, tmp_path)
+    assert repr(folder) in str(err.value)
+    assert "\x1b" not in str(err.value)
+    assert ["cat", f"{folder}/{MARKER_FILENAME}"] not in nas.commands
+
+
+def test_symlinked_destination_checks_physical_ancestors(tmp_path: Path) -> None:
+    nas = FakeNas(
+        {"/volume1/library-a": _marker(OTHER_UUID)},
+        overrides={"readlink": _proc(0, "/volume1/library-a/inner\n")},
+    )
+    with pytest.raises(RemoteLibraryMismatchError, match="'/volume1/library-a'"):
+        _run_on(nas, tmp_path, remote_path="/volume1/alias")
+    assert "rsync" not in nas.programs
+
+
+def test_crlf_listing_still_finds_subfolder_markers(tmp_path: Path) -> None:
+    nas = FakeNas(
+        {f"{OWN_DIR}/b": _marker(OTHER_UUID)},
+        overrides={"find": _proc(0, f"{OWN_DIR}/b/{MARKER_FILENAME}\r\n")},
+    )
+    with pytest.raises(RemoteLibraryMismatchError, match=f"'{OWN_DIR}/b'"):
+        _run_on(nas, tmp_path)
+
+
+def test_subfolder_find_uses_dash_L_bounded_to_depth_2(tmp_path: Path) -> None:
+    nas = FakeNas({OWN_DIR: _marker(LIB_UUID)})
+    _run_on(nas, tmp_path, dry_run=True)
+    find_cmd = next(cmd for cmd in nas.commands if cmd[0] == "find")
+    assert find_cmd == [
+        "find",
+        "-L",
+        OWN_DIR,
+        "-mindepth",
+        "2",
+        "-maxdepth",
+        "2",
+        "-name",
+        MARKER_FILENAME,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        (subprocess.TimeoutExpired(["ssh"], 20), "timed out while resolving NAS path"),
+        (_proc(255, err="ssh: connection lost"), "exit=255"),
+        (_proc(1, err="readlink: Permission denied"), "exit=1"),
+        (_proc(0, "/volume1/\x1b[31mbad\n"), "unsafe"),
+    ],
+)
+def test_readlink_failure_fails_closed_without_rsync(
+    tmp_path: Path, override: subprocess.CompletedProcess[str] | Exception, match: str
+) -> None:
+    nas = FakeNas({OWN_DIR: _marker(LIB_UUID)}, overrides={"readlink": override})
+    with pytest.raises(TransferError, match=match):
+        _run_on(nas, tmp_path)
+    assert "rsync" not in nas.programs
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        _proc(127, err="sh: readlink: not found"),
+        _proc(1, err="readlink: illegal option -- f"),
+        _proc(1, err="readlink: invalid option -- 'f'"),
+    ],
+)
+def test_unsupported_readlink_falls_back_to_logical_ancestors(
+    tmp_path: Path, override: subprocess.CompletedProcess[str]
+) -> None:
+    nas = FakeNas(
+        {"/volume1/photos": _marker(OTHER_UUID)},
+        overrides={"readlink": override},
+    )
+    with pytest.raises(RemoteLibraryMismatchError, match="'/volume1/photos'"):
+        _run_on(nas, tmp_path)
+    assert "rsync" not in nas.programs
