@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import shutil
 import time
+from dataclasses import asdict
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,13 @@ from typing import Any
 from . import remote_probe
 from .canary import check_osxphotos_cli, verify_photos_library_schema
 from .exceptions import CanaryFailedError, PauseStateError
+from .immich import (
+    NO_LIVE_ASSETS,
+    OFFLINE_SPIKE,
+    PATH_MISMATCH,
+    ImmichCanary,
+    load_immich_canary,
+)
 from .ledger import ProvenanceLedger
 from .lock import inspect_lock
 from .models import AppConfig, HealthLayerStatus, HealthReport, RemoteProbeResult
@@ -104,7 +112,10 @@ def evaluate_health(
 
     entries = ledger.read_entries()
     quarantined_ops = sum(1 for e in entries if e.status == "quarantined_unwritable")
-    bridge_status = "warn" if quarantined_ops > 0 else "ok"
+    canary = _load_canary(config)
+    canary_details = _canary_details(canary, now)
+    checks["immich_canary"] = canary_details
+    bridge_status = "warn" if quarantined_ops > 0 or (canary and canary.warnings) else "ok"
 
     freshness_status = "warn" if lock_info.get("stale") or lock_info.get("long_running") else "ok"
     freshness_summary = (
@@ -144,12 +155,13 @@ def evaluate_health(
             status=bridge_status,
             summary=(
                 f"mode={config.immich.mode}; {len(entries)} ledger rows; "
-                f"{quarantined_ops} quarantined ops"
+                f"{quarantined_ops} quarantined ops; {_fmt_canary(canary, now)}"
             ),
             details={
                 "mode": config.immich.mode,
                 "ledger_entries": len(entries),
                 "quarantined_ops": quarantined_ops,
+                "immich_canary": canary_details,
             },
         ),
         HealthLayerStatus(
@@ -179,6 +191,49 @@ def _fmt_probe(probe: RemoteProbeResult) -> str:
     if probe.free_bytes is not None:
         text += f", remote free {probe.free_bytes / (1024**3):.1f} GiB"
     return text + (" (partial)" if probe.partial else "")
+
+
+def _load_canary(config: AppConfig) -> ImmichCanary | None:
+    """Recorded Immich mount canary, or None when no API bridge tick can refresh it."""
+    if config.immich.mode != "immich_api" or not config.photos.writeback_enabled:
+        return None
+    return load_immich_canary(config.state_dir)
+
+
+def _canary_details(canary: ImmichCanary | None, now: float) -> dict[str, Any]:
+    if canary is None:
+        return {"state": "not_available"}
+    return {
+        **asdict(canary),
+        "match_rate": canary.match_rate,
+        "age_seconds": max(0.0, now - canary.checked_at),
+    }
+
+
+def _fmt_canary(canary: ImmichCanary | None, now: float) -> str:
+    if canary is None:
+        return "Immich canary not available"
+    age = f"checked {max(0.0, now - canary.checked_at) / 3600:.1f}h ago"
+    text = f"Immich canary {canary.state} ({age})"
+    if not canary.warnings:
+        return text
+    at_least = "at least " if canary.offline_truncated else ""
+    messages = {
+        OFFLINE_SPIKE: (
+            f"offline spike: {at_least}{canary.offline_count} offline vs {canary.live_count} live "
+            "assets under external_root as of Immich's last library scan (daily by default); "
+            "fix the mount before Immich empties them from its trash"
+        ),
+        PATH_MISMATCH: (
+            f"path mismatch: only {canary.matched_count} of {canary.live_count} live assets "
+            "match export.db; check external_root and the mount"
+        ),
+        NO_LIVE_ASSETS: (
+            "no live assets under external_root: the mount is empty or wrong, "
+            "or Immich has not scanned the library yet"
+        ),
+    }
+    return "; ".join([text, *(messages[code] for code in canary.warnings)])
 
 
 def run_doctor(
