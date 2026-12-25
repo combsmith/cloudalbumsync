@@ -12,7 +12,7 @@ import types
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -168,13 +168,17 @@ def _export_transfer_prune(cfg: AppConfig, store: SyncStateStore, library: list[
         # Return 0 for dir tests and normal commands; 1 for marker file reads (treat as missing).
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
         if ".cas-library.json" in cmd_str and "cat" in cmd_str:
-            return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="no such file or directory")
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=1, stdout="", stderr="no such file or directory"
+            )
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
     with patch(
         "cloudalbumsync.transfer.resolve_trusted_binary", side_effect=lambda n: f"/usr/bin/{n}"
     ):
-        res = run_transfer(cfg, store, library_uuid=LIB_UUID, runner=mock_runner, sleeper=lambda _: None)
+        res = run_transfer(
+            cfg, store, library_uuid=LIB_UUID, runner=mock_runner, sleeper=lambda _: None
+        )
     assert res.files_pruned == len(library)
     assert not any(path.exists() for path in media.values())
 
