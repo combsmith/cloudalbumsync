@@ -167,7 +167,10 @@ def _framework_app_path(base_prefix: str, framework_name: str) -> str:
     if not framework_name:
         return ""
     app = Path(base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
-    return str(app.resolve()) if app.is_file() else ""
+    try:
+        return str(app.resolve()) if app.is_file() else ""
+    except (OSError, RuntimeError):  # symlink loop or permission error: treat as no app bundle
+        return ""
 
 
 def _run_codesign(codesign: str, target: str, timeout: float) -> IdentityCapture | str:

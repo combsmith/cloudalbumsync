@@ -304,15 +304,28 @@ def test_unreadable_existing_config_falls_back_to_starter(tmp_path: Path) -> Non
     assert "starter defaults" in "\n".join(s.lines)
 
 
-def test_existing_config_without_secrets_file_gets_default(tmp_path: Path) -> None:
+@pytest.mark.parametrize("content", ["secrets_file: null\n", "nas: {port: 22}\n"])
+def test_existing_custom_config_without_secrets_file_uses_its_folder(
+    tmp_path: Path, content: str
+) -> None:
     p = _paths(tmp_path)
     p["config"].parent.mkdir(parents=True)
-    p["config"].write_text("secrets_file: null\n", encoding="utf-8")
+    p["config"].write_text(content, encoding="utf-8")
     s = Scripted(["y", *_good_answers(p)], [SENTINEL])
     plan = setup_wizard.collect_interactive(p["config"], s.io())
-    assert plan.settings["secrets_file"] == str(DEFAULT_SECRETS_PATH)
+    assert plan.settings["secrets_file"] == str(p["secrets"])
     assert plan.api_key == SENTINEL
     assert "sentinel" not in repr(plan)
+
+
+def test_existing_default_config_without_secrets_file_keeps_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = tmp_path.resolve() / "config.yaml"
+    config.write_text("secrets_file: null\n", encoding="utf-8")
+    monkeypatch.setattr(setup_wizard, "DEFAULT_CONFIG_PATH", config)
+    settings = setup_wizard._starting_settings(config, Scripted([]).io())
+    assert settings["secrets_file"] == str(DEFAULT_SECRETS_PATH)
 
 
 def test_stored_key_replaced_after_yes(tmp_path: Path) -> None:
