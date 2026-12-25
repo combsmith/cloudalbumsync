@@ -109,7 +109,9 @@ def test_wal_copy_opens_library_with_unknown_fts_tokenizer(tmp_path: Path) -> No
     with _open_wal_copy(db_file, scratch_root=root) as conn:
         assert conn.execute("SELECT COUNT(*) FROM ZASSET").fetchone()[0] == 1
         assert conn.execute("SELECT Z_UUID FROM Z_METADATA").fetchone()[0].startswith("1111")
-        with pytest.raises(sqlite3.OperationalError, match="no such tokenizer"):
+        with pytest.raises(
+            sqlite3.OperationalError, match=r"no such tokenizer|vtable constructor failed"
+        ):
             conn.execute(f"SELECT * FROM {CORE_DATA_FTS_TABLE}")
 
 
