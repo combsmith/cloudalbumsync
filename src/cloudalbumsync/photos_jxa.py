@@ -614,7 +614,11 @@ def _process_jxa_results(
         if op is None:
             continue
         status = str(row.get("status", "error"))
-        album_ids = {str(k): str(v) for k, v in dict(row.get("album_ids") or {}).items()}
+        raw_ids = row.get("album_ids") or {}
+        if not isinstance(raw_ids, dict):
+            errors.append(f"{uid}: malformed album_ids in JXA result")
+            continue
+        album_ids = {str(k): str(v) for k, v in raw_ids.items()}
         if status == "missing":
             missing_state[uid] = op.op_hash
             missing += 1
