@@ -17,6 +17,7 @@ DEFAULT_PAUSE_HOURS = 4.0
 INDEFINITE = "indefinite"
 INDEFINITE_PAUSE_WARN_SECONDS = 7 * 24 * 3600
 MAX_REASON_CHARS = 200
+MAX_PAUSE_STATE_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -65,7 +66,8 @@ def load_pause(state_dir: Path, *, now_ts: float) -> PauseState | None:
     """Return the pause active at `now_ts`, or None; raise `PauseStateError` if invalid."""
     try:
         with PinnedDir(state_dir) as pinned:
-            pause = _parse(json.loads(pinned.read_text(PAUSE_STATE_FILE)))
+            text = pinned.read_text(PAUSE_STATE_FILE, max_bytes=MAX_PAUSE_STATE_BYTES)
+            pause = _parse(json.loads(text))
     except FileNotFoundError:
         return None
     except (OSError, ValueError, OverflowError, RecursionError, UnsafePathError) as exc:
@@ -101,11 +103,11 @@ def _parse(raw: object) -> PauseState:
     reason = raw.get("reason", "")
     if not isinstance(reason, str):
         raise ValueError("reason must be a string")
-    return PauseState(
-        paused_at=_parse_utc(raw.get("paused_at"), "paused_at"),
-        paused_until=None if until == INDEFINITE else _parse_utc(until, "paused_until"),
-        reason=_clean_reason(reason),
-    )
+    paused_at = _parse_utc(raw.get("paused_at"), "paused_at")
+    paused_until = None if until == INDEFINITE else _parse_utc(until, "paused_until")
+    if paused_until is not None and paused_until <= paused_at:
+        raise ValueError("paused_until must be after paused_at")
+    return PauseState(paused_at=paused_at, paused_until=paused_until, reason=_clean_reason(reason))
 
 
 def _parse_utc(value: object, label: str) -> datetime:

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from .config import load_config
-from .health import evaluate_health, run_doctor
+from .health import _configured_literals, evaluate_health, run_doctor
 from .ledger import ProvenanceLedger
 from .sandbox import SANDBOX_LEDGER, SANDBOX_PROBLEMS, sandbox_health_report
-from .sanitizers import mcp_safe_text, redact_sensitive_text
+from .sanitizers import mcp_safe_text, redact_literal_tokens, redact_sensitive_text
 from .sync_db import SyncStateStore
 
 
@@ -18,21 +19,22 @@ def _is_sandbox() -> bool:
     return os.environ.get("CLOUDALBUMSYNC_SANDBOX", "").strip() in ("1", "true", "yes")
 
 
-def _clean_payload(value: Any) -> Any:
+def _clean_payload(value: Any, literals: Mapping[str, str] | None = None) -> Any:
     if isinstance(value, str):
-        return mcp_safe_text(redact_sensitive_text(value))
+        text = redact_literal_tokens(value, literals) if literals else value
+        return mcp_safe_text(redact_sensitive_text(text))
     if isinstance(value, list):
-        return [_clean_payload(item) for item in value]
+        return [_clean_payload(item, literals) for item in value]
     if isinstance(value, dict):
         cleaned: dict[str, Any] = {}
         for k, v in value.items():
-            base_key = str(_clean_payload(str(k)))
+            base_key = str(_clean_payload(str(k), literals))
             key = base_key
             suffix = 2
             while key in cleaned:
                 key = f"{base_key}#{suffix}"
                 suffix += 1
-            cleaned[key] = _clean_payload(v)
+            cleaned[key] = _clean_payload(v, literals)
         return cleaned
     return value
 
@@ -42,7 +44,7 @@ def get_health_status() -> dict[str, Any]:
     if _is_sandbox():
         return _clean_payload(sandbox_health_report(time.time()).to_dict())  # type: ignore[no-any-return]
     cfg = load_config()
-    return _clean_payload(evaluate_health(cfg).to_dict())  # type: ignore[no-any-return]
+    return _clean_payload(evaluate_health(cfg).to_dict(), _configured_literals(cfg))  # type: ignore[no-any-return]
 
 
 def get_doctor_report() -> dict[str, Any]:
@@ -68,7 +70,8 @@ def get_problem_assets() -> list[dict[str, Any]]:
         return _clean_payload(list(SANDBOX_PROBLEMS))  # type: ignore[no-any-return]
     cfg = load_config()
     store = SyncStateStore(cfg.state_dir, read_only=True)
-    return _clean_payload([p.to_dict() for p in store.list_problem_assets()])  # type: ignore[no-any-return]
+    problems = [p.to_dict() for p in store.list_problem_assets()]
+    return _clean_payload(problems, _configured_literals(cfg))  # type: ignore[no-any-return]
 
 
 def get_recent_ledger_entries(limit: int = 20) -> list[dict[str, Any]]:
@@ -79,7 +82,7 @@ def get_recent_ledger_entries(limit: int = 20) -> list[dict[str, Any]]:
     cfg = load_config()
     ledger = ProvenanceLedger(cfg.state_dir, create=False)
     entries = ledger.read_recent_entries(bounded)
-    return _clean_payload([e.to_dict() for e in entries])  # type: ignore[no-any-return]
+    return _clean_payload([e.to_dict() for e in entries], _configured_literals(cfg))  # type: ignore[no-any-return]
 
 
 def build_mcp_server() -> Any:
