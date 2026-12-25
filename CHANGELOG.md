@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Public `validate_setup_field`, `validate_settings`, `render_config` (`yaml.safe_dump`) and `starter_settings` helpers in `config.py`, and `write_secrets_file` / `validate_api_key_value` / `read_stored_api_key` in `credentials.py`.
 - `cas doctor`, `cas status`, SwiftBar and MCP `cas_doctor_report` now warn when an upgrade changed the Python binary that holds the macOS privacy grants. The doctor `tcc_identity` check lists the old and new paths, every binary to grant again and the System Settings locations; drift sets the `freshness` layer to `warn`. `cas launchd install` records the baseline (printing the re-grant steps after drift), and `cas doctor` saves one only when none exists and no check failed. Ad-hoc signed interpreters get a doctor-only warning.
 - Added `power.read_power_state()`, which reads the power source (`ac`, `battery`, `unknown`) and Low Power Mode (`on`, `off`, `unknown`) from `pmset`, supports both the `lowpowermode` and `powermode` keys, and returns `unknown` off macOS or on any failure. Nothing calls it yet (#51).
+- Added the experimental, default-off `photos.nested_album_folders` setting: new managed albums are created inside Photos folders (one folder per slash), existing albums are reused by recorded album id, full title, or exact folder path, and `AlbumRemoveHelper.swift` removes from nested albums only by recorded album id.
+
+### Changed
+
+- The folder-aware `protected_albums` guard (parent paths and leaf title) now applies only when `photos.nested_album_folders` is `true`.
 
 ### Changed
 

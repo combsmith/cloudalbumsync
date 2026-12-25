@@ -185,6 +185,9 @@ def _parse_photos(raw: dict[str, Any]) -> PhotosConfig:
         batch_size=max(1, min(200, int(raw.get("batch_size", 50)))),
         snapshot_max_age_hours=max(1, int(raw.get("snapshot_max_age_hours", 20))),
         writeback_enabled=_as_bool(raw.get("writeback_enabled", True), "photos.writeback_enabled"),
+        nested_album_folders=_as_bool(
+            raw.get("nested_album_folders", False), "photos.nested_album_folders"
+        ),
     )
 
 
@@ -298,6 +301,10 @@ photos:
   batch_size: 50
   snapshot_max_age_hours: 20
   writeback_enabled: true
+  # EXPERIMENTAL: create new managed albums inside Photos folders, one folder per slash
+  # ("Immich/Travel/2026-Alps" becomes album "2026-Alps" in folder "Immich" > "Travel").
+  # Existing flat albums are reused where they are, never moved.
+  nested_album_folders: false
 """
 
 
