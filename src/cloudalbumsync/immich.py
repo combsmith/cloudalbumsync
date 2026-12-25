@@ -2,22 +2,37 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 import sqlite3
 import time
 import unicodedata
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
 
 from ._safe_io import PinnedDir, bounded_iter_jsonl, sqlite_ro_uri
-from .exceptions import ImmichApiError
+from .exceptions import ImmichApiError, UnsafePathError
 from .sync_db import is_valid_uuid
 
 _EMBEDDED_UUID8_RE = re.compile(r"_([0-9A-Fa-f]{8})(?:\.[^./]+)?$")
 _RETRYABLE_STATUS = frozenset({429, 502, 503, 504})
 MAX_ALBUM_SEARCH_PAGES = 10_000
+
+IMMICH_CANARY_FILE = "immich_canary.json"
+MAX_CANARY_BYTES = 64 * 1024
+OFFLINE_PAGE_SIZE = 1000  # largest page `/api/search/metadata` accepts
+OFFLINE_SHARE_THRESHOLD = 0.05  # warn when more than this share of assets is offline
+MATCH_RATE_FLOOR = 0.9  # warn when fewer than this share of live assets match export.db
+OFFLINE_SPIKE = "offline_spike"
+PATH_MISMATCH = "path_mismatch"
+NO_LIVE_ASSETS = "no_live_assets"
+# Tuples, not sets: membership tests must not raise on unhashable values in a corrupt record.
+_CANARY_STATES = ("ok", "warn", "unknown")
+_CANARY_WARNINGS = (OFFLINE_SPIKE, PATH_MISMATCH, NO_LIVE_ASSETS)
 
 
 def normalize_nfc_relpath(raw_path: str) -> str:
@@ -142,19 +157,24 @@ class ImmichClient:
         self.close()
 
     def _request_json(
-        self, method: str, path: str, *, json_body: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        max_attempts: int = 3,
     ) -> Any:
         last_err = ""
-        for attempt in range(1, 4):
+        for attempt in range(1, max_attempts + 1):
             try:
                 resp = self._client.request(method, path, json=json_body)
             except httpx.HTTPError as exc:
                 last_err = str(exc)
-                if attempt < 3:
+                if attempt < max_attempts:
                     time.sleep(attempt * 0.5)
                     continue
                 raise ImmichApiError(f"Immich request {method} {path} failed: {last_err}") from exc
-            if resp.status_code in _RETRYABLE_STATUS and attempt < 3:
+            if resp.status_code in _RETRYABLE_STATUS and attempt < max_attempts:
                 last_err = f"HTTP {resp.status_code}"
                 time.sleep(attempt * 0.5)
                 continue
@@ -184,6 +204,21 @@ class ImmichClient:
         if isinstance(assets, dict) and isinstance(assets.get("items"), list):
             return [dict(item) for item in assets["items"]]
         return []
+
+    def search_offline_assets(self, *, size: int = OFFLINE_PAGE_SIZE) -> list[dict[str, Any]]:
+        """Return one page of offline assets, including trashed ones, in a single request.
+
+        Never retried, and a malformed answer raises instead of reading as "nothing offline".
+        """
+        path = "/api/search/metadata"
+        data = self._request_json(
+            "POST", path, json_body={"isOffline": True, "page": 1, "size": size}, max_attempts=1
+        )
+        assets = data.get("assets") if isinstance(data, dict) else None
+        items = assets.get("items") if isinstance(assets, dict) else None
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise ImmichApiError(f"Immich returned malformed offline search for POST {path}")
+        return [dict(item) for item in items]
 
     def search_album_assets(self, album_id: str, *, size: int = 100) -> list[dict[str, Any]]:
         """Return every asset in `album_id` via search `albumIds`, following `nextPage`.
@@ -224,6 +259,132 @@ class ImmichClient:
             1 for item in items if index.resolve(str(item.get("originalPath", "")), external_root)
         )
         return matched / len(items)
+
+
+@dataclass(frozen=True)
+class ImmichCanary:
+    """Mount canary recorded by a bridge tick; holds counts only, never asset paths or IDs.
+
+    Immich marks assets offline when it scans the library (daily by default), so a failed mount
+    shows up on the first bridge tick after that scan, not the moment the mount fails.
+    """
+
+    state: str
+    offline_count: int | None
+    offline_truncated: bool
+    live_count: int
+    matched_count: int
+    checked_at: float
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def match_rate(self) -> float | None:
+        """Matched share of live assets; None (never 1.0) when there are no live assets."""
+        return self.matched_count / self.live_count if self.live_count else None
+
+
+def _canary_warnings(
+    offline: tuple[int, bool] | None, live_count: int, matched_count: int, synced_count: int
+) -> tuple[str, ...]:
+    warnings: list[str] = []
+    if offline is not None:
+        offline_count, truncated = offline
+        total = offline_count + live_count
+        # A full page is only a lower bound on the offline count, so it always counts as a spike.
+        # Zero matches on a full page means the offline assets belong to another library.
+        if offline_count > 0 and (
+            truncated or (total and offline_count / total > OFFLINE_SHARE_THRESHOLD)
+        ):
+            warnings.append(OFFLINE_SPIKE)
+    if live_count == 0:
+        if synced_count > 0:
+            warnings.append(NO_LIVE_ASSETS)
+    elif matched_count / live_count < MATCH_RATE_FLOOR:
+        warnings.append(PATH_MISMATCH)
+    return tuple(warnings)
+
+
+def record_immich_canary(
+    state_dir: Path,
+    *,
+    offline: tuple[int, bool] | None,
+    live_count: int,
+    matched_count: int,
+    synced_count: int,
+    full_sweep: bool = True,
+) -> ImmichCanary | None:
+    """Evaluate the canary and atomically write it (mode 0600) to `state_dir`.
+
+    `offline` is `(count under external_root, page was full)`, or None when the request failed.
+    A tick that did not page every asset must pass `full_sweep=False`: the live and matched
+    counts of the last full sweep are kept, and nothing is written if there was none.
+    """
+    if not full_sweep:
+        baseline = load_immich_canary(state_dir)
+        if baseline is None:
+            return None
+        live_count, matched_count = baseline.live_count, baseline.matched_count
+    warnings = _canary_warnings(offline, live_count, matched_count, synced_count)
+    # A full page with no match under the root cannot be judged: unknown, not a spike.
+    unknown = offline is None or (offline[0] == 0 and offline[1])
+    state = "warn" if warnings else ("unknown" if unknown else "ok")
+    record = ImmichCanary(
+        state=state,
+        offline_count=None if offline is None else offline[0],
+        offline_truncated=offline is not None and offline[1],
+        live_count=live_count,
+        matched_count=matched_count,
+        checked_at=time.time(),
+        warnings=warnings,
+    )
+    with PinnedDir(state_dir, create=True) as pinned:
+        pinned.write_atomic(
+            IMMICH_CANARY_FILE, json.dumps(asdict(record), indent=2, sort_keys=True), mode=0o600
+        )
+    return record
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def load_immich_canary(state_dir: Path) -> ImmichCanary | None:
+    """Read the recorded canary, or None when it is missing, unreadable, or malformed."""
+    try:
+        with PinnedDir(state_dir) as pinned, pinned.open_text(IMMICH_CANARY_FILE) as handle:
+            text = handle.read(MAX_CANARY_BYTES + 1)
+        if len(text.encode("utf-8")) > MAX_CANARY_BYTES:
+            return None
+        raw = json.loads(text)
+    except (OSError, ValueError, RecursionError, UnsafePathError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    offline, checked_at, warnings = (
+        raw.get(key) for key in ("offline_count", "checked_at", "warnings")
+    )
+    if (
+        raw.get("state") not in _CANARY_STATES
+        or not (offline is None or _is_count(offline))
+        or not _is_count(raw.get("live_count"))
+        or not _is_count(raw.get("matched_count"))
+        or raw["matched_count"] > raw["live_count"]
+        or not isinstance(checked_at, (int, float))
+        or isinstance(checked_at, bool)
+        or not math.isfinite(checked_at)
+        or not isinstance(warnings, list)
+        or not all(code in _CANARY_WARNINGS for code in warnings)
+    ):
+        return None
+    return ImmichCanary(
+        state=raw["state"],
+        offline_count=offline,
+        offline_truncated=raw.get("offline_truncated") is True,
+        live_count=raw["live_count"],
+        matched_count=raw["matched_count"],
+        checked_at=float(checked_at),
+        warnings=tuple(warnings),
+    )
 
 
 def read_jsonl_queue(queue_path: Path) -> list[dict[str, Any]]:

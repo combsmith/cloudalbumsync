@@ -493,3 +493,4 @@ def test_check_failed_flags_structured_failures() -> None:
     assert _has_error_check({"nas_probe": {"state": "unreachable"}})
     assert _has_error_check({"pause": {"error": "corrupt"}})
     assert not _has_error_check({"nas_probe": {"state": "ok"}, "lock": {"held": False}})
+    assert not _has_error_check({"immich_canary": {"state": "not_available"}})

@@ -645,7 +645,7 @@ def test_production_ledgers_follow_the_setting(
     ]
     monkeypatch.setattr(cli, "verify_system_photo_library", lambda _path: None)
     monkeypatch.setattr(cli, "check_photos_automation_tcc", lambda: None)
-    monkeypatch.setattr(cli, "_fetch_bridge_records", lambda _cfg: ([], frozenset()))
+    monkeypatch.setattr(cli, "_fetch_bridge_records", lambda _cfg, **_kw: ([], frozenset()))
     monkeypatch.setattr(mcp_server, "load_config", lambda: cfg)
     for module, call in calls:
         monkeypatch.setattr(module, "ProvenanceLedger", _spy)

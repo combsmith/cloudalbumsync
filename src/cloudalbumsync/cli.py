@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import sqlite3
 import sys
 import time
 from collections.abc import Iterator
@@ -19,9 +21,16 @@ from .canary import (
 )
 from .config import DEFAULT_CONFIG_PATH, load_config, render_default_config
 from .credentials import resolve_immich_api_key
-from .exceptions import CloudAlbumSyncError
+from .exceptions import CloudAlbumSyncError, ImmichApiError
 from .health import evaluate_health, render_dashboard_html, render_swiftbar, run_doctor
-from .immich import ExportDbPathIndex, ImmichClient, read_jsonl_queue
+from .immich import (
+    OFFLINE_PAGE_SIZE,
+    ExportDbPathIndex,
+    ImmichClient,
+    read_jsonl_queue,
+    record_immich_canary,
+    strip_external_root,
+)
 from .launchd import (
     install_and_record_identity,
     launchd_status,
@@ -143,7 +152,7 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         tombstones_added, quarantined = ledger.reconcile_snapshot_confirmation(
             snapshot, watermark=watermark
         )
-    asset_records, unverified_albums = _fetch_bridge_records(config)
+    asset_records, unverified_albums = _fetch_bridge_records(config, record_canary=not dry_run)
     ops = reconcile_operations(
         asset_records,
         ledger=ledger,
@@ -193,8 +202,12 @@ def _bridge_warnings(config: AppConfig, unverified_albums: frozenset[str]) -> tu
 BridgeRecords = tuple[list[dict[str, object]], frozenset[str]]
 
 
-def _fetch_bridge_records(config: AppConfig) -> BridgeRecords:
-    """Return bridge records plus album names whose Immich membership could not be verified."""
+def _fetch_bridge_records(config: AppConfig, *, record_canary: bool = False) -> BridgeRecords:
+    """Return bridge records plus album names whose Immich membership could not be verified.
+
+    With `record_canary`, the counts from this full sweep and one extra offline-asset request
+    are written to `state_dir` as the Immich mount canary.
+    """
     if config.immich.mode == "jsonl_queue":
         queue = config.immich.queue_path
         return (list(read_jsonl_queue(queue)) if queue else []), frozenset()
@@ -214,7 +227,9 @@ def _fetch_bridge_records(config: AppConfig) -> BridgeRecords:
     ) as client:
         membership, unverified = _album_membership(client)
         records: list[dict[str, object]] = []
+        live_count = 0
         for asset in _iter_external_assets(client):
+            live_count += _is_under_root(asset, config)
             uid = index.resolve(str(asset.get("originalPath", "")), config.immich.external_root)
             if not uid:
                 continue
@@ -232,7 +247,41 @@ def _fetch_bridge_records(config: AppConfig) -> BridgeRecords:
                     "isEdited": bool(asset.get("isEdited", False)),
                 }
             )
+        if record_canary:
+            _record_bridge_canary(client, config, live_count=live_count, matched_count=len(records))
     return records, unverified
+
+
+def _record_bridge_canary(
+    client: ImmichClient, config: AppConfig, *, live_count: int, matched_count: int
+) -> None:
+    """Record the Immich mount canary without ever failing metadata reconciliation."""
+    try:
+        synced_count = SyncStateStore(config.state_dir, read_only=True).synced_count()
+    except (OSError, sqlite3.Error, CloudAlbumSyncError):
+        synced_count = 0
+    with contextlib.suppress(OSError, CloudAlbumSyncError):
+        record_immich_canary(
+            config.state_dir,
+            offline=_count_offline(client, config),
+            live_count=live_count,
+            matched_count=matched_count,
+            synced_count=synced_count,
+        )
+
+
+def _is_under_root(asset: dict[str, Any], config: AppConfig) -> bool:
+    path = str(asset.get("originalPath", ""))
+    return strip_external_root(path, config.immich.external_root) is not None
+
+
+def _count_offline(client: ImmichClient, config: AppConfig) -> tuple[int, bool] | None:
+    """Return (offline assets under the root, page was full), or None if the request failed."""
+    try:
+        items = client.search_offline_assets()
+    except ImmichApiError:
+        return None  # recorded as `unknown`; the canary must never fail the bridge tick
+    return sum(_is_under_root(item, config) for item in items), len(items) >= OFFLINE_PAGE_SIZE
 
 
 ASSET_PAGE_SIZE = 100
@@ -350,6 +399,9 @@ def _handle_doctor(args: argparse.Namespace) -> None:
         print(f"Note: {problem}", file=sys.stderr)
 
 
+_BENIGN_CHECK_STATES = frozenset({"ok", "not_available"})
+
+
 def _check_failed(value: Any) -> bool:
     """True for `ERROR...` strings and structured checks with an error or non-ok status/state."""
     if isinstance(value, str):
@@ -357,7 +409,9 @@ def _check_failed(value: Any) -> bool:
     if isinstance(value, dict):
         if value.get("error"):
             return True
-        return any(key in value and value[key] != "ok" for key in ("status", "state"))
+        return any(
+            key in value and value[key] not in _BENIGN_CHECK_STATES for key in ("status", "state")
+        )
     return False
 
 
