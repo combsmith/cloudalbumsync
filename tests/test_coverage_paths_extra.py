@@ -329,7 +329,7 @@ def test_cli_status_plain_launchd_and_lock_darwin(
     assert "Overall: OK" in capsys.readouterr().out
 
     with (
-        patch("cloudalbumsync.cli.install_launchd_agents", return_value=[root / "a.plist"]),
+        patch("cloudalbumsync.launchd.install_launchd_agents", return_value=[root / "a.plist"]),
         patch("cloudalbumsync.cli.uninstall_launchd_agents", return_value=["a.plist"]),
         patch("cloudalbumsync.cli.launchd_status", return_value={"sync": True}),
     ):

@@ -102,9 +102,10 @@ def test_tcc_permission_error_message_mentions_reauthorize(tmp_path: Path) -> No
     _make_photos_db(lib)
     with (
         patch("cloudalbumsync.canary.sqlite3.connect", side_effect=PermissionError("EPERM")),
-        pytest.raises(TCCPermissionError, match="Full Disk Access"),
+        pytest.raises(TCCPermissionError, match="Full Disk Access") as excinfo,
     ):
         verify_photos_library_schema(lib)
+    assert "cas doctor" in str(excinfo.value)
 
 
 def test_verify_system_photo_library_mismatch(tmp_path: Path) -> None:
