@@ -1,26 +1,44 @@
-"""Opt-in, read-only NAS probe: reachability, library identity marker, and free space.
+"""Opt-in, read-only NAS probe: reachability, identity marker, free space, archive sample.
 
 Every remote command goes through `run_remote_readonly`, which refuses any program outside
 `READ_ONLY_PROGRAMS` and draws its timeout from a shared `ProbeBudget`. Probe results carry
-only a fixed state vocabulary; host, user, remote path, and raw stderr never leave this module.
+only a fixed state vocabulary, counts, and a few example relpaths; host, user, remote path, and
+raw stderr never leave this module.
 """
 
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
 
 from ._safe_io import validate_remote_posix_path
 from .exceptions import CloudAlbumSyncError, RemoteCommandNotAllowedError
-from .models import AppConfig, RemoteProbeResult
-from .transfer import build_ssh_cmd, parse_remote_marker, remote_marker_path
+from .models import AppConfig, RemoteDriftResult, RemoteProbeResult
+from .remote_sample import (
+    STAT_TEMPLATES,
+    StatReply,
+    batch_paths,
+    is_sendable_relpath,
+    parse_stat_reply,
+    select_files,
+    summarize_drift,
+)
+from .sync_db import SyncStateStore
+from .transfer import (
+    build_ssh_cmd,
+    capture_spool_manifest,
+    parse_remote_marker,
+    remote_marker_path,
+)
 
 PROBE_BUDGET_SECONDS = 20.0
 CALL_TIMEOUT_SECONDS = 12.0
 SSH_FAILURE_EXIT = 255
-READ_ONLY_PROGRAMS: frozenset[str] = frozenset({"test", "cat", "df"})
+READ_ONLY_PROGRAMS: frozenset[str] = frozenset({"test", "cat", "df", "uname", "stat"})
 PROBE_STATES: tuple[str, ...] = (
     "ok",
     "offline",
@@ -114,6 +132,8 @@ def run_remote_readonly(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="surrogateescape",  # file names on the NAS need not be valid UTF-8
             timeout=timeout,
             check=False,
         )
@@ -204,14 +224,65 @@ def _first_call_state(call: RemoteCallResult) -> str | None:
     return "path_missing" if call.returncode == 1 else "unknown"
 
 
+def _detect_stat_template(probe: _Probe) -> tuple[str, ...] | None:
+    """Fixed `stat` template for the remote system, or None when it is not recognised."""
+    call = probe.call(["uname", "-s"])
+    if call.status == "timeout":
+        probe.partial = True
+    return STAT_TEMPLATES.get(call.stdout.strip()) if call.returncode == 0 else None
+
+
+def _stat_files(probe: _Probe, remote_dir: str, relpaths: Sequence[str]) -> StatReply:
+    """Ask the NAS about each sendable relpath; stop at the first call that fails outright."""
+    base = remote_dir.rstrip("/")
+    by_path = {f"{base}/{rel}": rel for rel in relpaths if is_sendable_relpath(rel)}
+    template = _detect_stat_template(probe) if by_path else None
+    if template is None:
+        return StatReply(sizes={}, missing=frozenset())
+    sizes: dict[str, int] = {}
+    missing: set[str] = set()
+    for batch in batch_paths(template, by_path):
+        call = probe.call([*template, *batch])
+        if call.status == "timeout":
+            probe.partial = True
+        if call.status != "completed" or call.returncode == SSH_FAILURE_EXIT:
+            break
+        # Any absent path makes `stat` exit non-zero, so the output decides, not the exit code.
+        reply = parse_stat_reply(call.stdout, call.stderr, set(batch))
+        sizes.update({by_path[path]: size for path, size in reply.sizes.items()})
+        missing.update(by_path[path] for path in reply.missing)
+    return StatReply(sizes=sizes, missing=frozenset(missing))
+
+
+def _check_sample(
+    probe: _Probe, remote_dir: str, library_uuid: str, day: date
+) -> RemoteDriftResult | None:
+    """Compare this week's sample with the NAS; None when there is nothing to compare."""
+    store = SyncStateStore(probe.config.state_dir, read_only=True)
+    try:
+        assets = store.list_synced().values()
+        baselines = {rel: e.st_size for rel, e in store.list_file_expectations().items()}
+    except (sqlite3.Error, ValueError, TypeError):
+        return RemoteDriftResult(state="unknown")
+    spooled = capture_spool_manifest(probe.config.spool.dir)
+    relpaths = select_files(assets, library_uuid, day, spooled)
+    if not relpaths:
+        return None
+    return summarize_drift(relpaths, _stat_files(probe, remote_dir, relpaths), baselines)
+
+
 def probe_remote(
     config: AppConfig,
     expected_library_uuid: str | None,
     *,
     runner: Runner | None = None,
     clock: Clock = time.monotonic,
+    now_ts: float | None = None,
 ) -> RemoteProbeResult:
-    """Probe NAS reachability, `.cas-library.json` identity, and free space (read-only)."""
+    """Probe NAS reachability, `.cas-library.json` identity, and free space (read-only).
+
+    When the state is `ok`, also compare the sample for `now_ts`'s ISO week (UTC) with the NAS.
+    """
     try:
         remote_dir = validate_remote_posix_path(config.nas.remote_path)
         marker_path = remote_marker_path(remote_dir)
@@ -237,4 +308,8 @@ def probe_remote(
     if df.status == "timeout":
         probe.partial = True
     free = parse_df_available_bytes(df.stdout) if df.returncode == 0 else None
-    return probe.result(state, reachable=True, free_bytes=free)
+    drift: RemoteDriftResult | None = None
+    if state == "ok" and expected_library_uuid:
+        day = datetime.fromtimestamp(time.time() if now_ts is None else now_ts, UTC).date()
+        drift = _check_sample(probe, remote_dir, expected_library_uuid, day)
+    return replace(probe.result(state, reachable=True, free_bytes=free), drift=drift)

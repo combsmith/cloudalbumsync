@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import shutil
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ from .lock import inspect_lock
 from .models import AppConfig, HealthLayerStatus, HealthReport, RemoteProbeResult
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .remote_probe import Runner
+from .remote_sample import redact_drift
 from .sandbox import sandbox_health_report
 from .sanitizers import redact_literal_tokens, redact_sensitive_text, swiftbar_safe_text
 from .spool import dir_size_bytes
@@ -49,8 +50,9 @@ def evaluate_health(
     """Evaluate all four CloudAlbumSync observability layers.
 
     `nas_probe` (from the opt-in `--probe-remote`) is attached to the transfer layer; any
-    state other than `ok` downgrades that layer to `warn`. Interpreter identity drift (`identity`,
-    checked here when omitted) downgrades the freshness layer; it is never saved from here.
+    state other than `ok`, or a sampled file that is missing or resized on the NAS, downgrades
+    that layer to `warn`. Interpreter identity drift (`identity`, checked here when omitted)
+    downgrades the freshness layer; it is never saved from here.
     """
     now = time.time() if now_ts is None else now_ts
     if sandbox or config is None:
@@ -112,7 +114,7 @@ def evaluate_health(
     }
     checks: dict[str, Any] = {"lock": lock_info}
     if nas_probe is not None:
-        if nas_probe.state != "ok":
+        if nas_probe.state != "ok" or (nas_probe.drift and nas_probe.drift.found_drift):
             transfer_status = "warn"
         transfer_summary += f"; {_fmt_probe(nas_probe)}"
         transfer_details["nas_probe"] = nas_probe.to_dict()
@@ -205,6 +207,13 @@ def _fmt_probe(probe: RemoteProbeResult) -> str:
     text = f"NAS probe={probe.state}"
     if probe.free_bytes is not None:
         text += f", remote free {probe.free_bytes / (1024**3):.1f} GiB"
+    if probe.drift is not None:
+        d = probe.drift
+        text += (
+            f", sample {d.state}: {d.checked} checked, {d.missing} missing, "
+            f"{d.size_mismatch} size mismatch, {d.no_baseline} no baseline, "
+            f"{d.not_verified} not verified"
+        )
     return text + (" (partial)" if probe.partial else "")
 
 
@@ -282,6 +291,8 @@ def run_doctor(
     nas_probe = (
         remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
     )
+    if redact and nas_probe is not None and nas_probe.drift is not None:
+        nas_probe = replace(nas_probe, drift=redact_drift(nas_probe.drift))
     report = evaluate_health(config, nas_probe=nas_probe, identity=identity).to_dict()
     existing = report.get("checks")
     report["checks"] = {**(existing if isinstance(existing, dict) else {}), **checks}
