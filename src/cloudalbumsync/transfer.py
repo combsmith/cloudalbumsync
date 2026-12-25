@@ -50,6 +50,8 @@ from .sync_db import (
 MARKER_FILENAME = ".cas-library.json"
 LAST_BACKUP_STAMP = ".last_db_backup"
 _HASH_CHUNK_BYTES = 1 << 20
+SSH_CONNECTION_FAILED_EXIT = 255
+MARKER_CHECK_TIMEOUT_SECONDS = 20
 RSYNC_EXCLUDES: tuple[str, ...] = (
     "--exclude=.DS_Store",
     "--exclude=._*",
@@ -199,14 +201,134 @@ def read_remote_library_marker(
     return parse_remote_marker(res)
 
 
+def _nested_conflict(folder: str, reason: str) -> RemoteLibraryMismatchError:
+    return RemoteLibraryMismatchError(
+        f"NAS folder {folder!r} {reason}, and nas.remote_path is nested with it. Nothing was "
+        "copied. Set nas.remote_path to a separate folder for each library, such as "
+        "<remote_root>/<name>."
+    )
+
+
+def _check_nested_marker(
+    config: AppConfig,
+    folder: str,
+    library_uuid: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    """Refuse when `folder` holds a marker that does not name this library."""
+    try:
+        res = runner(
+            build_ssh_cmd(config, ["cat", remote_marker_path(folder)]),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=MARKER_CHECK_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TransferError(
+            f"SSH connection timed out while checking NAS folder {folder!r}"
+        ) from exc
+    if res.returncode == SSH_CONNECTION_FAILED_EXIT:
+        raise TransferError(f"SSH connection lost while checking NAS folder {folder!r}")
+
+    marker = parse_remote_marker(res)
+    if marker.state == "present" and marker.library_uuid != library_uuid:
+        raise _nested_conflict(folder, "belongs to another Photos library")
+    if marker.state == "corrupt":
+        raise _nested_conflict(folder, f"has a corrupt {MARKER_FILENAME}")
+    if marker.state == "unreadable":
+        raise _nested_conflict(folder, f"has a {MARKER_FILENAME} that cannot be read")
+    # A successful `cat` with no output means the marker exists but is empty.
+    if marker.state == "unidentified" or (marker.state == "missing" and res.returncode == 0):
+        raise _nested_conflict(folder, f"has a {MARKER_FILENAME} that does not identify a library")
+
+
+def _list_subfolder_markers(
+    config: AppConfig,
+    remote_dir: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[list[str], str]:
+    """List folders directly below `remote_dir` that hold a marker, plus any failure reason."""
+    # `-H` follows remote_dir itself when it is a symlink; otherwise find would list nothing.
+    depth = ["-mindepth", "2", "-maxdepth", "2"]
+    find_cmd = build_ssh_cmd(config, ["find", "-H", remote_dir, *depth, "-name", MARKER_FILENAME])
+    failure = ""
+    try:
+        res = runner(
+            find_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=MARKER_CHECK_TIMEOUT_SECONDS,
+            check=False,
+        )
+        stdout = res.stdout or ""
+        if res.returncode != 0:
+            failure = f"exit={res.returncode}"
+    except subprocess.TimeoutExpired as exc:
+        # Partial output is bytes on POSIX even with text=True.
+        partial = exc.stdout or ""
+        stdout = partial.decode("utf-8", "replace") if isinstance(partial, bytes) else partial
+        failure = "timed out"
+    suffix = f"/{MARKER_FILENAME}"
+    folders = [ln.removesuffix(suffix) for ln in stdout.split("\n") if ln.endswith(suffix)]
+    return folders, failure
+
+
+def _is_direct_subfolder(folder: str, remote_dir: str) -> bool:
+    try:
+        safe = validate_remote_posix_path(folder)
+    except UnsafePathError:
+        return False
+    return PurePosixPath(safe).parent == PurePosixPath(remote_dir)
+
+
+def _verify_not_nested(
+    config: AppConfig,
+    remote_dir: str,
+    library_uuid: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[str, ...]:
+    """Refuse a folder nested with another library's folder; return listing warnings.
+
+    The parent check is strict. The subfolder listing is best effort, because `find` exits
+    non-zero on NAS system folders it cannot read even when it listed everything else.
+    """
+    for parent in PurePosixPath(remote_dir).parents:
+        if parent != parent.parent:  # skip the filesystem root
+            _check_nested_marker(config, str(parent), library_uuid, runner=runner)
+
+    folders, failure = _list_subfolder_markers(config, remote_dir, runner=runner)
+    for folder in folders:
+        if not _is_direct_subfolder(folder, remote_dir):
+            raise _nested_conflict(
+                folder, f"has a {MARKER_FILENAME} at a path that cannot be checked safely"
+            )
+        _check_nested_marker(config, folder, library_uuid, runner=runner)
+    if not failure:
+        return ()
+    return (
+        f"Could not finish checking subfolders of nas.remote_path for other libraries ({failure})",
+    )
+
+
 def verify_remote_library_marker(
     config: AppConfig,
     library_uuid: str,
     *,
     dry_run: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> None:
-    """Confirm the remote NAS destination belongs to this Photos library UUID."""
+) -> tuple[str, ...]:
+    """Confirm the NAS destination belongs to this library and is not nested with another.
+
+    Returns warnings for checks that could not finish.
+    """
     remote_dir = validate_remote_posix_path(config.nas.remote_path)
     marker_path = remote_marker_path(remote_dir)
     check_cmd = build_ssh_cmd(config, ["test", "-d", remote_dir])
@@ -223,7 +345,7 @@ def verify_remote_library_marker(
                 f"Remote NAS directory belongs to library {marker.library_uuid}, "
                 f"not {library_uuid}. Configure a dedicated remote_path per macOS Photos library."
             )
-        return
+        return _verify_not_nested(config, remote_dir, library_uuid, runner=runner)
     if marker.state == "corrupt":
         raise RemoteLibraryMismatchError(
             f"Corrupt remote marker {MARKER_FILENAME}: {marker.detail}"
@@ -238,8 +360,9 @@ def verify_remote_library_marker(
             "refusing to overwrite it"
         )
 
+    warnings = _verify_not_nested(config, remote_dir, library_uuid, runner=runner)
     if dry_run:
-        return
+        return warnings
     marker_json = json.dumps({"library_uuid": library_uuid, "created_at": time.time()})
     write_cmd = build_ssh_cmd(config, ["tee", marker_path])
     wres = runner(
@@ -252,6 +375,7 @@ def verify_remote_library_marker(
     )
     if wres.returncode != 0:
         raise TransferError(f"Failed to initialize remote marker {MARKER_FILENAME}")
+    return warnings
 
 
 def _resolve_bound_signature(
@@ -606,7 +730,7 @@ def run_transfer(
     sleeper: Callable[[float], None] = time.sleep,
 ) -> TransferRunResult:
     """Execute Phase 2 transfer enforcing skip-list-before-prune and TOCTOU-safe cleanup."""
-    verify_remote_library_marker(config, library_uuid, dry_run=dry_run, runner=runner)
+    warnings = verify_remote_library_marker(config, library_uuid, dry_run=dry_run, runner=runner)
     pre_manifest = capture_spool_manifest(config.spool.dir)
     if not pre_manifest:
         bak_status = (
@@ -614,10 +738,14 @@ def run_transfer(
             if dry_run
             else maybe_backup_export_db(config, library_uuid, runner=runner, sleeper=sleeper)
         )
-        return TransferRunResult(status="empty_spool", db_backup_status=bak_status)
+        return TransferRunResult(
+            status="empty_spool", db_backup_status=bak_status, warnings=warnings
+        )
 
     if dry_run:
-        return TransferRunResult(status="dry_run", files_transferred=len(pre_manifest))
+        return TransferRunResult(
+            status="dry_run", files_transferred=len(pre_manifest), warnings=warnings
+        )
 
     rsync_cmd = build_rsync_cmd(config, config.spool.dir, config.nas.remote_path.rstrip("/") + "/")
     res = runner(
@@ -670,4 +798,5 @@ def run_transfer(
         files_kept_changed=pre_prune_changed + kept_changed,
         synced_uuids_updated=updated,
         db_backup_status=bak_status,
+        warnings=warnings,
     )
