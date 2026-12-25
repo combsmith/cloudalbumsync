@@ -11,18 +11,22 @@ from __future__ import annotations
 import sqlite3
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 
 from ._safe_io import validate_remote_posix_path
 from .exceptions import CloudAlbumSyncError, RemoteCommandNotAllowedError
-from .models import AppConfig, RemoteDriftResult, RemoteProbeResult
+from .models import AppConfig, FileExpectation, RemoteDriftResult, RemoteProbeResult
 from .remote_sample import (
+    HASH_TEMPLATES,
     STAT_TEMPLATES,
+    SidecarVerdicts,
     StatReply,
     batch_paths,
     is_sendable_relpath,
+    is_sidecar,
+    parse_hash_reply,
     parse_stat_reply,
     select_files,
     summarize_drift,
@@ -38,7 +42,10 @@ from .transfer import (
 PROBE_BUDGET_SECONDS = 20.0
 CALL_TIMEOUT_SECONDS = 12.0
 SSH_FAILURE_EXIT = 255
-READ_ONLY_PROGRAMS: frozenset[str] = frozenset({"test", "cat", "df", "uname", "stat"})
+TOOL_MISSING_EXIT = 127
+READ_ONLY_PROGRAMS: frozenset[str] = frozenset(
+    {"test", "cat", "df", "uname", "stat", "sha256sum", "sha256"}
+)
 PROBE_STATES: tuple[str, ...] = (
     "ok",
     "offline",
@@ -224,34 +231,95 @@ def _first_call_state(call: RemoteCallResult) -> str | None:
     return "path_missing" if call.returncode == 1 else "unknown"
 
 
-def _detect_stat_template(probe: _Probe) -> tuple[str, ...] | None:
-    """Fixed `stat` template for the remote system, or None when it is not recognised."""
+def _detect_system(probe: _Probe) -> str:
+    """Remote `uname -s`, or an empty string when it cannot be read."""
     call = probe.call(["uname", "-s"])
     if call.status == "timeout":
         probe.partial = True
-    return STAT_TEMPLATES.get(call.stdout.strip()) if call.returncode == 0 else None
+    return call.stdout.strip() if call.returncode == 0 else ""
 
 
-def _stat_files(probe: _Probe, remote_dir: str, relpaths: Sequence[str]) -> StatReply:
-    """Ask the NAS about each sendable relpath; stop at the first call that fails outright."""
-    base = remote_dir.rstrip("/")
-    by_path = {f"{base}/{rel}": rel for rel in relpaths if is_sendable_relpath(rel)}
-    template = _detect_stat_template(probe) if by_path else None
-    if template is None:
-        return StatReply(sizes={}, missing=frozenset())
-    sizes: dict[str, int] = {}
-    missing: set[str] = set()
-    for batch in batch_paths(template, by_path):
+def _batched_calls(
+    probe: _Probe, template: Sequence[str], paths: Iterable[str]
+) -> Iterator[tuple[list[str], RemoteCallResult]]:
+    """Run `template` over `paths` in batches; stop at the first call that fails outright."""
+    for batch in batch_paths(template, paths):
         call = probe.call([*template, *batch])
         if call.status == "timeout":
             probe.partial = True
         if call.status != "completed" or call.returncode == SSH_FAILURE_EXIT:
-            break
-        # Any absent path makes `stat` exit non-zero, so the output decides, not the exit code.
-        reply = parse_stat_reply(call.stdout, call.stderr, set(batch))
-        sizes.update({by_path[path]: size for path, size in reply.sizes.items()})
-        missing.update(by_path[path] for path in reply.missing)
+            return
+        yield batch, call
+
+
+def _stat_files(probe: _Probe, system: str, by_path: Mapping[str, str]) -> StatReply:
+    """Ask the NAS for the size of each file; `by_path` maps remote paths to relpaths."""
+    sizes: dict[str, int] = {}
+    missing: set[str] = set()
+    template = STAT_TEMPLATES.get(system)
+    if template is not None:
+        for batch, call in _batched_calls(probe, template, by_path):
+            # Any absent path makes `stat` exit non-zero, so the output decides, not the exit code.
+            reply = parse_stat_reply(call.stdout, call.stderr, set(batch))
+            sizes.update({by_path[path]: size for path, size in reply.sizes.items()})
+            missing.update(by_path[path] for path in reply.missing)
     return StatReply(sizes=sizes, missing=frozenset(missing))
+
+
+def _hash_files(probe: _Probe, system: str, by_path: Mapping[str, str]) -> dict[str, str]:
+    """SHA-256 by relpath for every file the NAS could hash; empty without a supported tool."""
+    hashes: dict[str, str] = {}
+    template = HASH_TEMPLATES.get(system)
+    if template is not None:
+        for batch, call in _batched_calls(probe, template, by_path):
+            if call.returncode == TOOL_MISSING_EXIT:
+                break
+            reply = parse_hash_reply(call.stdout, set(batch))
+            hashes.update({by_path[path]: digest for path, digest in reply.items()})
+    return hashes
+
+
+def _replaced_since(
+    config: AppConfig,
+    store: SyncStateStore,
+    baselines: Mapping[str, FileExpectation],
+    suspects: Iterable[str],
+) -> frozenset[str]:
+    """Suspects that were exported or transferred again after `baselines` was read."""
+    # Spool first: `cas flush` commits the new baseline before it prunes the spool file, so a
+    # file already gone from the spool is certain to show its new baseline below.
+    spooled = capture_spool_manifest(config.spool.dir)
+    latest = store.list_file_expectations()
+    return frozenset(
+        rel for rel in suspects if rel in spooled or latest.get(rel) != baselines.get(rel)
+    )
+
+
+def _check_sidecars(
+    probe: _Probe,
+    store: SyncStateStore,
+    system: str,
+    by_path: Mapping[str, str],
+    sizes: Mapping[str, int],
+    baselines: Mapping[str, FileExpectation],
+) -> SidecarVerdicts:
+    """Hash sampled sidecars present on the NAS and re-check every mismatch before reporting."""
+    sidecars = {rel: e for rel, e in baselines.items() if is_sidecar(rel)}
+    recorded = {rel: e.xmp_sha256 for rel, e in sidecars.items() if e.xmp_sha256}
+    to_hash = {path: rel for path, rel in by_path.items() if rel in recorded and rel in sizes}
+    hashes = _hash_files(probe, system, to_hash)
+    matched = frozenset(rel for rel, digest in hashes.items() if digest == recorded[rel])
+    differing = hashes.keys() - matched
+    resized = {rel for rel, e in sidecars.items() if sizes.get(rel, e.st_size) != e.st_size}
+    verdicts = SidecarVerdicts(recorded=frozenset(recorded), matched=matched)
+    suspects = differing | (resized - matched)
+    if not suspects:
+        return verdicts
+    try:
+        replaced = _replaced_since(probe.config, store, baselines, suspects)
+    except (sqlite3.Error, ValueError, TypeError):
+        return verdicts  # unconfirmed changes stay "not verified"
+    return replace(verdicts, changed=frozenset(differing - replaced), replaced=replaced)
 
 
 def _check_sample(
@@ -261,14 +329,21 @@ def _check_sample(
     store = SyncStateStore(probe.config.state_dir, read_only=True)
     try:
         assets = store.list_synced().values()
-        baselines = {rel: e.st_size for rel, e in store.list_file_expectations().items()}
+        expectations = store.list_file_expectations()
     except (sqlite3.Error, ValueError, TypeError):
         return RemoteDriftResult(state="unknown")
     spooled = capture_spool_manifest(probe.config.spool.dir)
     relpaths = select_files(assets, library_uuid, day, spooled)
     if not relpaths:
         return None
-    return summarize_drift(relpaths, _stat_files(probe, remote_dir, relpaths), baselines)
+    baselines = {rel: expectations[rel] for rel in relpaths if rel in expectations}
+    base = remote_dir.rstrip("/")
+    by_path = {f"{base}/{rel}": rel for rel in relpaths if is_sendable_relpath(rel)}
+    system = _detect_system(probe) if by_path else ""
+    reply = _stat_files(probe, system, by_path)
+    sidecars = _check_sidecars(probe, store, system, by_path, reply.sizes, baselines)
+    recorded_sizes = {rel: e.st_size for rel, e in baselines.items()}
+    return summarize_drift(relpaths, reply, recorded_sizes, sidecars)
 
 
 def probe_remote(
