@@ -4,6 +4,7 @@ import unicodedata
 from pathlib import Path
 
 import httpx
+import pytest
 
 from cloudalbumsync.immich import ExportDbPathIndex, ImmichClient
 from cloudalbumsync.ledger import ProvenanceLedger
@@ -173,3 +174,160 @@ def test_op_hash_distinguishes_plus_in_album_names() -> None:
         )
 
     assert digest(("Immich/A", "Immich/B")) != digest(("Immich/A+Immich/B",))
+
+
+def _snap(uid: str, albums: tuple[str, ...]) -> PhotoSnapshotItem:
+    return PhotoSnapshotItem(
+        uuid=uid,
+        original_filename="IMG_0001.heic",
+        date="2026-12-23",
+        albums=albums,
+        keywords=(),
+        favorite=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("album", "folder_on", "folder_off"),
+    [
+        ("Immich/Travel/2026-Alps", True, True),
+        ("Immich/Trips", True, True),
+        ("Immich/Keep", False, False),  # full path protected
+        ("Immich/Keep/Sub", False, True),  # parent path protected
+        ("Immich/Family/Private", False, True),  # leaf title protected
+        ("Immich/Private", False, True),  # leaf title protected (single folder)
+        ("Immich", False, False),  # parent of managed paths but no managed prefix
+        ("Travel/Immich/2026-Alps", False, False),  # no managed prefix on full path
+        ("", False, False),
+        (unicodedata.normalize("NFD", "Immich/Caf\u00e9/Keep\u00e9"), False, True),
+    ],
+)
+def test_is_managed_album_folder_aware_mode(
+    tmp_path: Path, album: str, folder_on: bool, folder_off: bool
+) -> None:
+    protected = (
+        "Immich/Keep",
+        "Private",
+        unicodedata.normalize("NFC", "Keep\u00e9"),
+    )
+    on = ProvenanceLedger(tmp_path / "on", protected_albums=protected, folder_albums=True)
+    off = ProvenanceLedger(tmp_path / "off", protected_albums=protected)
+    assert off.folder_albums is False
+    assert on.is_managed_album(album) is folder_on
+    assert off.is_managed_album(album) is folder_off
+
+
+def test_is_managed_album_folder_mode_protects_parent_for_can_remove(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(
+        tmp_path / "state", protected_albums=("Immich/Travel",), folder_albums=True
+    )
+    ledger.append_entries(
+        [
+            LedgerEntry(
+                uuid=U1,
+                op_hash="h1",
+                status="confirmed_in_sqlite",
+                timestamp=1.0,
+                albums_added=("Immich/Travel/2026-Alps", "Immich/Other/2026-Alps"),
+            )
+        ]
+    )
+    assert ledger.can_remove_album(U1, "Immich/Travel/2026-Alps") is False
+    assert ledger.can_remove_album(U1, "Immich/Other/2026-Alps") is True
+
+
+def test_foldered_write_confirmed_via_joined_snapshot_path(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(tmp_path / "state")
+    ledger.append_entries(
+        [
+            LedgerEntry(
+                uuid=U1,
+                op_hash="h_alps",
+                status="pending_sqlite_visibility",
+                timestamp=1.0,
+                albums_added=("Immich/Travel/2026-Alps",),
+                watermark=1.0,
+            )
+        ]
+    )
+    snap = {U1: _snap(U1, ("2026-Alps", "Immich/Travel/2026-Alps"))}
+    added, quarantined = ledger.reconcile_snapshot_confirmation(snap, watermark=2.0, now_ts=5.0)
+    assert (added, quarantined) == (0, set())
+    assert ledger.read_entries()[-1].status == "confirmed_in_sqlite"
+
+
+@pytest.mark.parametrize("folder_albums", [False, True])
+def test_upgrade_snapshot_with_joined_paths_creates_zero_tombstones(
+    tmp_path: Path, folder_albums: bool
+) -> None:
+    ledger = ProvenanceLedger(tmp_path / "state", folder_albums=folder_albums)
+    # Pre-upgrade snapshot: plain titles only, including a user's own prefixed album that
+    # already sits in a Photos folder `Personal`.
+    before = {
+        U1: _snap(U1, ("Immich/Mine", "Immich/Trips")),
+        U2: _snap(U2, ("2026-Alps",)),
+    }
+    assert ledger.reconcile_snapshot_confirmation(before, watermark=1.0, now_ts=1.0)[0] == 0
+    # First post-upgrade snapshot adds joined paths without dropping plain titles.
+    after = {
+        U1: _snap(U1, ("Immich/Mine", "Immich/Trips", "Personal/Immich/Mine")),
+        U2: _snap(U2, ("2026-Alps", "Immich/Travel/2026-Alps")),
+    }
+    added, _ = ledger.reconcile_snapshot_confirmation(after, watermark=2.0, now_ts=2.0)
+    assert added == 0
+    assert ledger.load_tombstones() == set()
+    # A later snapshot that is unchanged still records nothing.
+    added, _ = ledger.reconcile_snapshot_confirmation(after, watermark=3.0, now_ts=3.0)
+    assert added == 0
+    assert ledger.load_tombstones() == set()
+
+
+def test_nfd_readback_confirms_nfc_ledger_write_without_tombstone(tmp_path: Path) -> None:
+    nfc_name = unicodedata.normalize("NFC", "Immich/Caf\u00e9/2026-Alps")
+    nfd_name = unicodedata.normalize("NFD", nfc_name)
+    assert nfc_name != nfd_name
+    ledger = ProvenanceLedger(tmp_path / "state", folder_albums=True)
+    ledger.append_entries(
+        [
+            LedgerEntry(
+                uuid=U1,
+                op_hash="h_cafe",
+                status="pending_sqlite_visibility",
+                timestamp=1.0,
+                albums_added=(nfc_name,),
+                watermark=1.0,
+            )
+        ]
+    )
+    nfd_snap = {U1: _snap(U1, ("2026-Alps", nfd_name))}
+    added, quarantined = ledger.reconcile_snapshot_confirmation(nfd_snap, watermark=2.0, now_ts=2.0)
+    assert (added, quarantined) == (0, set())
+    last = ledger.read_entries()[-1]
+    assert last.status == "confirmed_in_sqlite"
+    # The ledger key is never rewritten to another spelling.
+    assert last.albums_added == (nfc_name,)
+
+    # Photos flipping spelling between snapshots is not a user deletion.
+    nfc_snap = {U1: _snap(U1, ("2026-Alps", nfc_name))}
+    added, _ = ledger.reconcile_snapshot_confirmation(nfc_snap, watermark=3.0, now_ts=3.0)
+    assert added == 0
+    # A real deletion of the foldered album still tombstones the snapshot's name.
+    gone = {U1: _snap(U1, ())}
+    added, _ = ledger.reconcile_snapshot_confirmation(gone, watermark=4.0, now_ts=4.0)
+    assert added == 1
+    assert (U1, "album", nfc_name) in ledger.load_tombstones()
+
+
+def test_bridge_removal_marker_cleared_when_other_spelling_absent(tmp_path: Path) -> None:
+    nfc_name = unicodedata.normalize("NFC", "Immich/Caf\u00e9")
+    nfd_name = unicodedata.normalize("NFD", nfc_name)
+    ledger = ProvenanceLedger(tmp_path / "state")
+    ledger.record_bridge_removals([(U1, nfc_name)], now_ts=1.0)
+    still_there = {U1: _snap(U1, (nfd_name,))}
+    ledger.reconcile_snapshot_confirmation(still_there, watermark=2.0, now_ts=2.0)
+    assert (U1, nfc_name) in ledger._load_bridge_removals()
+    gone = {U1: _snap(U1, ())}
+    added, _ = ledger.reconcile_snapshot_confirmation(gone, watermark=3.0, now_ts=3.0)
+    assert added == 0
+    assert ledger.load_tombstones() == set()
+    assert ledger._load_bridge_removals() == {}

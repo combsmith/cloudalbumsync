@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import ast
+import contextlib
+import io
 import json
 import subprocess
+import sys
+import types
+import unicodedata
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -19,6 +26,7 @@ from cloudalbumsync.models import (
     WritebackOperation,
 )
 from cloudalbumsync.photos_jxa import (
+    SNAPSHOT_PY_SNIPPET,
     apply_jxa_batches,
     refresh_photos_snapshot,
     run_photokit_removals,
@@ -261,3 +269,102 @@ def test_run_photokit_removals_timeout_retains_intents(tmp_path: Path) -> None:
     with pytest.raises(MetadataBridgeError, match="retained"):
         run_photokit_removals(ops, config=cfg, ledger=ledger, runner=runner, helper_path=helper)
     assert ledger._load_bridge_removals()[(U1, "Immich/Trips")]["status"] == "intent"
+
+
+class _StubAlbumInfo:
+    def __init__(self, title: str, folder_names: list[str]) -> None:
+        self.title = title
+        self.folder_names = folder_names
+
+
+class _StubPhoto:
+    def __init__(self, uuid: str, album_info: list[_StubAlbumInfo]) -> None:
+        self.uuid = uuid.lower()
+        self.original_filename = "a.heic"
+        self.date = datetime(2026, 12, 23, tzinfo=UTC)
+        self.date_modified = None
+        self.album_info = album_info
+        self.albums = [a.title for a in album_info]
+        self.keywords = ["immich:trip"]
+        self.favorite = True
+
+
+def _run_snapshot_snippet(
+    monkeypatch: pytest.MonkeyPatch, photos: list[_StubPhoto]
+) -> dict[str, dict[str, object]]:
+    stub = types.ModuleType("osxphotos")
+    seen: dict[str, str] = {}
+
+    class PhotosDB:
+        def __init__(self, dbfile: str) -> None:
+            seen["dbfile"] = dbfile
+
+        def photos(self) -> list[_StubPhoto]:
+            return photos
+
+    stub.PhotosDB = PhotosDB  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "osxphotos", stub)
+    monkeypatch.setattr(sys, "argv", ["-c", "/tmp/Library.photoslibrary"])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        exec(compile(SNAPSHOT_PY_SNIPPET, "<snapshot>", "exec"), {"__name__": "__main__"})
+    assert seen["dbfile"] == "/tmp/Library.photoslibrary"
+    result: dict[str, dict[str, object]] = json.loads(out.getvalue())
+    return result
+
+
+def test_snapshot_snippet_adds_joined_folder_paths_and_keeps_plain_titles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    photos = [
+        _StubPhoto(
+            U1,
+            [
+                _StubAlbumInfo("2026-Alps", ["Immich", "Travel"]),
+                _StubAlbumInfo("Flat", []),
+                _StubAlbumInfo("Immich/Mine", ["Personal"]),
+                _StubAlbumInfo("Leaf", ["Bad/Folder"]),
+                _StubAlbumInfo("Orphan", ["", "Immich"]),
+            ],
+        ),
+        _StubPhoto(U2, [_StubAlbumInfo("Immich/Trips", [])]),
+    ]
+    items = _run_snapshot_snippet(monkeypatch, photos)
+    assert items[U1]["albums"] == [
+        "2026-Alps",
+        "Flat",
+        "Immich/Mine",
+        "Immich/Travel/2026-Alps",
+        "Leaf",
+        "Orphan",
+    ]
+    # Albums outside folders are unchanged.
+    assert items[U2]["albums"] == ["Immich/Trips"]
+    assert items[U2]["uuid"] == U2
+    assert items[U2]["keywords"] == ["immich:trip"]
+    assert items[U2]["mod_ts"] == 0.0
+
+
+def test_snapshot_snippet_tolerates_missing_album_info(monkeypatch: pytest.MonkeyPatch) -> None:
+    photo = _StubPhoto(U1, [])
+    photo.albums = ["Immich/Trips"]
+    photo.album_info = None  # type: ignore[assignment]
+    items = _run_snapshot_snippet(monkeypatch, [photo])
+    assert items[U1]["albums"] == ["Immich/Trips"]
+
+
+def test_snapshot_snippet_keeps_nfd_folder_spelling(monkeypatch: pytest.MonkeyPatch) -> None:
+    nfd_folder = unicodedata.normalize("NFD", "Caf\u00e9")
+    photos = [_StubPhoto(U1, [_StubAlbumInfo("Alps", ["Immich", nfd_folder])])]
+    items = _run_snapshot_snippet(monkeypatch, photos)
+    assert f"Immich/{nfd_folder}/Alps" in items[U1]["albums"]  # type: ignore[operator]
+
+
+def test_snapshot_snippet_is_self_contained() -> None:
+    imported: set[str] = set()
+    for node in ast.walk(ast.parse(SNAPSHOT_PY_SNIPPET)):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+    assert imported <= {"json", "sys", "osxphotos"}
