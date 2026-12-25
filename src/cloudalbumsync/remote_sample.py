@@ -182,7 +182,11 @@ def parse_stat_reply(stdout: str, stderr: str, asked: Collection[str]) -> StatRe
         line = raw_line.removesuffix("\r")
         error = _STAT_ERROR_RE.fullmatch(line.removesuffix(_NOT_FOUND_SUFFIX))
         if error and line.endswith(_NOT_FOUND_SUFFIX):
-            missing.update(p for p in _path_candidates(error.group(1)) if p in asked)
+            operand = error.group(1)
+            if operand in asked:
+                missing.add(operand)
+            else:
+                missing.update(p for p in _path_candidates(operand) if p in asked and p != operand)
     return StatReply(sizes=sizes, missing=frozenset(missing - sizes.keys()))
 
 
