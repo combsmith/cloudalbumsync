@@ -88,7 +88,7 @@
 
 3. `cas setup` stores the Immich API key for you. On the manual path, configure it via environment variable (`CLOUDALBUMSYNC_IMMICH_API_KEY`), `~/.config/cloudalbumsync/secrets.env` (mode `0600`), or macOS Keychain (`security add-generic-password -s cloudalbumsync -a immich -w`). For unattended `launchd` jobs, prefer the `0600` secrets file so locked keychains never stall background runs.
 
-4. Mount your NAS export directory inside Immich **read-only (`:ro`)** as an External Library so Immich never mutates exported media or `.xmp` sidecars, then set `immich.external_root` to that container path.
+4. Mount your NAS export directory inside Immich **read-only (`:ro`)** as an External Library so Immich never mutates exported media or `.xmp` sidecars, then set `immich.external_root` to that container path. See [Read-Only or Read-Write Mount](#read-only-or-read-write-mount) for what each choice costs.
 
    When several Photos libraries share a NAS, give each one its own folder, side by side, and create one Immich External Library per folder:
 
@@ -129,8 +129,8 @@
 | `cas pause [--hours N \| --indefinite] [--reason TEXT]` | Hold `sync`, `export` and `flush`, including scheduled runs, for 4 hours, `N` hours, or until `cas resume` |
 | `cas resume` | Clear the saved pause |
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
-| `cas status [--json \| --swiftbar \| --html PATH] [--sandbox]` | Render four-layer health status |
-| `cas doctor [--redact] [--json]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity, profiles that share paths) |
+| `cas status [--json \| --swiftbar \| --html PATH] [--sandbox] [--probe-remote]` | Render four-layer health status |
+| `cas doctor [--redact] [--json] [--probe-remote]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity, profiles that share paths) and show a fix for each NAS or Immich finding |
 | `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only |
 | `cas doctor --schema-fingerprint` | Print only the layout of your Photos database as JSON, safe to post in public (see [below](#sharing-your-photos-database-layout)) |
 | `cas launchd {render,install,uninstall,status}` | Manage `Aqua` LaunchAgents; `install` also records the Python binary that holds your privacy grants |
@@ -226,6 +226,27 @@ These folders remain. The spool can hold photos that are not on your NAS yet, so
 - State: `~/Library/Application Support/CloudAlbumSync`
 - Spool: `~/Library/Caches/CloudAlbumSync/spool`
 
+## Checking the NAS Copy
+
+`cas doctor --probe-remote` and `cas status --probe-remote` also check the NAS over SSH. The probe only reads. It reports whether the NAS is reachable, whether the folder belongs to this library, and the free space, and it compares a sample of synced files and `.xmp` sidecars with what was sent.
+
+- `cas doctor` lists a fix under `hints` for each problem the probe or the Immich check found.
+- Each probe saves its states, counts and check time in `remote_probe.json` in `state_dir` (mode `0600`). The file holds no file names, host, user or remote path.
+- Without the flag, `cas doctor` and the MCP tool `cas_doctor_report` start no SSH. They show the last saved result and its age as `last_nas_probe`. It is history, so it never changes a layer status.
+
+## Read-Only or Read-Write Mount
+
+How you mount the NAS folder in Immich decides what happens when you edit tags, ratings or descriptions there:
+
+| Mount | What Immich does | Effect |
+| --- | --- | --- |
+| `:ro` (recommended) | Cannot write the `.xmp` sidecar | Exported files stay as sent, but edits to tags, ratings and descriptions in Immich may not be saved, and Immich shows no error. The bridge copies Immich tags to Photos as keywords, so a tag that was not saved never reaches Photos. |
+| `:rw` | Can rewrite the `.xmp` sidecar | Edits are saved, but sidecars on the NAS no longer match what CloudAlbumSync sent, and `--probe-remote` reports them as changed. |
+
+Immich describes this in its [XMP sidecars documentation](https://docs.immich.app/features/xmp-sidecars).
+
+Each bridge run reminds you to use `:ro`. If the last saved probe found changed sidecars, the warning cites that result instead. If you chose `:rw` on purpose, set `immich.expect_readonly_mount: false` to silence both. The probe still reports changed sidecars.
+
 ## Nested Photos Folders (Experimental)
 
 By default, an Immich album named `Immich/Travel/2026-Alps` becomes one flat Photos album with that full title. To create new albums inside Photos folders instead (`Immich` > `Travel` > `2026-Alps`), opt in:
@@ -302,7 +323,7 @@ Start the `stdio`-only MCP server (no HTTP listener exposed):
 CLOUDALBUMSYNC_SANDBOX=1 cloudalbumsync-mcp
 ```
 
-Exposed read-only tools: `cas_health_status`, `cas_doctor_report`, `cas_spool_summary`, `cas_problem_assets`, and `cas_recent_ledger_entries`. All dynamic strings are sanitized and redacted before returning.
+Exposed read-only tools: `cas_health_status`, `cas_doctor_report`, `cas_spool_summary`, `cas_problem_assets`, and `cas_recent_ledger_entries`. All dynamic strings are sanitized and redacted before returning. `cas_doctor_report` includes the last saved NAS probe; the server never connects to the NAS itself.
 
 ## Privacy & Security
 

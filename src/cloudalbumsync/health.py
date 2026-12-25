@@ -43,6 +43,7 @@ from .models import (
 from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .profiles import check_isolation
+from .remediation import canary_hints, probe_hints
 from .remote_probe import Runner
 from .remote_sample import redact_drift
 from .run_gate import ExportHold, load_export_hold
@@ -62,6 +63,8 @@ from .tcc_identity import (
     doctor_check,
 )
 from .transfer import LAST_BACKUP_STAMP
+
+LAST_PROBE_CHECK = "last_nas_probe"
 
 
 def evaluate_health(
@@ -309,6 +312,7 @@ def _canary_details(canary: ImmichCanary | None, now: float) -> dict[str, Any]:
         **asdict(canary),
         "match_rate": canary.match_rate,
         "age_seconds": max(0.0, now - canary.checked_at),
+        "full_sweep_age_seconds": max(0.0, now - canary.full_sweep_at),
     }
 
 
@@ -316,6 +320,8 @@ def _fmt_canary(canary: ImmichCanary | None, now: float) -> str:
     if canary is None:
         return "Immich canary not available"
     age = f"checked {max(0.0, now - canary.checked_at) / 3600:.1f}h ago"
+    if canary.full_sweep_at < canary.checked_at:
+        age += f", full sweep {max(0.0, now - canary.full_sweep_at) / 3600:.1f}h ago"
     text = f"Immich canary {canary.state} ({age})"
     if not canary.warnings:
         return text
@@ -349,13 +355,15 @@ def run_doctor(
 ) -> dict[str, Any]:
     """Run local diagnostic checks and optionally scrub identifiers/secrets/UUIDs.
 
-    SSH is only started when `probe_remote` is set, and Immich is only contacted when
-    `probe_immich` is set. The interpreter identity is only compared here, never saved: the
+    SSH is only started when `probe_remote` is set, and that result is saved; otherwise the last
+    saved result is shown as history and never affects a layer status. Immich is only contacted
+    when `probe_immich` is set. The interpreter identity is only compared here, never saved: the
     read-only MCP server calls this function too.
     """
     if identity is None:
         identity = check_identity(config.state_dir)
     checks: dict[str, Any] = {}
+    save_problem = ""
     try:
         checks["osxphotos_version"] = check_osxphotos_cli()
     except CanaryFailedError as exc:
@@ -375,11 +383,22 @@ def run_doctor(
     nas_probe = (
         remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
     )
+    if nas_probe is not None:
+        save_problem = remote_probe.save_probe(config.state_dir, nas_probe)
     if redact and nas_probe is not None and nas_probe.drift is not None:
         nas_probe = replace(nas_probe, drift=redact_drift(nas_probe.drift))
     report = evaluate_health(config, nas_probe=nas_probe, identity=identity).to_dict()
     existing = report.get("checks")
-    report["checks"] = {**(existing if isinstance(existing, dict) else {}), **checks}
+    checks = {**(existing if isinstance(existing, dict) else {}), **checks}
+    if nas_probe is None:
+        checks[LAST_PROBE_CHECK] = _last_probe_check(config, report["generated_at"])
+    else:
+        _add_hints(checks["nas_probe"], probe_hints(nas_probe))
+        if save_problem:
+            checks["nas_probe"]["save_problem"] = save_problem
+    canary = checks.get("immich_canary", {})
+    _add_hints(canary, canary_hints(canary.get("warnings", ())))
+    report["checks"] = checks
     if redact:
         return dict(_redact_obj(report, _configured_literals(config)))
     return report
@@ -463,6 +482,20 @@ def _isolation_check(config: AppConfig) -> dict[str, Any]:
     return check
 
 
+def _last_probe_check(config: AppConfig, now: float) -> dict[str, Any]:
+    saved = remote_probe.load_saved_probe(config.state_dir)
+    if saved is None:
+        return {"state": "not_available"}
+    check = {**saved.to_dict(), "age_seconds": saved.age_seconds(now)}
+    _add_hints(check, probe_hints(saved.result))
+    return check
+
+
+def _add_hints(check: dict[str, Any], hints: list[dict[str, str]]) -> None:
+    if hints:
+        check["hints"] = hints
+
+
 def _configured_literals(config: AppConfig) -> dict[str, str]:
     """Configured NAS identifiers that generic redaction patterns cannot recognize."""
     path = config.nas.remote_path
@@ -475,7 +508,7 @@ def _configured_literals(config: AppConfig) -> dict[str, str]:
 
 
 # Fixed program-defined values that a NAS host or user name could match by coincidence.
-_ENUM_KEYS = frozenset({"overall", "status", "layer", "state"})
+_ENUM_KEYS = frozenset({"overall", "status", "layer", "state", "finding", "hint"})
 
 
 def _redact_obj(value: Any, literals: dict[str, str]) -> Any:

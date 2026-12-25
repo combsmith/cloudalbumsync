@@ -14,6 +14,7 @@ import errno
 import fcntl
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
@@ -397,6 +398,21 @@ def bounded_iter_jsonl(
         if not isinstance(parsed, dict):
             raise ValueError(f"{source}:{line_no} must be a JSON object")
         yield parsed
+
+
+def is_count(value: object) -> bool:
+    """True for a non-negative JSON integer (booleans excluded)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def is_timestamp(value: object) -> bool:
+    """True for a finite JSON number that fits a float (booleans excluded)."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def validate_ssh_user(user: str) -> str:

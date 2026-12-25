@@ -30,7 +30,13 @@ from .config import (
 )
 from .credentials import resolve_config_api_key
 from .exceptions import CloudAlbumSyncError, ConfigError, ImmichApiError, UnsafePathError
-from .health import evaluate_health, render_dashboard_html, render_swiftbar, run_doctor
+from .health import (
+    LAST_PROBE_CHECK,
+    evaluate_health,
+    render_dashboard_html,
+    render_swiftbar,
+    run_doctor,
+)
 from .immich import (
     OFFLINE_PAGE_SIZE,
     ExportDbPathIndex,
@@ -70,7 +76,7 @@ from .profiles import (
     profile_from_config_path,
 )
 from .reconciler import reconcile_operations
-from .remote_probe import probe_remote
+from .remote_probe import load_saved_probe, probe_remote, save_probe
 from .run_gate import (
     AUTOMATIC_HOLD_STATUSES,
     EXPORT_HOLD_FILE,
@@ -310,9 +316,7 @@ def _bridge_warnings(
 ) -> tuple[str, ...]:
     warnings: list[str] = []
     if config.immich.expect_readonly_mount:
-        warnings.append(
-            "Ensure Immich external library is mounted :ro to prevent XMP sidecar ping-pong."
-        )
+        warnings.append(_mount_warning(config))
     if unverified_albums:
         names = ", ".join(terminal_safe_text(name) for name in sorted(unverified_albums))
         warnings.append(
@@ -325,6 +329,20 @@ def _bridge_warnings(
             "planned; check immich.external_root and that Immich has scanned the library."
         )
     return tuple(warnings)
+
+
+def _mount_warning(config: AppConfig) -> str:
+    """Cite changed sidecars from the last saved NAS probe, else the standing reminder."""
+    saved = load_saved_probe(config.state_dir)
+    drift = saved.result.drift if saved is not None else None
+    if saved is None or drift is None or not drift.sidecars.changed:
+        return "Ensure Immich external library is mounted :ro to prevent XMP sidecar ping-pong."
+    hours = saved.age_seconds(time.time()) / 3600
+    return (
+        f"The last NAS probe ({hours:.1f}h ago) found {drift.sidecars.changed} of "
+        f"{drift.sidecars.checked} sampled XMP sidecars changed on the NAS (likely cause: Immich "
+        "external library mounted read-write). Mount it :ro to stop XMP sidecar ping-pong."
+    )
 
 
 BridgeRecords = tuple[list[dict[str, object]], frozenset[str]]
@@ -570,6 +588,9 @@ def _handle_status(args: argparse.Namespace) -> None:
     nas_probe = None
     if cfg is not None and args.probe_remote:
         nas_probe = probe_remote(cfg, _local_library_uuid(cfg))
+        problem = save_probe(cfg.state_dir, nas_probe)
+        if problem:
+            print(f"Note: {problem}", file=sys.stderr)
     report = evaluate_health(cfg, sandbox=args.sandbox, nas_probe=nas_probe)
     if args.swiftbar:
         sys.stdout.write(render_swiftbar(report))
@@ -640,7 +661,8 @@ def _check_failed(value: Any) -> bool:
 
 
 def _has_error_check(checks: dict[str, Any]) -> bool:
-    return any(_check_failed(value) for value in checks.values())
+    """True when a current check failed; the saved NAS probe is history and never counts."""
+    return any(_check_failed(v) for name, v in checks.items() if name != LAST_PROBE_CHECK)
 
 
 def _select_profile(args: argparse.Namespace) -> str | None:

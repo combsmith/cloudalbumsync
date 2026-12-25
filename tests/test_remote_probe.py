@@ -6,15 +6,18 @@ import hashlib
 import json
 import shlex
 import sqlite3
+import stat
 import subprocess
+import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from cloudalbumsync.cli import main
+from cloudalbumsync.cli import _bridge_warnings, _has_error_check, main
 from cloudalbumsync.exceptions import CanaryFailedError, RemoteCommandNotAllowedError
 from cloudalbumsync.health import _redact_obj, evaluate_health, run_doctor
 from cloudalbumsync.models import (
@@ -32,16 +35,20 @@ from cloudalbumsync.models import (
     SpoolConfig,
     SyncedAssetRecord,
 )
+from cloudalbumsync.remediation import HINTS, probe_hints
 from cloudalbumsync.remote_probe import (
     CALL_TIMEOUT_SECONDS,
     PROBE_BUDGET_SECONDS,
     PROBE_STATES,
     READ_ONLY_PROGRAMS,
+    REMOTE_PROBE_FILE,
     ProbeBudget,
     classify_ssh_failure,
+    load_saved_probe,
     parse_df_available_bytes,
     probe_remote,
     run_remote_readonly,
+    save_probe,
 )
 from cloudalbumsync.sanitizers import redact_literal_tokens
 from cloudalbumsync.sync_db import SYNC_STATE_DB_NAME, SyncStateStore
@@ -1207,6 +1214,233 @@ def test_doctor_redacts_changed_sidecar_names(tmp_path: Path) -> None:
     assert drift["examples"] == [{"issue": "sidecar_changed", "relpath": "2024/07/05/<FILE>.xmp"}]
     assert drift["sidecars"]["state"] == "changed"
     assert "Anna" not in json.dumps(report)
+
+
+# --- saved result --------------------------------------------------------------------------
+
+NOW = 1_800_000_000.0
+FOUND = RemoteDriftResult(
+    state="drift",
+    checked=9,
+    missing=1,
+    not_verified=2,
+    examples=(DriftExample("missing", PHOTO), DriftExample("sidecar_changed", XMP)),
+    sidecars=SidecarCheckResult("changed", checked=4, changed=2),
+)
+WITH_DRIFT = RemoteProbeResult(
+    state="ok", reachable=True, free_bytes=7, commands_run=5, drift=FOUND
+)
+
+
+def _doctor(cfg: AppConfig, **kwargs: Any) -> dict[str, Any]:
+    canary_a, canary_b = _no_canary()
+    with canary_a, canary_b:
+        return run_doctor(cfg, **kwargs)
+
+
+def test_saved_probe_round_trip_holds_no_paths(tmp_path: Path) -> None:
+    state_dir = tmp_path.resolve() / "state"
+    assert save_probe(state_dir, WITH_DRIFT, now_ts=NOW) == ""
+    path = state_dir / REMOTE_PROBE_FILE
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    text = path.read_text(encoding="utf-8")
+    assert "Anna" not in text and "examples" not in text and "/" not in text
+    saved = load_saved_probe(state_dir)
+    assert saved is not None and saved.checked_at == NOW
+    assert saved.result == replace(WITH_DRIFT, drift=replace(FOUND, examples=()))
+
+
+@pytest.mark.parametrize("state", PROBE_STATES)
+def test_every_state_can_be_saved_and_loaded(tmp_path: Path, state: str) -> None:
+    result = _probe_result(state, partial=True)
+    save_probe(tmp_path.resolve(), result, now_ts=NOW)
+    saved = load_saved_probe(tmp_path.resolve())
+    assert saved is not None and saved.result == result
+
+
+def _altered(section: str, key: str, value: Any) -> str:
+    raw: dict[str, Any] = {
+        "state": "ok",
+        "reachable": True,
+        "partial": False,
+        "free_bytes": None,
+        "commands_run": 1,
+        "checked_at": NOW,
+        "drift": {
+            "state": "ok",
+            "checked": 1,
+            "missing": 0,
+            "size_mismatch": 0,
+            "no_baseline": 0,
+            "not_verified": 0,
+            "sidecars": {"state": "ok", "checked": 1, "changed": 0, "not_verified": 0},
+        },
+    }
+    target = raw
+    for part in filter(None, section.split(".")):
+        target = target[part]
+    target[key] = value
+    return json.dumps(raw)
+
+
+def test_unaltered_record_is_valid(tmp_path: Path) -> None:
+    path = tmp_path.resolve() / REMOTE_PROBE_FILE
+    path.write_text(_altered("", "state", "ok"), encoding="utf-8")
+    assert load_saved_probe(path.parent) is not None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        "[]",
+        "{}",
+        "[" * 100_000,
+        " " * (70 * 1024) + "{}",
+        _altered("", "state", "bogus"),
+        _altered("", "state", []),
+        _altered("", "reachable", 1),
+        _altered("", "partial", "no"),
+        _altered("", "free_bytes", -1),
+        _altered("", "commands_run", True),
+        _altered("", "checked_at", float("nan")),
+        _altered("", "checked_at", "now"),
+        _altered("", "checked_at", 10**400),
+        _altered("", "drift", []),
+        _altered("drift", "state", "bogus"),
+        _altered("drift", "missing", "1"),
+        _altered("drift", "sidecars", None),
+        _altered("drift.sidecars", "state", "bogus"),
+        _altered("drift.sidecars", "changed", 2),
+    ],
+)
+def test_corrupt_saved_probe_is_not_available(tmp_path: Path, content: str) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    (cfg.state_dir / REMOTE_PROBE_FILE).write_text(content, encoding="utf-8")
+    assert _doctor(cfg)["checks"]["last_nas_probe"] == {"state": "not_available"}
+
+
+def test_missing_or_symlinked_saved_probe_is_not_available(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    assert _doctor(cfg)["checks"]["last_nas_probe"] == {"state": "not_available"}
+    assert load_saved_probe(tmp_path.resolve() / "absent") is None
+    save_probe(tmp_path.resolve() / "elsewhere", WITH_DRIFT)
+    (cfg.state_dir / REMOTE_PROBE_FILE).symlink_to(
+        tmp_path.resolve() / "elsewhere" / REMOTE_PROBE_FILE
+    )
+    assert _doctor(cfg)["checks"]["last_nas_probe"] == {"state": "not_available"}
+
+
+@pytest.mark.parametrize("redact", [False, True])
+def test_doctor_without_flag_shows_saved_result_as_history(tmp_path: Path, redact: bool) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    before = _doctor(cfg)
+    save_probe(cfg.state_dir, WITH_DRIFT, now_ts=time.time() - 7200)
+    with patch("cloudalbumsync.remote_probe.probe_remote") as probe:
+        report = _doctor(cfg, redact=redact)
+    probe.assert_not_called()
+    last = report["checks"]["last_nas_probe"]
+    assert last["age_seconds"] == pytest.approx(7200, abs=60)
+    assert last["drift"]["sidecars"]["changed"] == 2
+    assert last["hints"] == probe_hints(WITH_DRIFT)
+    assert "nas_probe" not in report["checks"]
+    assert [la["status"] for la in report["layers"]] == [la["status"] for la in before["layers"]]
+    assert "probe" not in json.dumps(evaluate_health(cfg).to_dict())
+
+
+@pytest.mark.parametrize("redact", [False, True])
+@pytest.mark.parametrize("state", [s for s in PROBE_STATES if s != "ok"])
+def test_doctor_hint_for_a_live_probe(tmp_path: Path, state: str, redact: bool) -> None:
+    # Host and user are ordinary words here; fixed hint text must still come through whole.
+    cfg = _cfg(tmp_path.resolve(), host="NAS", user="the")
+    with patch(
+        "cloudalbumsync.health.remote_probe.probe_remote", return_value=_probe_result(state)
+    ):
+        checks = _doctor(cfg, redact=redact, probe_remote=True)["checks"]
+    key = f"nas_probe.{state}"
+    assert checks["nas_probe"]["hints"] == [{"finding": key, "hint": HINTS[key]}]
+    assert "last_nas_probe" not in checks
+    saved = load_saved_probe(cfg.state_dir)
+    assert saved is not None and saved.result.state == state
+
+
+def test_failed_save_is_reported_without_a_path(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    with (
+        patch("cloudalbumsync.health.remote_probe.probe_remote", return_value=_probe_result("ok")),
+        patch(
+            "cloudalbumsync.remote_probe.PinnedDir.write_atomic",
+            side_effect=PermissionError(13, "denied", str(cfg.state_dir)),
+        ),
+    ):
+        check = _doctor(cfg, probe_remote=True)["checks"]["nas_probe"]
+    assert check["state"] == "ok"
+    assert check["save_problem"] == f"could not save {REMOTE_PROBE_FILE}: PermissionError"
+
+
+def test_cli_status_saves_the_probe_and_reports_a_failed_save(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path = _cli_cfg(tmp_path)
+    state_dir = tmp_path.resolve() / "state"
+    argv = ["--config", str(cfg_path), "status", "--json", "--probe-remote"]
+    with patch("cloudalbumsync.cli.probe_remote", return_value=WITH_DRIFT):
+        assert main(argv) == 0
+        assert load_saved_probe(state_dir) is not None
+        assert capsys.readouterr().err == ""
+        with patch("cloudalbumsync.cli.save_probe", return_value="could not save"):
+            assert main(argv) == 0
+    captured = capsys.readouterr()
+    assert captured.err == "Note: could not save\n"
+    assert json.loads(captured.out)["checks"]["nas_probe"]["state"] == "ok"
+
+
+def test_saved_failure_does_not_count_as_a_failed_check(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    save_probe(cfg.state_dir, _probe_result("offline"))
+    last = _doctor(cfg)["checks"]["last_nas_probe"]
+    assert last["state"] == "offline"
+    assert not _has_error_check({"last_nas_probe": last})
+    assert _has_error_check({"nas_probe": last})
+
+
+# --- bridge mount warning -------------------------------------------------------------------
+
+REMINDER = "Ensure Immich external library is mounted :ro to prevent XMP sidecar ping-pong."
+
+
+def test_bridge_warning_cites_changed_sidecars(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    save_probe(cfg.state_dir, WITH_DRIFT, now_ts=time.time() - 7200)
+    (warning,) = _bridge_warnings(cfg, frozenset())
+    assert "2 of 4 sampled XMP sidecars" in warning
+    assert "2.0h ago" in warning and ":ro" in warning
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        _probe_result("offline"),
+        _probe_result("ok"),
+        _probe_result("ok", drift=RemoteDriftResult(state="drift", checked=1, missing=1)),
+    ],
+)
+def test_bridge_reminder_is_unchanged_without_that_finding(
+    tmp_path: Path, result: RemoteProbeResult | None
+) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    if result is not None:
+        save_probe(cfg.state_dir, result)
+    assert _bridge_warnings(cfg, frozenset()) == (REMINDER,)
+
+
+def test_expect_readonly_mount_false_silences_both(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    cfg = replace(cfg, immich=replace(cfg.immich, expect_readonly_mount=False))
+    assert _bridge_warnings(cfg, frozenset()) == ()
+    save_probe(cfg.state_dir, WITH_DRIFT)
+    assert _bridge_warnings(cfg, frozenset()) == ()
 
 
 def test_zz_every_issued_command_is_on_allow_list() -> None:

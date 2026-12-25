@@ -44,10 +44,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added opt-in `cas doctor --probe-immich`, which asks Immich which account the configured API key belongs to, using the same key lookup as the bridge. The `immich_account` check reports `ok` with the account's name and email, or `no_key`, `rejected`, `not_permitted`, `unreachable`, `error` or `not_applicable` with a hint. `--redact` leaves out the name and email and keeps a short fingerprint of the account id. Without the flag, and from MCP, no request is sent (#66).
 
+- `cas doctor` now lists a fixed remediation hint (`hints`) for every `nas_probe` state other than `ok`, every missing, resized or changed file in the NAS sample, and every Immich canary warning. Each `--probe-remote` run saves its states, counts and check time in `state_dir/remote_probe.json` (mode `0600`, no file names, host, user or remote path); `cas doctor` without the flag and MCP `cas_doctor_report` show it with its age as `last_nas_probe` without starting SSH (#37).
+- The Immich canary records when its live and matched counts were last taken by a full sweep (`full_sweep_at`), and `cas status` and `cas doctor` report `full_sweep_age_seconds` (#37).
+- README and onboarding skill sections on `--probe-remote` and on what `:ro` and `:rw` Immich mounts each cost (#37).
+
 ### Changed
 
 - Bridge runs between full sweeps now ask Immich only for assets updated since the last successful run, plus the members of changed albums, instead of scanning the whole library. A run is a full sweep when the Immich version cannot be read. The first run after upgrading, and the run after changing `conflict_policy` or `nested_album_folders`, is also a full sweep. Photos already in an album that is renamed in Immich get the new name at the next full sweep. Album searches now use `immich.page_size` too (#18).
 - In `immich_api` mode, bridge runs between full sweeps request only the Immich albums that changed and never remove photos from albums. A removal made in Immich now reaches Photos at the next full sweep, by default up to about a day later (#17).
+- The bridge's `:ro` mount warning cites the last saved NAS probe when that probe found changed sidecars; otherwise the reminder is unchanged. `immich.expect_readonly_mount: false` silences both (#37).
 - Metadata write-back finds each photo by id (`<uuid>/L0/001`) and scans the library only when that id does not exist, looks up each album once per batch, and returns `elapsed_ms` per operation (#62).
 - Full Immich scans now ask the server only for assets under `immich.external_root` (except when it is `/` or contains non-ASCII characters or a backslash), follow the server's next-page token, and use the structured `filter` + `cursor` search body on Immich 3.2.0 and later. Planned operations are unchanged (#16).
 - `skill/SKILL.md` and the README quick start lead with `cas setup`, keep `cas init` as the manual path, and explain how to clear the TCC drift warning (#28).
