@@ -31,7 +31,16 @@ def _homebrew_stable_cas() -> str | None:
         if venv.name != "libexec" or rack.name != "cloudalbumsync" or rack.parent.name != "Cellar":
             continue
         stable = rack.parent.parent / "bin" / "cas"
-        if stable.resolve().is_relative_to(rack.resolve()) and os.access(stable, os.X_OK):
+        try:
+            resolved = stable.resolve()
+        except (OSError, RuntimeError):
+            resolved = None
+        if (
+            resolved is not None
+            and resolved.is_file()
+            and resolved.is_relative_to(rack.resolve())
+            and os.access(resolved, os.X_OK)
+        ):
             return str(stable)
         raise UnsafePathError(
             f"{stable} does not belong to the Homebrew install. Run 'brew link cloudalbumsync'."
