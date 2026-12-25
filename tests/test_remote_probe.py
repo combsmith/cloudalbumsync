@@ -782,7 +782,7 @@ def test_unsendable_names_are_not_verified_and_never_sent(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize(
-    "uname", [_proc(out="Darwin\n"), _proc(out=""), _proc(127, err="sh: uname: not found")]
+    "uname", [_proc(out="SunOS\n"), _proc(out=""), _proc(127, err="sh: uname: not found")]
 )
 def test_unrecognised_system_issues_no_file_commands(
     tmp_path: Path, uname: subprocess.CompletedProcess[str]
