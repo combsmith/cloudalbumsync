@@ -36,6 +36,7 @@ from .config import (
 from .credentials import (
     ENV_API_KEY,
     read_stored_api_key,
+    resolve_immich_api_key,
     validate_api_key_value,
     write_secrets_file,
 )
@@ -126,6 +127,7 @@ class SetupPlan:
     config_path: Path
     api_key: str | None = field(default=None, repr=False)
     readonly_confirmed: bool = False
+    environ: Mapping[str, str] | None = field(default=None, repr=False)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -477,6 +479,12 @@ def _check_until_accepted(
 
 def _check_immich(plan: SetupPlan, cfg: AppConfig, io: SetupIO) -> None:
     api_key = plan.api_key or read_stored_api_key(_secrets_path(cfg))
+    if api_key is None and plan.environ is not None:
+        api_key = plan.environ.get(ENV_API_KEY, "").strip() or None
+    if api_key is None:
+        api_key = resolve_immich_api_key(
+            secrets_file=_secrets_path(cfg), credential_helper=cfg.immich.credential_helper
+        )
     if api_key is None:
         raise SetupCheckError("The Immich check needs an API key, but none is stored.")
     result = check_immich_path(cfg, api_key)
@@ -543,11 +551,13 @@ def run_setup(
                 "Terminal, or use 'cas setup --answers FILE' for unattended setup."
             )
         plan = _cancellable(lambda: collect_interactive(target, io))
+        plan.environ = env
         _cancellable(
             lambda: run_live_checks(plan, io, interactive=True), message=CANCELLED_DURING_CHECKS
         )
     else:
         plan = collect_from_answers(target, answers_path, io, env)
+        plan.environ = env
         run_live_checks(plan, io, interactive=False)
     write_setup(plan, io)
     io.output_fn("Setup complete. Next: run 'cas doctor' to check the connection.")

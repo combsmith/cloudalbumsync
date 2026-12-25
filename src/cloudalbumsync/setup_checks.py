@@ -146,7 +146,7 @@ def ssh_config_port(host: str, user: str) -> int | None:
 def _known_hosts_name(hostname: str, port: int, alias: str | None) -> str:
     """Name `ssh` looks up: HostKeyAlias as is, else the host with any non-default port."""
     name = alias or (hostname if port == SSH_DEFAULT_PORT else f"[{hostname}]:{port}")
-    if not _KNOWN_HOSTS_NAME_RE.fullmatch(name):
+    if name.startswith("-") or not _KNOWN_HOSTS_NAME_RE.fullmatch(name):
         raise SetupCheckError("The HostKeyAlias in your SSH configuration cannot be used.")
     return name
 
@@ -293,8 +293,16 @@ def _needs_leading_newline(pinned: PinnedDir, name: str) -> bool:
         return handle.read(1) != b"\n"
 
 
+def _writable_known_hosts(target: SshTarget) -> Path:
+    """First absolute, non-`/dev/null` known_hosts path; else `~/.ssh/known_hosts`."""
+    for path in target.known_hosts_files:
+        if path.is_absolute() and str(path) != os.devnull:
+            return path
+    return Path(os.path.expanduser("~/.ssh/known_hosts"))
+
+
 def _append_known_host(target: SshTarget, line: str) -> Path:
-    path = target.known_hosts_files[0]
+    path = _writable_known_hosts(target)
     try:
         with PinnedDir(path.parent, create=True, mode=0o700) as pinned:
             prefix = "\n" if _needs_leading_newline(pinned, path.name) else ""
@@ -411,7 +419,11 @@ def check_nas(cfg: AppConfig, emit: Emit, confirm: Confirm | None) -> None:
 # --------------------------------------------------------------------------- Immich
 
 
-def _sample_original_paths(cfg: AppConfig, api_key: str) -> list[str]:
+def _is_external(item: dict[str, Any]) -> bool:
+    return item.get("libraryId") is not None or bool(item.get("isExternal"))
+
+
+def _sample_items(cfg: AppConfig, api_key: str) -> list[dict[str, Any]]:
     try:
         with ImmichClient(
             cfg.immich.url, api_key, timeout_seconds=cfg.immich.request_timeout_seconds
@@ -425,7 +437,7 @@ def _sample_original_paths(cfg: AppConfig, api_key: str) -> list[str]:
         raise SetupCheckError(
             "The Immich check failed: the URL, API key or server response is not usable."
         ) from None
-    return [str(item.get("originalPath") or "") for item in items]
+    return items
 
 
 def _export_match_note(cfg: AppConfig, under_root: list[str]) -> str:
@@ -447,7 +459,8 @@ def check_immich_path(cfg: AppConfig, api_key: str) -> ImmichPathResult:
     The sample can include normal uploads, so a partial match is fine; only zero is a mismatch.
     """
     root = cfg.immich.external_root
-    paths = _sample_original_paths(cfg, api_key)
+    items = _sample_items(cfg, api_key)
+    paths = [str(item.get("originalPath") or "") for item in items]
     if not paths:
         return ImmichPathResult(
             "unverified",
@@ -456,6 +469,13 @@ def check_immich_path(cfg: AppConfig, api_key: str) -> ImmichPathResult:
         )
     under_root = [path for path in paths if strip_external_root(path, root) is not None]
     shown_root = terminal_safe_text(root)
+    if not under_root and not any(_is_external(item) for item in items):
+        return ImmichPathResult(
+            "unverified",
+            "Immich path check: unverified. Only non-external uploads appeared in the first "
+            "sample, so external_root could not be compared. This is normal before the first "
+            "External Library scan.",
+        )
     if not under_root:
         example = terminal_safe_text(paths[0])[:_MAX_SHOWN_PATH]
         return ImmichPathResult(

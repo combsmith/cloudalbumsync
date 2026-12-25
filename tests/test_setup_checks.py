@@ -109,6 +109,7 @@ class FakeImmich:
     def __init__(self) -> None:
         self.paths: list[Any] = [f"{ROOT}/2026/a_11111111.jpg", "/data/upload/b.jpg"]
         self.status = 200
+        self.library_id: str | None = "lib-1"
         self.error: Exception | None = None
         self.keys: list[str] = []
         self.sizes: list[int] = []
@@ -118,7 +119,10 @@ class FakeImmich:
         self.sizes.append(json.loads(request.content)["size"])
         if self.error is not None:
             raise self.error
-        items = [{"id": str(i), "originalPath": p} for i, p in enumerate(self.paths)]
+        items = [
+            {"id": str(i), "originalPath": p, "libraryId": self.library_id}
+            for i, p in enumerate(self.paths)
+        ]
         return httpx.Response(self.status, json={"assets": {"items": items}})
 
 
@@ -358,6 +362,18 @@ def test_host_key_alias_is_recorded_without_port(env: Env) -> None:
     assert env.known_hosts.read_text(encoding="utf-8") == f"my_nas {ED_KEY}\n"
 
 
+def test_host_key_alias_with_leading_dash_is_rejected(env: Env) -> None:
+    env.ssh.config_lines += ["hostkeyalias -evil"]
+    with pytest.raises(SetupCheckError, match="HostKeyAlias"):
+        env.unattended()
+
+
+def test_dev_null_known_hosts_file_is_skipped_for_writes(env: Env) -> None:
+    env.ssh.config_lines += [f"userknownhostsfile /dev/null {env.known_hosts}"]
+    env.interactive("yes")
+    assert env.known_hosts.read_text(encoding="utf-8") == f"{HOST} {ED_KEY}\n"
+
+
 def test_port_from_ssh_config_is_noted_when_overridden(env: Env) -> None:
     env.ssh.config_lines = [f"hostname {HOST}", "port 2200"]
     env.record(f"[{HOST}]:2222 {ED_KEY}")
@@ -544,6 +560,16 @@ def test_immich_without_assets_is_unverified_and_does_not_fail(env: Env) -> None
     assert env.unattended() == 0
     assert "Immich path check: unverified" in env.text
     assert "Immich path check: verified" not in env.text
+    assert env.config.exists()
+
+
+def test_immich_only_non_external_uploads_is_unverified_not_mismatch(env: Env) -> None:
+    env.record(f"{HOST} {ED_KEY}")
+    env.immich.library_id = None
+    env.immich.paths = ["/data/upload/phone/a.jpg"]
+    assert env.unattended() == 0
+    assert "Immich path check: unverified" in env.text
+    assert "non-external" in env.text
     assert env.config.exists()
 
 
