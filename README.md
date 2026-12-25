@@ -70,6 +70,16 @@
 
 4. Mount your NAS export directory inside Immich **read-only (`:ro`)** as an External Library so Immich never mutates exported media or `.xmp` sidecars, then set `immich.external_root` to that container path.
 
+   When several Photos libraries share a NAS, give each one its own folder, side by side, and create one Immich External Library per folder:
+
+   ```text
+   <remote_root>/<name>/YYYY/MM/
+   /volume1/photos/main/2026/12/      → Immich External Library "main"
+   /volume1/photos/archive/2026/12/   → Immich External Library "archive"
+   ```
+
+   Never put one library's folder inside another's: Immich scans import paths recursively, so the inner library's photos would also appear in the outer one. `cas transfer` checks the NAS for this and stops before copying anything.
+
 5. Verify health and try the zero-config sandbox demo:
 
    ```bash

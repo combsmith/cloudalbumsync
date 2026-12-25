@@ -429,10 +429,13 @@ def test_read_remote_library_marker_is_read_only(tmp_path: Path) -> None:
 
 
 def test_transfer_still_creates_marker_on_first_use(tmp_path: Path) -> None:
-    runner = MagicMock(side_effect=[_proc(), _proc(1), _proc()])
+    # test -d, own marker, readlink, parent marker, subfolder listing, then the write.
+    runner = MagicMock(
+        side_effect=[_proc(), _proc(1), _proc(0, "/volume1/photos\n"), _proc(1), _proc(), _proc()]
+    )
     verify_remote_library_marker(_cfg(tmp_path.resolve()), LIB_UUID, runner=runner)
-    assert runner.call_count == 3
-    write = runner.call_args_list[2]
+    assert runner.call_count == 6
+    write = runner.call_args_list[5]
     assert shlex.split(write.args[0][-1]) == ["tee", f"/volume1/photos/{MARKER_FILENAME}"]
     assert json.loads(write.kwargs["input"])["library_uuid"] == LIB_UUID
 
@@ -460,7 +463,17 @@ def test_transfer_marker_errors_unchanged(tmp_path: Path) -> None:
             cfg, LIB_UUID, runner=MagicMock(side_effect=[_proc(), _proc(2)])
         )
     verify_remote_library_marker(
-        cfg, LIB_UUID, runner=MagicMock(side_effect=[_proc(), _proc(out=MARKER_OK)])
+        cfg,
+        LIB_UUID,
+        runner=MagicMock(
+            side_effect=[
+                _proc(),
+                _proc(out=MARKER_OK),
+                _proc(0, "/volume1/photos\n"),
+                _proc(1),
+                _proc(),
+            ]
+        ),
     )
 
 

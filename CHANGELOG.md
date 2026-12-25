@@ -20,11 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas doctor`, `cas status`, SwiftBar and MCP `cas_doctor_report` now warn when an upgrade changed the Python binary that holds the macOS privacy grants. The doctor `tcc_identity` check lists the old and new paths, every binary to grant again and the System Settings locations; drift sets the `freshness` layer to `warn`. `cas launchd install` records the baseline (printing the re-grant steps after drift), and `cas doctor` saves one only when none exists and no check failed. Ad-hoc signed interpreters get a doctor-only warning.
 - Added `power.read_power_state()`, which reads the power source (`ac`, `battery`, `unknown`) and Low Power Mode (`on`, `off`, `unknown`) from `pmset`, supports both the `lowpowermode` and `powermode` keys, and returns `unknown` off macOS or on any failure. Nothing calls it yet (#51).
 - Added the experimental, default-off `photos.nested_album_folders` setting: new managed albums are created inside Photos folders (one folder per slash), existing albums are reused by recorded album id, full title, or exact folder path, and `AlbumRemoveHelper.swift` removes from nested albums only by recorded album id.
+- `TransferRunResult.warnings`, which reports when the check for other libraries in the subfolders of `nas.remote_path` could not finish (#60).
 
 ### Changed
 
 - Metadata write-back finds each photo by id (`<uuid>/L0/001`) and scans the library only when that id does not exist, looks up each album once per batch, and returns `elapsed_ms` per operation (#62).
 - The folder-aware `protected_albums` guard (parent paths and leaf title) now applies only when `photos.nested_album_folders` is `true`.
+- `cas transfer`, `cas flush` and `cas sync` (including `--dry-run`) now stop before copying anything when `nas.remote_path` sits inside, or directly contains, a folder whose `.cas-library.json` names another library or cannot be trusted (#60). This intentionally stops existing v0.1.0 setups that are already nested: move each library to its own folder, such as `<remote_root>/<name>`.
 
 ### Changed
 
@@ -33,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Redaction no longer turns Homebrew `/python@3.x/` path segments into `<USER>@<HOST>`.
+- The `Photos.sqlite` canary's WAL-copy fallback now opens macOS 27 libraries, whose FTS5 table uses Apple's private `_CoreDataTokenizer`: when that tokenizer stops the whole-database `quick_check`, the required tables are checked one by one. Integrity and other SQLite errors are no longer reported as a concurrent change, and the source files are copied through `PinnedDir`, which refuses symlinks and non-regular files (#77).
 - Read Immich album membership via `POST /api/search/metadata` (`albumIds`, following `assets.nextPage`) when `GET /api/albums/{id}` omits `assets` (Immich 3.x/4.x), so the bridge no longer plans removal of every album it wrote; albums whose search comes back empty despite `assetCount` > 0 are left untouched and reported in `BridgeRunResult.warnings` (#14).
 - Compare album names NFC-normalized when planning write-back, so a Photos NFD spelling of an Immich NFC name no longer bypasses the unverified-album removal block, re-plans albums that are already present, skips removals, or removes a still-wanted album (#92).
 - Stop Immich album search paging after `MAX_ALBUM_SEARCH_PAGES` (10,000) pages with an `ImmichApiError` instead of following an ever-advancing `nextPage` forever (#92).
@@ -40,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas doctor --redact` keeps the fixed `overall`, `status`, `layer` and `state` values intact when `nas.host` or `nas.user` happens to match one of them (#92).
 - Treat an empty `.cas-library.json` on the NAS as corrupt: transfers refuse to run instead of overwriting it, and `--probe-remote` reports `marker_corrupt` (#92).
 - `cas setup` with an existing custom `--config` that omits `secrets_file` now stores the API key in `secrets.env` next to that config instead of the default secrets file (#92).
+- Stop exporting and transferring unselected burst frames again on every run: the Photos snapshot now lists every frame of a burst, so a synced frame stays in `skip_uuids.txt` until it changes. Frames synced by earlier versions are exported one more time and then settle (#80).
 
 ## [0.1.0] - 2026-12-23
 

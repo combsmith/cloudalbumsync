@@ -422,7 +422,7 @@ def test_credentials_notify_launchd_lock_canary_branches(
     conn.execute("CREATE TABLE ONLY_ONE (x INT)")
     conn.commit()
     conn.close()
-    with pytest.raises(CanaryFailedError, match="no such table: Z_METADATA"):
+    with pytest.raises(CanaryFailedError, match=r"missing required tables:.*Z_METADATA"):
         verify_photos_library_schema(bad_lib)
 
 

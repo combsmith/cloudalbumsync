@@ -18,6 +18,7 @@ Walk the user through each gate in order without asking them to paste API keys o
    - Verify the NAS host key is already recorded in `~/.ssh/known_hosts` (`StrictHostKeyChecking=yes` is mandatory).
    - Each configuration manages one macOS System Photo Library; for a secondary export-only library (with `photos.writeback_enabled: false`), use a separate config file, `state_dir`, `spool.dir`, and `nas.remote_path`. The built-in `cas launchd install` uses fixed agent labels and plist filenames, so it schedules only one configuration (a second install overwrites the first); run secondary libraries manually with `cas --config SECOND sync`.
 4. **Configure Immich `:ro` External Library & credentials:**
+   - Use one NAS folder per library, side by side (`<remote_root>/<name>/YYYY/MM/`, for example `/volume1/photos/archive/2026/12/`), and one Immich External Library per folder. Never nest one library's folder inside another's; `cas transfer` refuses to copy when it finds that.
    - Mount the NAS folder read-only (`:ro`) in Immich and set `immich.external_root` to the container mount path.
    - Have the user create `~/.config/cloudalbumsync/secrets.env` (mode `0600`) containing `CLOUDALBUMSYNC_IMMICH_API_KEY=<key>` for unattended `launchd` runs.
 5. **Grant macOS TCC permissions:**

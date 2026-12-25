@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import plistlib
 import re
@@ -16,7 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from ._safe_io import resolve_trusted_binary, sqlite_ro_uri
+from ._safe_io import PinnedDir, resolve_trusted_binary, sqlite_ro_uri
 from .exceptions import (
     CanaryFailedError,
     SystemLibraryMismatchError,
@@ -24,6 +25,8 @@ from .exceptions import (
     UnsafePathError,
 )
 
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 REQUIRED_PHOTOS_TABLES = frozenset({"ZASSET", "ZADDITIONALASSETATTRIBUTES", "Z_METADATA"})
 MIN_OSXPHOTOS_VERSION = (0, 68, 0)
 _VERSION_RE = re.compile(r"\b(\d{1,6})\.(\d{1,6})\.(\d{1,6})\b")
@@ -45,7 +48,12 @@ def open_photos_sqlite_readonly(
     try:
         conn = sqlite3.connect(sqlite_ro_uri(db_path), uri=True, timeout=10.0)
         conn.execute("PRAGMA query_only = ON;")
-        conn.execute("SELECT 1 FROM Z_METADATA LIMIT 1;")
+        # A missing `Z_METADATA` is left for `verify_photos_library_schema` to report by name.
+        has_metadata = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'Z_METADATA'"
+        ).fetchone()
+        if has_metadata is not None:
+            conn.execute("SELECT 1 FROM Z_METADATA LIMIT 1;")
     except PermissionError as exc:
         raise TCCPermissionError(_tcc_fda_message(db_path)) from exc
     except sqlite3.OperationalError as exc:
@@ -72,54 +80,115 @@ def _stat_sig(path: Path) -> tuple[int, int, int] | None:
     return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _copy_source_file(src: PinnedDir, dst: PinnedDir, name: str) -> None:
+    """Copy one regular file without following symlinks; a missing source leaves no copy."""
+    dst.unlink(name)
+    try:
+        # Ownership and link count are not checked: libraries on external volumes may differ.
+        with src.open_bytes(name, check_owner=False, check_nlink=False) as reader:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+            fd = os.open(name, flags, 0o600, dir_fd=dst._require_fd())
+            with os.fdopen(fd, "wb") as writer:
+                shutil.copyfileobj(reader, writer)
+    except FileNotFoundError:
+        return
+
+
+def _copy_database_files(db_path: Path, tmp: Path) -> None:
+    with PinnedDir(db_path.parent.resolve()) as src, PinnedDir(tmp.resolve()) as dst:
+        _copy_source_file(src, dst, db_path.name)
+        _copy_source_file(src, dst, f"{db_path.name}-wal")
+        # SQLite rebuilds `-shm` from the WAL, so an unreadable one must not block the copy.
+        with contextlib.suppress(PermissionError):
+            _copy_source_file(src, dst, f"{db_path.name}-shm")
+
+
+def _quick_check(conn: sqlite3.Connection, table: str | None = None) -> None:
+    """Run `PRAGMA quick_check` on the whole database, or on one table and its indexes."""
+    scope = table if table is not None else "whole database"
+    try:
+        row = conn.execute(f"PRAGMA quick_check({table if table is not None else 1});").fetchone()
+    except sqlite3.OperationalError:
+        raise  # Not evidence of damage (unknown tokenizer, I/O error, lock).
+    except sqlite3.DatabaseError as exc:
+        raise sqlite3.DatabaseError(f"integrity check failed ({scope}): {exc}") from exc
+    if row is None or str(row[0]).lower() != "ok":
+        detail = row[0] if row is not None else "no result"
+        raise sqlite3.DatabaseError(f"integrity check failed ({scope}): {detail}")
+
+
+def _check_integrity(conn: sqlite3.Connection) -> None:
+    """Check the whole database, or only the required tables if a tokenizer is unavailable.
+
+    macOS 27 libraries contain an FTS5 table that uses Apple's private `_CoreDataTokenizer`,
+    which makes the whole-database check fail on an undamaged file.
+    """
+    try:
+        _quick_check(conn)
+        return
+    except sqlite3.OperationalError as exc:
+        # SQLite builds word this differently: "no such tokenizer" vs "vtable constructor failed".
+        message = str(exc).lower()
+        if "no such tokenizer" not in message and "vtable constructor failed" not in message:
+            raise
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    # Absent tables are skipped here; `verify_photos_library_schema` reports them by name.
+    for table in sorted(REQUIRED_PHOTOS_TABLES & {str(row[0]) for row in rows}):
+        _quick_check(conn, table)
+
+
+def _connect_verified_copy(dst_db: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(sqlite_ro_uri(dst_db), uri=True, timeout=10.0)
+    try:
+        conn.execute("PRAGMA query_only = ON;")
+        _check_integrity(conn)
+        # A missing `Z_METADATA` is left for `verify_photos_library_schema` to report by name.
+        has_metadata = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'Z_METADATA'"
+        ).fetchone()
+        if has_metadata is not None:
+            conn.execute("SELECT 1 FROM Z_METADATA LIMIT 1;")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _snapshot_with_retry(db_path: Path, tmp: Path) -> sqlite3.Connection:
+    """Copy and verify the database, trying three times; report why the last attempt failed."""
+    wal = db_path.with_name(f"{db_path.name}-wal")
+    last_err: sqlite3.DatabaseError | None = None
+    for attempt in range(3):
+        if attempt > 0:
+            time.sleep(0.05)
+        before = (_stat_sig(db_path), _stat_sig(wal))
+        _copy_database_files(db_path, tmp)
+        if before != (_stat_sig(db_path), _stat_sig(wal)):
+            last_err = None
+            continue
+        try:
+            return _connect_verified_copy(tmp / db_path.name)
+        except sqlite3.DatabaseError as exc:
+            last_err = exc
+    if last_err is None:
+        raise CanaryFailedError(
+            "Photos.sqlite changed concurrently during WAL snapshot copy; retry when Photos is idle"
+        )
+    raise CanaryFailedError(f"Photos.sqlite snapshot copy is unusable: {last_err}") from last_err
+
+
 @contextmanager
 def _open_wal_copy(
     db_path: Path, *, scratch_root: Path | None = None
 ) -> Iterator[sqlite3.Connection]:
     base_dir = str(scratch_root) if scratch_root is not None else None
     tmp = Path(tempfile.mkdtemp(prefix="cas-photos-ro-", dir=base_dir))
-    os.chmod(tmp, 0o700)
-    dst_db = tmp / "Photos.sqlite"
-    dst_wal = tmp / "Photos.sqlite-wal"
-    wal = db_path.with_name("Photos.sqlite-wal")
-    conn: sqlite3.Connection | None = None
     try:
-        last_err: Exception | None = None
-        for attempt in range(3):
-            pre_db = _stat_sig(db_path)
-            pre_wal = _stat_sig(wal)
-            shutil.copy2(db_path, dst_db)
-            if pre_wal is not None and wal.exists():
-                shutil.copy2(wal, dst_wal)
-            elif dst_wal.exists():
-                dst_wal.unlink()
-            post_db = _stat_sig(db_path)
-            post_wal = _stat_sig(wal)
-            if pre_db != post_db or pre_wal != post_wal:
-                last_err = None
-                if attempt < 2:
-                    time.sleep(0.05)
-                continue
-            try:
-                candidate = sqlite3.connect(sqlite_ro_uri(dst_db), uri=True, timeout=10.0)
-                candidate.execute("PRAGMA query_only = ON;")
-                check_row = candidate.execute("PRAGMA quick_check(1);").fetchone()
-                if check_row is None or str(check_row[0]).lower() != "ok":
-                    candidate.close()
-                    raise sqlite3.DatabaseError(f"quick_check failed: {check_row}")
-                candidate.execute("SELECT 1 FROM Z_METADATA LIMIT 1;")
-                conn = candidate
-                break
-            except sqlite3.DatabaseError as exc:
-                last_err = exc
-                if attempt < 2:
-                    time.sleep(0.05)
-        if conn is None:
-            detail = f" ({last_err})" if last_err is not None else ""
-            raise CanaryFailedError(
-                "Photos.sqlite changed concurrently during WAL snapshot copy"
-                f"{detail}; retry when Photos is idle"
-            )
+        os.chmod(tmp, 0o700)
+        try:
+            conn = _snapshot_with_retry(db_path, tmp)
+        except UnsafePathError as exc:
+            raise CanaryFailedError(f"Photos.sqlite snapshot copy refused: {exc}") from exc
         try:
             yield conn
         finally:
