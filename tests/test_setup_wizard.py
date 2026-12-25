@@ -288,7 +288,7 @@ def test_existing_config_values_become_defaults(tmp_path: Path) -> None:
 
 
 def test_prompt_default_is_terminal_sanitized() -> None:
-    s = Scripted([""])
+    s = Scripted(["", "nas.lan.test"])
     settings = {"nas": {"host": "nas.lan.test\x1b]0;pwned\x07\x1b[2J"}}
     setup_wizard._ask_field(s.io(), settings, "nas.host")
     assert "\x1b" not in s.prompts[0]
