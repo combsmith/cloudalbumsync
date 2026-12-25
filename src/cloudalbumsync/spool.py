@@ -226,28 +226,40 @@ def _read_tail_info(log_path: Path, offset: int) -> tuple[str, str]:
     return tail, (matches[-1].upper() if matches else "")
 
 
-def _load_export_db_relpath_map(export_db_path: Path, spool_dir: Path) -> dict[str, str]:
+def _read_export_rows(export_db_path: Path) -> list[tuple[Any, Any, Any]]:
+    """Read `export_data` once, in a single read-only snapshot."""
     if not export_db_path.is_file():
-        return {}
+        return []
     try:
         conn = sqlite3.connect(sqlite_ro_uri(export_db_path), uri=True, timeout=10.0)
-        conn.execute("PRAGMA query_only = ON;")
         try:
-            rows = conn.execute("SELECT uuid, filepath FROM export_data").fetchall()
+            conn.execute("PRAGMA query_only = ON;")
+            return list(conn.execute("SELECT uuid, filepath, dest_size FROM export_data"))
         finally:
             conn.close()
     except sqlite3.Error:
-        return {}
+        return []
+
+
+def _export_rows_in_spool(
+    rows: list[tuple[Any, Any, Any]], spool_dir: Path
+) -> list[tuple[str, str, Any]]:
+    """Keep rows with a valid UUID and a path inside the spool, as (uuid, relpath, size)."""
     spool_resolved = spool_dir.resolve()
-    rel_to_uuid: dict[str, str] = {}
-    for raw_uuid, raw_path in rows:
+    valid: list[tuple[str, str, Any]] = []
+    for raw_uuid, raw_path, size in rows:
         uid = str(raw_uuid).strip().upper()
         if not is_valid_uuid(uid):
             continue
         rel = _normalize_export_relpath(str(raw_path), spool_resolved)
         if rel is not None:
-            rel_to_uuid[rel] = uid
-    return rel_to_uuid
+            valid.append((uid, rel, size))
+    return valid
+
+
+def _load_export_db_relpath_map(export_db_path: Path, spool_dir: Path) -> dict[str, str]:
+    rows = _export_rows_in_spool(_read_export_rows(export_db_path), spool_dir)
+    return {rel: uid for uid, rel, _size in rows}
 
 
 def _load_finished_relpath_map(config: AppConfig) -> dict[str, str]:
@@ -258,26 +270,23 @@ def _load_finished_relpath_map(config: AppConfig) -> dict[str, str]:
     So every recorded file must have its recorded size and, if enabled, an XMP must be recorded.
     """
     spool_dir = config.spool.dir
-    export_db = config.state_dir / "export.db"
-    recorded = _load_export_db_relpath_map(export_db, spool_dir)
+    rows = _export_rows_in_spool(_read_export_rows(config.state_dir / "export.db"), spool_dir)
+    recorded = {rel: uid for uid, rel, _size in rows}
     if not recorded:
         return {}
-    try:
-        conn = sqlite3.connect(sqlite_ro_uri(export_db), uri=True, timeout=10.0)
-        try:
-            rows = conn.execute("SELECT filepath, dest_size FROM export_data").fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return {}
-    spool_resolved = spool_dir.resolve()
-    sizes = {_normalize_export_relpath(str(path), spool_resolved): size for path, size in rows}
+    sizes = {rel: size for _uid, rel, size in rows}
     manifest = capture_spool_manifest(spool_dir)
     unfinished: set[str] = set()
     with_xmp: set[str] = set()
     for relpath, uid in recorded.items():
         stamp = manifest.get(relpath)
-        if stamp is None or stamp.st_size != sizes.get(relpath):
+        size = sizes.get(relpath)
+        if (
+            stamp is None
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or stamp.st_size != size
+        ):
             unfinished.add(uid)
         if relpath.lower().endswith(".xmp"):
             with_xmp.add(uid)
