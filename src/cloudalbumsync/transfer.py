@@ -84,6 +84,15 @@ def build_ssh_cmd(config: AppConfig, remote_argv: list[str]) -> list[str]:
     return [ssh_bin, *_ssh_options(config.nas.port), "--", f"{user}@{host}", remote_cmd]
 
 
+def build_ssh_config_query_cmd(host: str, user: str) -> list[str]:
+    """Build `ssh -G`, which prints the resolved client configuration without connecting.
+
+    No port is passed, so the output shows the port that `~/.ssh/config` sets for the host.
+    """
+    ssh_bin = resolve_trusted_binary("ssh")
+    return [ssh_bin, "-G", "--", f"{validate_ssh_user(user)}@{validate_ssh_host(host)}"]
+
+
 def build_rsync_cmd(
     config: AppConfig,
     src_dir: Path,
