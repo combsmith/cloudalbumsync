@@ -4,12 +4,14 @@ import ast
 import contextlib
 import io
 import json
+import shutil
 import subprocess
 import sys
 import types
 import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -26,6 +28,7 @@ from cloudalbumsync.models import (
     WritebackOperation,
 )
 from cloudalbumsync.photos_jxa import (
+    JXA_APPLY_SCRIPT,
     SNAPSHOT_PY_SNIPPET,
     apply_jxa_batches,
     refresh_photos_snapshot,
@@ -368,3 +371,249 @@ def test_snapshot_snippet_is_self_contained() -> None:
         elif isinstance(node, ast.ImportFrom):
             imported.add(node.module or "")
     assert imported <= {"json", "sys", "osxphotos"}
+
+
+# --- JXA lookups against a stub Photos object ---------------------------------------------------
+
+NODE = shutil.which("node")
+
+# Replaces `run` (the later declaration wins), so `Application("Photos")` is never called and no
+# Automation permission is needed. An album `whose` match re-runs its filter on every use, like a
+# real JXA specifier, so the counters also catch a cached match that still scans.
+JXA_STUB_HARNESS = r"""
+function run(argv) {
+  var state = JSON.parse(argv[0]);
+  var calls = {item_by_id: [], item_whose: [], album_whose: [], album_names: 0, made: []};
+  function fail(number) {
+    var e = new Error("stub error " + number);
+    e.errorNumber = number;
+    throw e;
+  }
+  function mediaItem(row, onUse) {
+    var item = {
+      id: function () { onUse(); return row.id; },
+      exists: function () { onUse(); return true; }
+    };
+    ["keywords", "favorite"].forEach(function (key) {
+      Object.defineProperty(item, key, {
+        get: function () { return function () { onUse(); return row[key]; }; },
+        set: function (v) { onUse(); row[key] = v; }
+      });
+    });
+    return item;
+  }
+  function album(row, onUse) {
+    return {
+      row: row,
+      id: function () { onUse(); return row.id; },
+      name: function () { onUse(); return row.name; },
+      exists: function () { onUse(); return true; }
+    };
+  }
+  function noUse() {}
+  function gone() {
+    return {exists: function () {
+      if (state.exists_error) { fail(state.exists_error); }
+      return false;
+    }};
+  }
+  function byId(rows, id, wrap) {
+    var row = rows.find(function (r) { return r.id === id; });
+    return row ? wrap(row, noUse) : gone();
+  }
+  var photos = {
+    mediaItems: {
+      byId: function (id) { calls.item_by_id.push(id); return byId(state.items, id, mediaItem); },
+      whose: function (q) {
+        calls.item_whose.push(q.id._beginsWith);
+        return state.items.filter(function (r) { return r.id.startsWith(q.id._beginsWith); })
+          .map(function (r) { return mediaItem(r, noUse); });
+      }
+    },
+    albums: {
+      id: function () { return state.albums.map(function (r) { return r.id; }); },
+      name: function () {
+        calls.album_names++;
+        return state.albums.map(function (r) { return r.name; });
+      },
+      byId: function (id) { return byId(state.albums, id, album); },
+      whose: function (q) {
+        var scan = function () { calls.album_whose.push(q.name); };
+        scan();
+        return state.albums.filter(function (r) { return r.name === q.name; })
+          .map(function (r) { return album(r, scan); });
+      }
+    },
+    make: function (args) {
+      var name = args.withProperties.name;
+      if (state.fail_make_once) { state.fail_make_once = false; fail(-1712); }
+      calls.made.push(name);
+      var row = {id: "NEW-" + calls.made.length, name: name, members: []};
+      state.albums.push(row);
+      return album(row, noUse);
+    },
+    add: function (items, opts) {
+      items.forEach(function (i) { opts.to.row.members.push(i.id()); });
+    }
+  };
+  var rows = JSON.parse(JSON.stringify(applyOperations(photos, state.ops)));
+  return JSON.stringify({rows: rows, calls: calls, state: state});
+}
+"""
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(
+            "osascript",
+            marks=pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS osascript"),
+        ),
+        pytest.param("node", marks=pytest.mark.skipif(NODE is None, reason="needs node")),
+    ]
+)
+def js_engine(request: pytest.FixtureRequest) -> str:
+    return str(request.param)
+
+
+def _item(uuid: str, suffix: str = "/L0/001") -> dict[str, Any]:
+    return {"id": uuid + suffix, "keywords": ["old"], "favorite": False}
+
+
+def _album(cid: str, name: str) -> dict[str, Any]:
+    return {"id": cid, "name": name, "members": []}
+
+
+def _op(uuid: str, *albums: str, **fields: Any) -> dict[str, Any]:
+    op = WritebackOperation(uuid=uuid, op_hash=f"h-{uuid[:1]}", albums_to_add=albums)
+    return {**op.to_dict(), **fields}
+
+
+def _run_stubbed(engine: str, **state: Any) -> dict[str, Any]:
+    argument = json.dumps(state)
+    if engine == "osascript":
+        cmd = ["/usr/bin/osascript", "-l", "JavaScript", "-", argument]
+        script = JXA_APPLY_SCRIPT + JXA_STUB_HARNESS
+    else:
+        assert NODE is not None
+        cmd = [NODE, "-", argument]
+        script = (
+            "var ObjC = {import: function () {}};\n"
+            + JXA_APPLY_SCRIPT
+            + JXA_STUB_HARNESS
+            + "\nconsole.log(run(process.argv.slice(2)));\n"
+        )
+    proc = subprocess.run(
+        cmd, input=script, capture_output=True, text=True, timeout=60, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    result: dict[str, Any] = json.loads(proc.stdout)
+    for row in result["rows"]:
+        elapsed = row.pop("elapsed_ms")
+        assert isinstance(elapsed, int) and elapsed >= 0
+    return result
+
+
+def test_jxa_finds_asset_by_id_without_scanning(js_engine: str) -> None:
+    op = _op(U1, keywords_to_add=["old", "new"], favorite=True)
+    result = _run_stubbed(js_engine, items=[_item(U2), _item(U1)], albums=[], ops=[op])
+    assert result["calls"]["item_by_id"] == [f"{U1}/L0/001"]
+    assert result["calls"]["item_whose"] == []
+    assert result["rows"] == [
+        {
+            "uuid": U1,
+            "op_hash": "h-1",
+            "status": "ok",
+            "album_ids": {},
+            "readback": {"keywords": ["old", "new"], "favorite": True},
+        }
+    ]
+    assert result["state"]["items"][0] == _item(U2)
+
+
+@pytest.mark.parametrize("exists_error", [0, -1728, -1719])
+def test_jxa_falls_back_to_prefix_search_before_reporting_missing(
+    js_engine: str, exists_error: int
+) -> None:
+    result = _run_stubbed(
+        js_engine,
+        items=[_item(U1, "/L0/other")],
+        albums=[],
+        ops=[_op(U1, favorite=True), _op(U2, favorite=True)],
+        exists_error=exists_error,
+    )
+    assert result["calls"]["item_whose"] == [U1, U2]
+    assert [row["status"] for row in result["rows"]] == ["ok", "missing"]
+    assert result["state"]["items"][0]["favorite"] is True
+
+
+def test_jxa_lookup_error_is_not_reported_as_missing(js_engine: str) -> None:
+    result = _run_stubbed(
+        js_engine, items=[], albums=[], ops=[_op(U1, favorite=True)], exists_error=-1712
+    )
+    assert result["calls"]["item_whose"] == []
+    assert result["rows"][0]["status"] == "error"
+    assert "-1712" in result["rows"][0]["error"]
+
+
+def test_jxa_looks_up_each_album_once_per_batch(js_engine: str) -> None:
+    names = ["Immich/Old", "Immich/New", "Immich/Other"]
+    result = _run_stubbed(
+        js_engine,
+        items=[_item(U1), _item(U2)],
+        albums=[_album("FIRST", "Immich/Old"), _album("SECOND", "Immich/Old")],
+        ops=[_op(U1, *names), _op(U2, *names)],
+    )
+    assert result["calls"]["made"] == ["Immich/New", "Immich/Other"]
+    # One search plus one read of the match's id; no search for the second asset.
+    assert result["calls"]["album_whose"] == [
+        "Immich/Old",
+        "Immich/Old",
+        "Immich/New",
+        "Immich/Other",
+    ]
+    both = [f"{U1}/L0/001", f"{U2}/L0/001"]
+    members = {row["id"]: row["members"] for row in result["state"]["albums"]}
+    assert members == {"FIRST": both, "SECOND": [], "NEW-1": both, "NEW-2": both}
+    for row in result["rows"]:
+        assert row["album_ids"]["Immich/Old"] == "FIRST"
+        assert row["album_ids"]["Immich/New"] == "NEW-1"
+
+
+def test_jxa_looks_up_targeted_album_once_per_batch(js_engine: str) -> None:
+    target = {"folders": [], "title": "Trips", "album_ids": [], "create_nested": True}
+    ops = [_op(uid, "Trips", album_targets={"Trips": target}) for uid in (U1, U2)]
+    result = _run_stubbed(js_engine, items=[_item(U1), _item(U2)], albums=[], ops=ops)
+    assert result["calls"]["album_names"] == 1
+    assert result["calls"]["made"] == ["Trips"]
+    assert [row["album_ids"] for row in result["rows"]] == [{"Trips": "NEW-1"}] * 2
+
+
+def test_jxa_failed_album_creation_is_not_cached(js_engine: str) -> None:
+    result = _run_stubbed(
+        js_engine,
+        items=[_item(U1), _item(U2)],
+        albums=[],
+        ops=[_op(U1, "Immich/New"), _op(U2, "Immich/New")],
+        fail_make_once=True,
+    )
+    assert [row["status"] for row in result["rows"]] == ["error", "ok"]
+    assert result["calls"]["made"] == ["Immich/New"]
+
+
+def test_apply_jxa_batches_accepts_rows_with_and_without_elapsed_ms(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ops = [WritebackOperation(uuid=uid, op_hash="h", favorite=True) for uid in (U1, U2)]
+    rows = [
+        {"uuid": U1, "op_hash": "h", "status": "ok", "elapsed_ms": 12},
+        {"uuid": U2, "op_hash": "h", "status": "ok"},
+    ]
+    done = subprocess.CompletedProcess(args=[], returncode=0, stdout=json.dumps(rows), stderr="")
+    with patch(
+        "cloudalbumsync.photos_jxa.resolve_trusted_binary", return_value="/usr/bin/osascript"
+    ):
+        result = apply_jxa_batches(
+            ops, config=cfg, ledger=ledger, runner=MagicMock(return_value=done)
+        )
+    assert result == (2, 0)
+    assert [entry.uuid for entry in ledger.read_entries()] == [U1, U2]

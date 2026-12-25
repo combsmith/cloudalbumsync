@@ -83,7 +83,10 @@ function collection(kind, keep) {
 }
 function mediaItem(uuid) {
   var values = {keywords: [], favorite: false};
-  var item = {id: function () { return uuid; }};
+  var item = {
+    id: function () { return uuid; },
+    exists: function () { return state.uuids.indexOf(uuid) !== -1; }
+  };
   Object.keys(values).forEach(function (key) {
     Object.defineProperty(item, key, {
       get: function () { return function () { return values[key]; }; },
@@ -96,10 +99,13 @@ var visible = function (c) { return !state.top_level_only || c.parent === null; 
 var photos = {
   albums: collection("album", visible),
   folders: collection("folder", visible),
-  mediaItems: {whose: function (q) {
-    var prefix = q.id._beginsWith;
-    return state.uuids.filter(function (u) { return u.startsWith(prefix); }).map(mediaItem);
-  }},
+  mediaItems: {
+    byId: function (id) { return mediaItem(id.replace("/L0/001", "")); },
+    whose: function (q) {
+      var prefix = q.id._beginsWith;
+      return state.uuids.filter(function (u) { return u.startsWith(prefix); }).map(mediaItem);
+    }
+  },
   make: function (args) {
     if (state.fail_make === args.new) { throw new Error("make " + args.new + " refused"); }
     var name = args.named !== undefined ? args.named : args.withProperties.name;

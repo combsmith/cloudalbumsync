@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Metadata write-back finds each photo by id (`<uuid>/L0/001`) and scans the library only when that id does not exist, looks up each album once per batch, and returns `elapsed_ms` per operation (#62).
 - The folder-aware `protected_albums` guard (parent paths and leaf title) now applies only when `photos.nested_album_folders` is `true`.
 
 ### Fixed

@@ -60,10 +60,10 @@ function isMissingObject(err) {
 }
 
 // Only "no such object" means missing; any other error is reported instead of risking a duplicate.
-function albumById(photos, id) {
+function existingById(collection, id) {
   try {
-    var album = photos.albums.byId(id);
-    return album.exists() ? album : null;
+    var element = collection.byId(id);
+    return element.exists() ? element : null;
   } catch (err) {
     if (isMissingObject(err)) { return null; }
     throw err;
@@ -124,7 +124,7 @@ function resolveFolders(photos, names, create) {
 // Order: recorded album id, flat album with the full name, leaf album in the exact folder path.
 function ensureTargetAlbum(photos, name, target) {
   for (var i = 0; i < target.album_ids.length; i++) {
-    var known = albumById(photos, target.album_ids[i]);
+    var known = existingById(photos.albums, target.album_ids[i]);
     if (known) { return known; }
   }
   var flat = childrenNamed(photos.albums, name);
@@ -146,58 +146,81 @@ function ensureAlbum(photos, name, target) {
   if (target) { return ensureTargetAlbum(photos, name, target); }
   var matches = photos.albums.whose({name: name});
   if (matches.length > 0) {
-    return matches[0];
+    // By id, because a `whose` match repeats its search every time it is used.
+    return photos.albums.byId(matches[0].id());
   }
   return createFlatAlbum(photos, name);
 }
 
-function run(argv) {
-  var ops = readJson(argv[0]);
-  var photos = Application("Photos");
-  var results = [];
-  for (var i = 0; i < ops.length; i++) {
-    var op = ops[i];
-    var out = {uuid: op.uuid, op_hash: op.op_hash, status: "ok", album_ids: {}, readback: {}};
-    try {
-      var found = photos.mediaItems.whose({id: {_beginsWith: op.uuid}});
-      if (found.length === 0) {
-        out.status = "missing";
-        results.push(out);
-        continue;
+// `cache` maps full album names to albums for one batch; a failed lookup is not remembered.
+function cachedAlbum(photos, name, target, cache) {
+  if (!cache[name]) { cache[name] = ensureAlbum(photos, name, target); }
+  return cache[name];
+}
+
+// The prefix search scans the whole library, so it only runs when the usual id does not exist.
+function findMediaItem(photos, uuid) {
+  var item = existingById(photos.mediaItems, uuid + "/L0/001");
+  if (item) { return item; }
+  var found = photos.mediaItems.whose({id: {_beginsWith: uuid}});
+  return found.length > 0 ? found[0] : null;
+}
+
+function applyToItem(photos, item, op, out, cache) {
+  if (op.keywords_to_add && op.keywords_to_add.length > 0) {
+    var existingKw = item.keywords() || [];
+    var merged = existingKw.slice();
+    for (var k = 0; k < op.keywords_to_add.length; k++) {
+      if (merged.indexOf(op.keywords_to_add[k]) === -1) {
+        merged.push(op.keywords_to_add[k]);
       }
-      var item = found[0];
-      if (op.keywords_to_add && op.keywords_to_add.length > 0) {
-        var existingKw = item.keywords() || [];
-        var merged = existingKw.slice();
-        for (var k = 0; k < op.keywords_to_add.length; k++) {
-          if (merged.indexOf(op.keywords_to_add[k]) === -1) {
-            merged.push(op.keywords_to_add[k]);
-          }
-        }
-        item.keywords = merged;
-      }
-      if (op.favorite !== null && op.favorite !== undefined) {
-        item.favorite = Boolean(op.favorite);
-      }
-      if (op.albums_to_add && op.albums_to_add.length > 0) {
-        for (var a = 0; a < op.albums_to_add.length; a++) {
-          var albumName = op.albums_to_add[a];
-          var album = ensureAlbum(photos, albumName, (op.album_targets || {})[albumName]);
-          photos.add([item], {to: album});
-          out.album_ids[albumName] = String(album.id());
-        }
-      }
-      out.readback = {
-        keywords: item.keywords() || [],
-        favorite: Boolean(item.favorite())
-      };
-    } catch (err) {
-      out.status = "error";
-      out.error = String(err);
     }
-    results.push(out);
+    item.keywords = merged;
   }
-  return JSON.stringify(results);
+  if (op.favorite !== null && op.favorite !== undefined) {
+    item.favorite = Boolean(op.favorite);
+  }
+  if (op.albums_to_add && op.albums_to_add.length > 0) {
+    for (var a = 0; a < op.albums_to_add.length; a++) {
+      var albumName = op.albums_to_add[a];
+      var album = cachedAlbum(photos, albumName, (op.album_targets || {})[albumName], cache);
+      photos.add([item], {to: album});
+      out.album_ids[albumName] = String(album.id());
+    }
+  }
+  out.readback = {
+    keywords: item.keywords() || [],
+    favorite: Boolean(item.favorite())
+  };
+}
+
+function applyOperation(photos, op, cache) {
+  var started = Date.now();
+  var out = {uuid: op.uuid, op_hash: op.op_hash, status: "ok", album_ids: {}, readback: {}};
+  try {
+    var item = findMediaItem(photos, op.uuid);
+    if (item) {
+      applyToItem(photos, item, op, out, cache);
+    } else {
+      out.status = "missing";
+    }
+  } catch (err) {
+    out.status = "error";
+    out.error = String(err);
+  }
+  // The wall clock can step backwards during a batch.
+  out.elapsed_ms = Math.max(0, Date.now() - started);
+  return out;
+}
+
+// Takes the Photos object so that tests can pass a stub.
+function applyOperations(photos, ops) {
+  var cache = Object.create(null);
+  return ops.map(function (op) { return applyOperation(photos, op, cache); });
+}
+
+function run(argv) {
+  return JSON.stringify(applyOperations(Application("Photos"), readJson(argv[0])));
 }
 """.strip()
 
