@@ -700,6 +700,12 @@ def _show_doctor(report: Mapping[str, Any], io: SetupIO) -> bool:
     return not errors
 
 
+def _doctor_failed(io: SetupIO, reason: object) -> bool:
+    io.output_fn(f"Doctor: FAILED: {_safe(reason)}")
+    io.output_fn("    Fix: Run 'cas doctor --redact' for the full report.")
+    return False
+
+
 def _dry_run_failed(io: SetupIO, reason: object, fix: str) -> bool:
     io.output_fn(f"Dry run: FAILED: {_safe(reason)}")
     io.output_fn(f"    Fix: {fix}")
@@ -836,7 +842,10 @@ def finish_setup(
 ) -> int:
     """Test the written setup, then make the optional offers; returns the exit code."""
     io.output_fn("Running the doctor checks...")
-    healthy = _show_doctor(checks.doctor(cfg), io)
+    try:
+        healthy = _show_doctor(checks.doctor(cfg), io)
+    except (CloudAlbumSyncError, OSError, subprocess.SubprocessError, sqlite3.Error) as exc:
+        healthy = _doctor_failed(io, exc)
     dry_run_ok = _run_dry_run(cfg, checks, io)
     if not (healthy and dry_run_ok):
         io.output_fn(

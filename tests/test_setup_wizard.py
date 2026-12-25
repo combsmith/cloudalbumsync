@@ -895,6 +895,8 @@ class Final:
     def _doctor(self, cfg: AppConfig) -> dict[str, Any]:
         assert self.p["config"].exists() and self.p["secrets"].exists()
         self.calls.append("doctor")
+        if isinstance(self.report, BaseException):
+            raise self.report
         return self.report
 
     def _dry_run(self, cfg: AppConfig) -> dict[str, dict[str, Any]]:
@@ -1013,6 +1015,26 @@ def test_doctor_warnings_are_shown_and_do_not_fail(final: Final) -> None:
         assert text in final.out
     assert "quiet layer" not in final.out
     assert "Doctor: ok with 3 warning(s)" in final.out
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        CanaryFailedError("schema"),
+        OSError("permission denied"),
+        subprocess.TimeoutExpired(["ssh"], 20),
+    ],
+)
+def test_doctor_exception_fails_setup_with_a_fix_and_keeps_files(
+    final: Final, error: Exception
+) -> None:
+    final.report = error
+    assert final.interactive() == 1
+    failure = final.out[final.out.index("Doctor: FAILED") :]
+    assert "Fix:" in failure[failure.index("FAILED") :]
+    assert "were kept" in final.out
+    final.assert_files_kept()
+    final.assert_nothing_installed()
 
 
 @pytest.mark.parametrize(
