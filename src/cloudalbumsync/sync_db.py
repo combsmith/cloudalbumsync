@@ -10,12 +10,13 @@ import os
 import re
 import sqlite3
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from ._safe_io import PinnedDir, sqlite_ro_uri
 from .exceptions import SkipListAbortError, UnsafePathError
-from .models import ProblemAssetRecord, SyncedAssetRecord
+from .models import FileExpectation, ProblemAssetRecord, SyncedAssetRecord
 
 SYNC_STATE_DB_NAME = "sync_state.db"
 SKIP_UUIDS_FILE = "skip_uuids.txt"
@@ -138,6 +139,16 @@ class SyncStateStore:
                     quarantined INTEGER NOT NULL,
                     last_error TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS file_expectations (
+                    relpath TEXT PRIMARY KEY,
+                    uuid TEXT NOT NULL,
+                    st_size INTEGER NOT NULL,
+                    st_mtime_ns INTEGER NOT NULL,
+                    xmp_sha256 TEXT,
+                    recorded_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_file_expectations_uuid
+                    ON file_expectations (uuid);
                 """
             )
         if self.db_path.exists():
@@ -197,6 +208,69 @@ class SyncStateStore:
                 metadata_sig=str(r["metadata_sig"]),
                 exported_relpaths=tuple(json.loads(str(r["exported_relpaths_json"]))),
                 synced_at=float(r["synced_at"]),
+            )
+            for r in rows
+        }
+
+    def replace_file_expectations(self, expectations: Sequence[FileExpectation]) -> int:
+        """Replace every row of each listed asset UUID with `expectations` in one transaction.
+
+        Relpaths are stored byte-for-byte as rsync sent them (no NFC normalisation).
+        """
+        if not expectations:
+            return 0
+        uuids = sorted({e.uuid.upper() for e in expectations})
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.executemany("DELETE FROM file_expectations WHERE uuid = ?", [(u,) for u in uuids])
+            # A relpath re-used by another asset now holds the newest transfer's file.
+            conn.executemany(
+                "DELETE FROM file_expectations WHERE relpath = ?",
+                [(e.relpath,) for e in expectations],
+            )
+            conn.executemany(
+                "INSERT INTO file_expectations ("
+                "relpath, uuid, st_size, st_mtime_ns, xmp_sha256, recorded_at"
+                ") VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        e.relpath,
+                        e.uuid.upper(),
+                        e.st_size,
+                        e.st_mtime_ns,
+                        e.xmp_sha256,
+                        e.recorded_at,
+                    )
+                    for e in expectations
+                ],
+            )
+        return len(expectations)
+
+    def _has_file_expectations_table(self, conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'file_expectations'"
+        ).fetchone()
+        return row is not None
+
+    def list_file_expectations(self) -> dict[str, FileExpectation]:
+        """Return expectations keyed by relpath (empty for a read-only v0.1.0 database)."""
+        if self.read_only and not self.db_path.is_file():
+            return {}
+        with contextlib.closing(self._connect()) as conn:
+            # A read-only store cannot run the schema upgrade; only the absent table is benign.
+            if self.read_only and not self._has_file_expectations_table(conn):
+                return {}
+            rows = conn.execute(
+                "SELECT relpath, uuid, st_size, st_mtime_ns, xmp_sha256, recorded_at "
+                "FROM file_expectations ORDER BY relpath"
+            ).fetchall()
+        return {
+            str(r["relpath"]): FileExpectation(
+                relpath=str(r["relpath"]),
+                uuid=str(r["uuid"]),
+                st_size=int(r["st_size"]),
+                st_mtime_ns=int(r["st_mtime_ns"]),
+                xmp_sha256=None if r["xmp_sha256"] is None else str(r["xmp_sha256"]),
+                recorded_at=float(r["recorded_at"]),
             )
             for r in rows
         }
