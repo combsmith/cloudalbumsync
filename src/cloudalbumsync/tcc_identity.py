@@ -181,6 +181,14 @@ def parse_codesign_output(text: str) -> tuple[str, str, str]:
     return cdhash.group(1).lower(), designated.group(1), team_id
 
 
+def _python_framework() -> str:
+    """The `PYTHONFRAMEWORK` build variable, or "" when sysconfig cannot supply it."""
+    try:
+        return str(sysconfig.get_config_var("PYTHONFRAMEWORK") or "")
+    except (ImportError, OSError):
+        return ""
+
+
 def _framework_app_path(base_prefix: str, framework_name: str) -> str:
     if not framework_name:
         return ""
@@ -235,11 +243,7 @@ def capture_identity(
         real = str(Path(executable if executable is not None else sys.executable).resolve())
     except (OSError, RuntimeError) as exc:
         return _unavailable(f"cannot resolve interpreter path: {_short(str(exc))}")
-    framework = (
-        framework_name
-        if framework_name is not None
-        else str(sysconfig.get_config_var("PYTHONFRAMEWORK") or "")
-    )
+    framework = framework_name if framework_name is not None else _python_framework()
     app_executable = _framework_app_path(
         base_prefix if base_prefix is not None else sys.base_prefix, framework
     )

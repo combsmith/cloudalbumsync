@@ -476,3 +476,20 @@ def test_launchd_install_survives_capture_and_save_failures(
     assert "disk full" in out
     assert "Privacy & Security > Full Disk Access" in out
     assert load_baseline(cfg.state_dir).identity == OLD_IDENTITY
+
+
+def test_doctor_does_not_baseline_with_structured_check_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    with _running(ADHOC_IDENTITY), _canaries():
+        _doctor(cfg, capsys)
+    assert not (cfg.state_dir / BASELINE_FILE).exists()
+
+
+def test_check_failed_flags_structured_failures() -> None:
+    from cloudalbumsync.cli import _has_error_check
+
+    assert _has_error_check({"nas_probe": {"state": "unreachable"}})
+    assert _has_error_check({"pause": {"error": "corrupt"}})
+    assert not _has_error_check({"nas_probe": {"state": "ok"}, "lock": {"held": False}})

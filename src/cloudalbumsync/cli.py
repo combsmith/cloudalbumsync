@@ -341,8 +341,19 @@ def _handle_doctor(args: argparse.Namespace) -> None:
         print(f"Note: {problem}", file=sys.stderr)
 
 
+def _check_failed(value: Any) -> bool:
+    """True for `ERROR...` strings and structured checks with an error or non-ok status/state."""
+    if isinstance(value, str):
+        return value.startswith("ERROR")
+    if isinstance(value, dict):
+        if value.get("error"):
+            return True
+        return any(key in value and value[key] != "ok" for key in ("status", "state"))
+    return False
+
+
 def _has_error_check(checks: dict[str, Any]) -> bool:
-    return any(isinstance(value, str) and value.startswith("ERROR") for value in checks.values())
+    return any(_check_failed(value) for value in checks.values())
 
 
 def _handle_launchd(args: argparse.Namespace) -> None:
