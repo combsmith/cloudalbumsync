@@ -66,6 +66,7 @@ class PhotosConfig:
     batch_size: int = 50
     snapshot_max_age_hours: int = 20
     writeback_enabled: bool = True
+    nested_album_folders: bool = False
 
 
 @dataclass(frozen=True)

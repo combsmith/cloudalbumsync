@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import time
 from collections import deque
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 
 from ._safe_io import PinnedDir, bounded_iter_jsonl
 from .album_paths import normalize_album_name, split_album_path
+from .exceptions import UnsafePathError
 from .models import LedgerEntry, PhotoSnapshotItem, TombstoneRecord
 
 LEDGER_FILE = "bridge_writes.jsonl"
@@ -19,6 +21,7 @@ REMOVED_STATE_FILE = "removed_state.json"
 TOMBSTONES_FILE = "tombstones.json"
 CONFIRMED_SNAPSHOT_FILE = "confirmed_snapshot.json"
 BRIDGE_REMOVALS_FILE = "bridge_removals.json"
+NESTED_ALBUMS_FILE = "nested_albums.json"
 MAX_PENDING_MISSED_CYCLES = 2
 
 
@@ -46,13 +49,14 @@ class ProvenanceLedger:
         self._album_prefixes_nfc = tuple(normalize_album_name(p) for p in managed_album_prefixes)
 
     def is_managed_album(self, album_name: str) -> bool:
-        if self.folder_albums:
-            return self._is_managed_folder_album(album_name)
-        if not album_name or album_name in self.protected_albums:
+        if self.folder_albums or self.nested_albums_used():
+            return self.is_managed_folder_album(album_name)
+        name = normalize_album_name(album_name)
+        if not name or name in self._protected_nfc:
             return False
-        return any(album_name.startswith(prefix) for prefix in self.managed_album_prefixes)
+        return any(name.startswith(prefix) for prefix in self._album_prefixes_nfc)
 
-    def _is_managed_folder_album(self, album_name: str) -> bool:
+    def is_managed_folder_album(self, album_name: str) -> bool:
         """Folder-aware check: guard the full path, every parent path, and the leaf title."""
         name = normalize_album_name(album_name)
         if not name:
@@ -109,6 +113,33 @@ class ProvenanceLedger:
                 if self.is_managed_album(album):
                     bucket[album] = entry.album_ids.get(album, bucket.get(album, ""))
         return result
+
+    def known_album_ids(self) -> dict[str, list[str]]:
+        """Return recorded Photos album ids per NFC album name, latest-recorded asset first."""
+        result: dict[str, list[str]] = {}
+        for albums in reversed(self.bridge_written_albums().values()):
+            for name, album_id in albums.items():
+                ids = result.setdefault(normalize_album_name(name), [])
+                if album_id and album_id not in ids:
+                    ids.append(album_id)
+        return result
+
+    def nested_albums_used(self) -> bool:
+        """Whether nested album creation was ever attempted, so nested albums may exist."""
+        try:
+            with PinnedDir(self.state_dir) as pinned:
+                info = pinned.lstat(NESTED_ALBUMS_FILE)
+        except FileNotFoundError:
+            return False
+        if info is None:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            raise UnsafePathError(f"Refusing symlinked path: {self.state_dir / NESTED_ALBUMS_FILE}")
+        return True
+
+    def mark_nested_albums_used(self) -> None:
+        if not self.nested_albums_used():
+            self.save_json_state(NESTED_ALBUMS_FILE, {"used": True})
 
     def can_remove_album(self, asset_uuid: str, album_name: str) -> bool:
         """Allow PhotoKit removal strictly for bridge-written managed non-protected albums."""
