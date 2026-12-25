@@ -329,3 +329,46 @@ def test_search_album_assets_rejects_malformed_payload() -> None:
         pytest.raises(ImmichApiError),
     ):
         client.search_album_assets("alb1")
+
+
+def test_missing_asset_count_with_empty_search_fails_closed(tmp_path: Path) -> None:
+    """AC #7: missing assetCount with empty search is unverified (fail closed)."""
+    cfg = _cfg(tmp_path.resolve())
+    albums = [{"id": "alb1", "albumName": "Immich/Trips"}]
+    records, unverified = _fetch(cfg, _v3_server(albums, {}))
+    assert unverified == frozenset({"Immich/Trips"})
+    ledger = _ledger_with_writes(cfg, {U1: ("Immich/Trips",)})
+    ops = reconcile_operations(
+        records,
+        ledger=ledger,
+        snapshot=_snapshot({U1: ("Immich/Trips",)}),
+        unverified_albums=unverified,
+    )
+    assert _removals(ops) == {}
+
+
+def test_non_integer_asset_count_with_empty_search_fails_closed(tmp_path: Path) -> None:
+    """AC #8: non-integer assetCount with empty search is unverified (fail closed)."""
+    cfg = _cfg(tmp_path.resolve())
+    albums = [
+        {"id": "alb1", "albumName": "Immich/Trips", "assetCount": "5"},
+        {"id": "alb2", "albumName": "Immich/Pets", "assetCount": None},
+    ]
+    records, unverified = _fetch(cfg, _v3_server(albums, {}))
+    assert unverified == frozenset({"Immich/Trips", "Immich/Pets"})
+
+
+def test_partial_search_result_fails_closed(tmp_path: Path) -> None:
+    """AC #9: search returning fewer assets than assetCount is unverified."""
+    cfg = _cfg(tmp_path.resolve())
+    albums = [{"id": "alb1", "albumName": "Immich/Trips", "assetCount": 5}]
+    records, unverified = _fetch(cfg, _v3_server(albums, {"alb1": [A1]}))
+    assert unverified == frozenset({"Immich/Trips"})
+    ledger = _ledger_with_writes(cfg, {U1: ("Immich/Trips",)})
+    ops = reconcile_operations(
+        records,
+        ledger=ledger,
+        snapshot=_snapshot({U1: ("Immich/Trips",)}),
+        unverified_albums=unverified,
+    )
+    assert _removals(ops) == {}

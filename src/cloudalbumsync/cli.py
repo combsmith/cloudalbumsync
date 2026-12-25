@@ -215,8 +215,8 @@ def _album_membership(client: ImmichClient) -> tuple[dict[str, set[str]], frozen
 
     Immich 2.x embeds `assets` in `GET /api/albums/{id}` (an explicit `[]` is a real answer).
     Immich 3.x+ omits the key; membership then comes from search `albumIds`, and once one album
-    lacks `assets` the per-album GET is skipped for the rest of the run. A search that returns
-    nothing for an album reporting `assetCount` > 0 marks that album name unverified.
+    lacks `assets` the per-album GET is skipped for the rest of the run. Membership is marked
+    unverified if: assetCount is missing/invalid or if search returns fewer/no assets than expected.
     """
     membership: dict[str, set[str]] = {}
     unverified: set[str] = set()
@@ -233,16 +233,22 @@ def _album_membership(client: ImmichClient) -> tuple[dict[str, set[str]], frozen
             assets = detail.get("assets")
         if not isinstance(assets, list):
             assets = client.search_album_assets(album_id)
-            if not assets and _asset_count(album) > 0:
+            asset_count, has_valid_count = _asset_count(album)
+            if not assets:
+                if not has_valid_count or asset_count > 0:
+                    unverified.add(album_name)
+            elif has_valid_count and len(assets) < asset_count:
                 unverified.add(album_name)
         for asset in assets:
             membership.setdefault(str(asset.get("id", "")), set()).add(album_name)
     return membership, frozenset(unverified)
 
 
-def _asset_count(album: dict[str, Any]) -> int:
+def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
+    """Return (count, is_valid) where is_valid indicates assetCount was present and is an integer."""
     count = album.get("assetCount")
-    return count if isinstance(count, int) and not isinstance(count, bool) else 0
+    has_valid_count = isinstance(count, int) and not isinstance(count, bool)
+    return (count if has_valid_count else 0, has_valid_count)
 
 
 def _iter_external_assets(client: ImmichClient) -> Iterator[dict[str, Any]]:
