@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas setup` guided wizard (`setup_wizard.py`) that prompts for the Photos library, `state_dir`, `spool.dir`, NAS and Immich settings, re-asks on invalid answers using the same rules as `load_config` (including spool overlap and `.example.invalid` placeholder rejection), reads the Immich API key with echo off, and writes `config.yaml` and the secrets file with mode `0600` only after the whole configuration validates. `cas setup --answers FILE` runs unattended and rejects unknown or secret-like keys.
 - `cas setup` now checks the NAS and Immich settings before it writes anything (`setup_checks.py`): it shows the SHA256 fingerprint of an unknown NAS host key and adds that key to `known_hosts` only after a typed `yes`, stops on a conflicting host key, checks SSH access, the remote path and its library marker without changing the NAS, and reports the Immich `external_root` as verified, mismatch or unverified. After a failed check you can edit, retry, save anyway or cancel; with `--answers`, a failed check, a mismatch or an unknown host key exits non-zero and writes nothing.
 - Public `validate_setup_field`, `validate_settings`, `render_config` (`yaml.safe_dump`) and `starter_settings` helpers in `config.py`, and `write_secrets_file` / `validate_api_key_value` / `read_stored_api_key` in `credentials.py`.
+- `cas doctor`, `cas status`, SwiftBar and MCP `cas_doctor_report` now warn when an upgrade changed the Python binary that holds the macOS privacy grants. The doctor `tcc_identity` check lists the old and new paths, every binary to grant again and the System Settings locations; drift sets the `freshness` layer to `warn`. `cas launchd install` records the baseline (printing the re-grant steps after drift), and `cas doctor` saves one only when none exists and no check failed. Ad-hoc signed interpreters get a doctor-only warning.
 - Added `power.read_power_state()`, which reads the power source (`ac`, `battery`, `unknown`) and Low Power Mode (`on`, `off`, `unknown`) from `pmset`, supports both the `lowpowermode` and `powermode` keys, and returns `unknown` off macOS or on any failure. Nothing calls it yet (#51).
 - Added the experimental, default-off `photos.nested_album_folders` setting: new managed albums are created inside Photos folders (one folder per slash), existing albums are reused by recorded album id, full title, or exact folder path, and `AlbumRemoveHelper.swift` removes from nested albums only by recorded album id.
 
@@ -24,8 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The folder-aware `protected_albums` guard (parent paths and leaf title) now applies only when `photos.nested_album_folders` is `true`.
 
+### Changed
+
+- The Full Disk Access error now points to `cas doctor` for the exact binary to re-authorize.
+
 ### Fixed
 
+- Redaction no longer turns Homebrew `/python@3.x/` path segments into `<USER>@<HOST>`.
 - Read Immich album membership via `POST /api/search/metadata` (`albumIds`, following `assets.nextPage`) when `GET /api/albums/{id}` omits `assets` (Immich 3.x/4.x), so the bridge no longer plans removal of every album it wrote; albums whose search comes back empty despite `assetCount` > 0 are left untouched and reported in `BridgeRunResult.warnings` (#14).
 - Compare album names NFC-normalized when planning write-back, so a Photos NFD spelling of an Immich NFC name no longer bypasses the unverified-album removal block, re-plans albums that are already present, skips removals, or removes a still-wanted album (#92).
 - Stop Immich album search paging after `MAX_ALBUM_SEARCH_PAGES` (10,000) pages with an `ImmichApiError` instead of following an ever-advancing `nextPage` forever (#92).

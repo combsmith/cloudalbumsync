@@ -12,6 +12,7 @@ from typing import Any
 
 from ._safe_io import PinnedDir, resolve_trusted_binary
 from .exceptions import UnsafePathError
+from .tcc_identity import check_identity, record_baseline, regrant_lines
 
 SYNC_LABEL = "com.combsmith.cloudalbumsync.sync"
 FLUSH_LABEL = "com.combsmith.cloudalbumsync.flush"
@@ -110,6 +111,27 @@ def install_launchd_agents(
         except UnsafePathError:
             pass
     return written
+
+
+def install_and_record_identity(
+    state_dir: Path, *, config_path: Path | None = None
+) -> tuple[list[Path], list[str]]:
+    """Install the LaunchAgents and save the interpreter identity as the new baseline.
+
+    Returns the written plists and the lines to show the user: re-grant steps when the earlier
+    baseline had drifted, and a note when the identity could not be captured or saved. Neither
+    of those fails the install.
+    """
+    written = install_launchd_agents(state_dir, config_path=config_path)
+    comparison = check_identity(state_dir)
+    messages = regrant_lines(comparison)
+    if comparison.current is None:
+        problem = comparison.reason
+    else:
+        problem = record_baseline(state_dir, comparison.current)
+    if problem:
+        messages.append(f"Note: Python binary identity not recorded ({problem}).")
+    return written, messages
 
 
 def uninstall_launchd_agents(*, agents_dir: Path | None = None) -> list[str]:

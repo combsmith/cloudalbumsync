@@ -503,3 +503,12 @@ def test_capture_survives_framework_app_lookup_errors(
     assert result.status is CaptureStatus.AVAILABLE
     assert result.identity is not None
     assert result.identity.app_executable == ""
+
+
+def test_framework_app_path_survives_resolve_errors(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from cloudalbumsync.tcc_identity import _framework_app_path
+
+    with patch("pathlib.Path.is_file", side_effect=OSError("ELOOP")):
+        assert _framework_app_path(str(tmp_path), "Python.framework") == ""
