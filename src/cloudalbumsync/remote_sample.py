@@ -1,7 +1,7 @@
 """Pure helpers for the bounded `--probe-remote` archive sample.
 
-Selects which synced files to compare, screens and batches their paths, and parses `stat`
-replies from GNU, BusyBox, and FreeBSD. Nothing here performs I/O; `remote_probe.py` sends
+Selects which synced files to compare, screens and batches their paths, and parses `stat` and
+SHA-256 replies from GNU, BusyBox, and FreeBSD. Nothing here performs I/O; `remote_probe.py` sends
 the commands. Relpaths are compared exactly as recorded, without Unicode normalisation.
 """
 
@@ -11,12 +11,13 @@ import hashlib
 import re
 import shlex
 import unicodedata
+from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import PurePosixPath
 
-from .models import DriftExample, RemoteDriftResult, SyncedAssetRecord
+from .models import DriftExample, RemoteDriftResult, SidecarCheckResult, SyncedAssetRecord
 from .sanitizers import terminal_safe_text
 
 ROTATING_ASSETS = 200
@@ -31,11 +32,17 @@ STAT_TEMPLATES: Mapping[str, tuple[str, ...]] = {
     "FreeBSD": ("stat", "-f", "%z %N", "--"),
     "Darwin": ("stat", "-f", "%z %N", "--"),
 }
+# Also keyed by `uname -s`. Both tools print the hash first, then the file name.
+HASH_TEMPLATES: Mapping[str, tuple[str, ...]] = {
+    "Linux": ("sha256sum", "--"),
+    "FreeBSD": ("sha256", "-r", "--"),
+}
 # A nearby epoch keeps the window offset small, so archive growth shifts it by only a few places.
 _ROTATION_EPOCH = date(2026, 12, 21)  # a Monday, the first day of an ISO week
 
 _NOT_FOUND_SUFFIX = ": No such file or directory"
 _STAT_LINE_RE = re.compile(r"(\d+) (.+)", re.ASCII | re.DOTALL)
+_HASH_LINE_RE = re.compile(r"([0-9a-fA-F]{64}) [ *]?(/.+)", re.DOTALL)
 _STAT_ERROR_RE = re.compile(r"stat: (?:cannot statx? |can't stat )?(.+)", re.DOTALL)
 _SHELL_TOKEN_RE = re.compile(rb"'([^']*+)'|\$'((?:\\[0-7]{3}|[^'\\])*+)'|\"([^\"]*+)\"|\\(')")
 _C_ESCAPE_RE = re.compile(rb"\\([0-7]{3}|')")
@@ -49,6 +56,35 @@ class StatReply:
 
     sizes: Mapping[str, int]
     missing: frozenset[str]
+
+
+@dataclass(frozen=True)
+class SidecarVerdicts:
+    """Hash comparison of sampled sidecars, by relpath.
+
+    `recorded` have a hash to compare with; `matched` and `changed` were compared. `replaced`
+    were exported again during the probe, so an old baseline says nothing about them.
+    """
+
+    recorded: frozenset[str] = frozenset()
+    matched: frozenset[str] = frozenset()
+    changed: frozenset[str] = frozenset()
+    replaced: frozenset[str] = frozenset()
+
+    def result(self) -> SidecarCheckResult:
+        checked = len(self.matched) + len(self.changed)
+        if self.changed:
+            state = "changed"
+        elif checked:
+            state = "ok"
+        else:
+            state = "unknown" if self.recorded else "not_available"
+        return SidecarCheckResult(
+            state=state,
+            checked=checked,
+            changed=len(self.changed),
+            not_verified=len(self.recorded) - checked,
+        )
 
 
 # --- selection ----------------------------------------------------------------------------
@@ -88,6 +124,10 @@ def select_files(
     chosen = select_assets(assets, library_uuid, day)
     relpaths = dict.fromkeys(rel for asset in chosen for rel in asset.exported_relpaths)
     return [rel for rel in relpaths if rel not in spooled]
+
+
+def is_sidecar(relpath: str) -> bool:
+    return PurePosixPath(relpath).suffix.lower() == ".xmp"
 
 
 # --- outgoing paths -----------------------------------------------------------------------
@@ -190,6 +230,16 @@ def parse_stat_reply(stdout: str, stderr: str, asked: Collection[str]) -> StatRe
     return StatReply(sizes=sizes, missing=frozenset(missing - sizes.keys()))
 
 
+def parse_hash_reply(stdout: str, asked: Collection[str]) -> dict[str, str]:
+    """Lower-case SHA-256 by requested path from `sha256sum` or `sha256 -r` output."""
+    hashes: dict[str, str] = {}
+    for raw_line in stdout.split("\n"):
+        found = _HASH_LINE_RE.fullmatch(raw_line.removesuffix("\r"))
+        if found and found.group(2) in asked:
+            hashes[found.group(2)] = found.group(1).lower()
+    return hashes
+
+
 # --- results ------------------------------------------------------------------------------
 
 
@@ -201,9 +251,17 @@ def _display_relpath(relpath: str) -> str:
 
 
 def summarize_drift(
-    relpaths: Sequence[str], reply: StatReply, baselines: Mapping[str, int]
+    relpaths: Sequence[str],
+    reply: StatReply,
+    baselines: Mapping[str, int],
+    sidecars: SidecarVerdicts | None = None,
 ) -> RemoteDriftResult:
-    """Compare `stat` answers, keyed by relpath, with the recorded sizes."""
+    """Compare `stat` answers, keyed by relpath, with the recorded sizes.
+
+    A sidecar's hash verdict takes precedence over its size, so each file is reported once.
+    """
+    verdicts = sidecars or SidecarVerdicts()
+    size_settled = verdicts.matched | verdicts.replaced
     issues: list[DriftExample] = []
     checked = no_baseline = 0
     for rel in relpaths:
@@ -215,18 +273,21 @@ def summarize_drift(
         no_baseline += expected is None
         if size is None:
             issues.append(DriftExample("missing", _display_relpath(rel)))
-        elif expected is not None and size != expected:
+        elif rel in verdicts.changed:
+            issues.append(DriftExample("sidecar_changed", _display_relpath(rel)))
+        elif expected is not None and size != expected and rel not in size_settled:
             issues.append(DriftExample("size_mismatch", _display_relpath(rel)))
-    missing = sum(issue.issue == "missing" for issue in issues)
+    counts = Counter(issue.issue for issue in issues)
     state = "drift" if issues else "ok"
     return RemoteDriftResult(
         state=state if checked else "unknown",
         checked=checked,
-        missing=missing,
-        size_mismatch=len(issues) - missing,
+        missing=counts["missing"],
+        size_mismatch=counts["size_mismatch"],
         no_baseline=no_baseline,
         not_verified=len(relpaths) - checked,
         examples=tuple(issues[:MAX_EXAMPLE_PATHS]),
+        sidecars=verdicts.result(),
     )
 
 

@@ -17,6 +17,7 @@ from cloudalbumsync.remote_sample import (
     StatReply,
     batch_paths,
     is_sendable_relpath,
+    parse_hash_reply,
     parse_stat_reply,
     redact_drift,
     redact_relpath,
@@ -341,3 +342,29 @@ def test_summarize_examples_are_sanitized() -> None:
     shown = result.examples[0].relpath
     assert "\u202e" not in shown
     shown.encode("utf-8")
+
+
+def test_recorded_hash_output() -> None:
+    first, second = "a1" * 32, "b2" * 32
+    odd = f"{ROOT}/two  spaces\u2028.xmp"
+    asked = {PRESENT, odd}
+    expected = {PRESENT: first, odd: second}
+    # GNU and BusyBox `sha256sum`, GNU binary mode, then FreeBSD `sha256 -r`.
+    for gap in ("  ", " *", " "):
+        out = f"{first}{gap}{PRESENT}\n{second.upper()}{gap}{odd}\r\n"
+        assert parse_hash_reply(out, asked) == expected
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"{'a1' * 32}  {ROOT}/never-asked.xmp",
+        f"{'a1' * 31}  {PRESENT}",
+        f"{'g1' * 32}  {PRESENT}",
+        f"SHA256 ({PRESENT}) = {'a1' * 32}",
+        f"sha256sum: {PRESENT}: Permission denied",
+        "",
+    ],
+)
+def test_unrecognised_hash_output_is_ignored(line: str) -> None:
+    assert parse_hash_reply(line + "\n", ASKED) == {}

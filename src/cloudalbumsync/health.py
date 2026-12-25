@@ -22,7 +22,13 @@ from .immich import (
 )
 from .ledger import ProvenanceLedger
 from .lock import inspect_lock
-from .models import AppConfig, HealthLayerStatus, HealthReport, RemoteProbeResult
+from .models import (
+    AppConfig,
+    HealthLayerStatus,
+    HealthReport,
+    RemoteProbeResult,
+    SidecarCheckResult,
+)
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .remote_probe import Runner
 from .remote_sample import redact_drift
@@ -50,9 +56,9 @@ def evaluate_health(
     """Evaluate all four CloudAlbumSync observability layers.
 
     `nas_probe` (from the opt-in `--probe-remote`) is attached to the transfer layer; any
-    state other than `ok`, or a sampled file that is missing or resized on the NAS, downgrades
-    that layer to `warn`. Interpreter identity drift (`identity`, checked here when omitted)
-    downgrades the freshness layer; it is never saved from here.
+    state other than `ok`, or a sampled file that is missing, resized, or (for sidecars) changed
+    on the NAS, downgrades that layer to `warn`. Interpreter identity drift (`identity`, checked
+    here when omitted) downgrades the freshness layer; it is never saved from here.
     """
     now = time.time() if now_ts is None else now_ts
     if sandbox or config is None:
@@ -212,9 +218,18 @@ def _fmt_probe(probe: RemoteProbeResult) -> str:
         text += (
             f", sample {d.state}: {d.checked} checked, {d.missing} missing, "
             f"{d.size_mismatch} size mismatch, {d.no_baseline} no baseline, "
-            f"{d.not_verified} not verified"
+            f"{d.not_verified} not verified, {_fmt_sidecars(d.sidecars)}"
         )
     return text + (" (partial)" if probe.partial else "")
+
+
+def _fmt_sidecars(sidecars: SidecarCheckResult) -> str:
+    text = f"sidecars {sidecars.state}"
+    if sidecars.checked:
+        text += f": {sidecars.changed} changed of {sidecars.checked} checked"
+    if sidecars.changed:
+        text += " (likely cause: an Immich library mounted read-write)"
+    return text
 
 
 def _load_canary(config: AppConfig) -> ImmichCanary | None:
