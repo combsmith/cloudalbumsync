@@ -610,3 +610,17 @@ def test_build_file_expectations_nulls_hash_when_file_changes_while_hashing(
     with patch("cloudalbumsync.transfer.hashlib.sha256", _MutatingDigest):
         out = build_file_expectations(spool, [record], manifest)
     assert [e.xmp_sha256 for e in out] == [None]
+
+
+def test_build_file_expectations_deduplicates_relpath_upstream(tmp_path: Path) -> None:
+    spool = tmp_path.resolve() / "spool"
+    spool.mkdir()
+    media = spool / "shared_11111111.heic"
+    media.write_bytes(b"img")
+    manifest = capture_spool_manifest(spool)
+    first = SyncedAssetRecord(U1, 1.0, "s1", ("shared_11111111.heic",), 1.0)
+    second = SyncedAssetRecord(U2, 2.0, "s2", ("shared_11111111.heic",), 2.0)
+    out = build_file_expectations(spool, [first, second], manifest, now_ts=9.0)
+    assert len(out) == 1
+    assert out[0].relpath == "shared_11111111.heic"
+    assert out[0].uuid == U2

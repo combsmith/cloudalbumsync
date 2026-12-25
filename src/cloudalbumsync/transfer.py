@@ -416,7 +416,7 @@ def build_file_expectations(
 ) -> list[FileExpectation]:
     """Baseline rows for every component of completed records (size/mtime from the manifest)."""
     now = time.time() if now_ts is None else now_ts
-    out: list[FileExpectation] = []
+    by_relpath: dict[str, FileExpectation] = {}
     with PinnedDir(spool_dir.resolve()) as root:
         for rec in records:
             for rel in rec.exported_relpaths:
@@ -426,17 +426,15 @@ def build_file_expectations(
                     if PurePosixPath(rel).suffix.lower() == ".xmp"
                     else None
                 )
-                out.append(
-                    FileExpectation(
-                        relpath=rel,
-                        uuid=rec.uuid,
-                        st_size=stamp.st_size,
-                        st_mtime_ns=stamp.st_mtime_ns,
-                        xmp_sha256=digest,
-                        recorded_at=now,
-                    )
+                by_relpath[rel] = FileExpectation(
+                    relpath=rel,
+                    uuid=rec.uuid,
+                    st_size=stamp.st_size,
+                    st_mtime_ns=stamp.st_mtime_ns,
+                    xmp_sha256=digest,
+                    recorded_at=now,
                 )
-    return out
+    return list(by_relpath.values())
 
 
 def _stamp_matcher(stamp: FileStatStamp) -> Callable[[os.stat_result], bool]:
