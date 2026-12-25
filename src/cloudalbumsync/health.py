@@ -126,6 +126,12 @@ def evaluate_health(
     canary_details = _canary_details(canary, now)
     checks["immich_canary"] = canary_details
     bridge_status = "warn" if quarantined_ops > 0 or (canary and canary.warnings) else "ok"
+    bridge_summary = (
+        f"mode={config.immich.mode}; {len(entries)} ledger rows; "
+        f"{quarantined_ops} quarantined ops; {_fmt_canary(canary, now)}"
+    )
+    if config.photos.writeback_disabled_reason:
+        bridge_summary += f"; write-back off: {config.photos.writeback_disabled_reason}"
 
     if identity is None:
         identity = check_identity(config.state_dir, timeout=STATUS_TIMEOUT_SECONDS)
@@ -170,10 +176,7 @@ def evaluate_health(
         HealthLayerStatus(
             layer="bridge",
             status=bridge_status,
-            summary=(
-                f"mode={config.immich.mode}; {len(entries)} ledger rows; "
-                f"{quarantined_ops} quarantined ops; {_fmt_canary(canary, now)}"
-            ),
+            summary=bridge_summary,
             details={
                 "mode": config.immich.mode,
                 "ledger_entries": len(entries),
