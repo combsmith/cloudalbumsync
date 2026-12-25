@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `run_transfer` now records a per-file baseline (relpath, asset UUID, byte size, mtime in nanoseconds, and SHA-256 of raw `.xmp` bytes) in a new `sync_state.db` `file_expectations` table, committed before any spool file is pruned; adds `PinnedDir.open_bytes` for symlink-safe binary reads.
 - `cas setup` guided wizard (`setup_wizard.py`) that prompts for the Photos library, `state_dir`, `spool.dir`, NAS and Immich settings, re-asks on invalid answers using the same rules as `load_config` (including spool overlap and `.example.invalid` placeholder rejection), reads the Immich API key with echo off, and writes `config.yaml` and the secrets file with mode `0600` only after the whole configuration validates. `cas setup --answers FILE` runs unattended and rejects unknown or secret-like keys.
 - Public `validate_setup_field`, `validate_settings`, `render_config` (`yaml.safe_dump`) and `starter_settings` helpers in `config.py`, and `write_secrets_file` / `validate_api_key_value` / `read_stored_api_key` in `credentials.py`.
+- Added `power.read_power_state()`, which reads the power source (`ac`, `battery`, `unknown`) and Low Power Mode (`on`, `off`, `unknown`) from `pmset`, supports both the `lowpowermode` and `powermode` keys, and returns `unknown` off macOS or on any failure. Nothing calls it yet (#51).
 
 ### Fixed
 
