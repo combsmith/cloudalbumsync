@@ -245,10 +245,11 @@ def _album_membership(client: ImmichClient) -> tuple[dict[str, set[str]], frozen
 
 
 def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
-    """Return (count, is_valid) where is_valid indicates assetCount was present and is an integer."""
+    """Return (count, is_valid); is_valid means assetCount was present and an integer."""
     count = album.get("assetCount")
-    has_valid_count = isinstance(count, int) and not isinstance(count, bool)
-    return (count if has_valid_count else 0, has_valid_count)
+    if isinstance(count, int) and not isinstance(count, bool):
+        return count, True
+    return 0, False
 
 
 def _iter_external_assets(client: ImmichClient) -> Iterator[dict[str, Any]]:

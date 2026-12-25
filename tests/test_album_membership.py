@@ -350,11 +350,11 @@ def test_missing_asset_count_with_empty_search_fails_closed(tmp_path: Path) -> N
 def test_non_integer_asset_count_with_empty_search_fails_closed(tmp_path: Path) -> None:
     """AC #8: non-integer assetCount with empty search is unverified (fail closed)."""
     cfg = _cfg(tmp_path.resolve())
-    albums = [
+    albums: list[dict[str, Any]] = [
         {"id": "alb1", "albumName": "Immich/Trips", "assetCount": "5"},
         {"id": "alb2", "albumName": "Immich/Pets", "assetCount": None},
     ]
-    records, unverified = _fetch(cfg, _v3_server(albums, {}))
+    _records, unverified = _fetch(cfg, _v3_server(albums, {}))
     assert unverified == frozenset({"Immich/Trips", "Immich/Pets"})
 
 
