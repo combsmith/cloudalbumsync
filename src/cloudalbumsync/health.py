@@ -11,10 +11,11 @@ from typing import Any
 
 from . import remote_probe
 from .canary import check_osxphotos_cli, verify_photos_library_schema
-from .exceptions import CanaryFailedError
+from .exceptions import CanaryFailedError, PauseStateError
 from .ledger import ProvenanceLedger
 from .lock import inspect_lock
 from .models import AppConfig, HealthLayerStatus, HealthReport, RemoteProbeResult
+from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .remote_probe import Runner
 from .sandbox import sandbox_health_report
 from .sanitizers import redact_literal_tokens, redact_sensitive_text, swiftbar_safe_text
@@ -106,6 +107,23 @@ def evaluate_health(
     bridge_status = "warn" if quarantined_ops > 0 else "ok"
 
     freshness_status = "warn" if lock_info.get("stale") or lock_info.get("long_running") else "ok"
+    freshness_summary = (
+        f"lock_held={lock_info['held']} stale={lock_info['stale']} "
+        f"long_running={lock_info['long_running']}"
+    )
+    try:
+        pause = load_pause(config.state_dir, now_ts=now)
+    except PauseStateError as exc:
+        freshness_status = "warn"
+        # Pause text comes first: SwiftBar and MCP cut long summaries.
+        freshness_summary = f"{PAUSE_STATE_FILE} is unreadable or invalid; {freshness_summary}"
+        checks["pause"] = {"error": str(exc)}
+    else:
+        if pause is not None:
+            if pause.is_overdue(now):
+                freshness_status = "warn"
+            freshness_summary = f"{_fmt_pause(pause)}; {freshness_summary}"
+            checks["pause"] = pause.to_dict()
 
     layers = (
         HealthLayerStatus(
@@ -137,10 +155,7 @@ def evaluate_health(
         HealthLayerStatus(
             layer="freshness",
             status=freshness_status,
-            summary=(
-                f"lock_held={lock_info['held']} stale={lock_info['stale']} "
-                f"long_running={lock_info['long_running']}"
-            ),
+            summary=freshness_summary,
             details=lock_info,
         ),
     )
@@ -150,6 +165,13 @@ def evaluate_health(
 
 def _fmt_days(days: float | None) -> str:
     return "never" if days is None else f"{days:.1f}d"
+
+
+def _fmt_pause(pause: PauseState) -> str:
+    """Summary prefix with the end time; the reason stays in `checks.pause`."""
+    fields = pause.to_dict()
+    text = f"paused_until={fields['paused_until']}"
+    return text if pause.paused_until is not None else f"{text} since {fields['paused_at']}"
 
 
 def _fmt_probe(probe: RemoteProbeResult) -> str:

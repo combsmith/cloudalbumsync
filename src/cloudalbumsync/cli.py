@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from .ledger import ProvenanceLedger
 from .lock import RunLock
 from .models import AppConfig, BridgeRunResult
 from .notify import send_notification
+from .pause import DEFAULT_PAUSE_HOURS, clear_pause, save_pause
 from .photos_jxa import (
     apply_jxa_batches,
     refresh_photos_snapshot,
@@ -67,6 +69,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--dry-run", action="store_true")
+
+    pause_p = sub.add_parser("pause", help="Save a pause (4 hours unless told otherwise).")
+    length = pause_p.add_mutually_exclusive_group()
+    length.add_argument("--hours", type=float, default=DEFAULT_PAUSE_HOURS, metavar="N")
+    length.add_argument("--indefinite", action="store_true", help="Pause until `cas resume`.")
+    pause_p.add_argument("--reason", default="", metavar="TEXT", help="Note saved with the pause.")
+    sub.add_parser("resume", help="Clear the saved pause.")
 
     prob = sub.add_parser("problems", help="Inspect or retry stalling/quarantined UUIDs.")
     prob_sub = prob.add_subparsers(dest="problems_cmd", required=True)
@@ -341,6 +350,20 @@ def _handle_problems(args: argparse.Namespace) -> None:
     print(f"Cleared {cleared} problem asset record(s).")
 
 
+def _handle_pause(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    hours = None if args.indefinite else args.hours
+    pause = save_pause(cfg.state_dir, now_ts=time.time(), hours=hours, reason=args.reason)
+    end = "resumed" if pause.paused_until is None else pause.to_dict()["paused_until"]
+    note = f" (reason: {pause.reason})" if pause.reason else ""
+    print(f"Paused until {end}{note}")
+
+
+def _handle_resume(args: argparse.Namespace) -> None:
+    clear_pause(load_config(args.config).state_dir)
+    print("Resumed: no pause is active.")
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `cloudalbumsync` and `cas`."""
     parser = _build_parser()
@@ -370,6 +393,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "problems":
             _handle_problems(args)
+            return 0
+        # Neither command takes the run lock: a pause may be requested during a long export.
+        if args.command == "pause":
+            _handle_pause(args)
+            return 0
+        if args.command == "resume":
+            _handle_resume(args)
             return 0
 
         cfg = load_config(args.config)
