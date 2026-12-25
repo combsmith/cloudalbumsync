@@ -10,14 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Recognize managed albums inside Photos folders: new `album_paths.split_album_path` (NFC-normalized, one folder per slash), the Photos snapshot now also lists foldered albums under their joined path (`Immich/Travel/2026-Alps`) next to the plain title, snapshot confirmation and tombstone diffs compare album names NFC-normalized, and `ProvenanceLedger(folder_albums=True)` opt-in guards the full path, every parent path and the leaf title against `protected_albums`.
+- Added opt-in `--probe-remote` to `cas doctor` and `cas status` (`remote_probe.py`): a read-only SSH probe that reports a `nas_probe` check (`ok`, `offline`, `auth_failed`, `path_missing`, `marker_missing`, `marker_mismatch`, `marker_corrupt`, `unknown`) plus remote free space, sets the `transfer` layer to `warn` on any non-`ok` state, runs only allow-listed `test`/`cat`/`df` commands within a shared 20-second budget, and never creates `.cas-library.json`. `cas doctor --redact` now also scrubs the configured `nas.host`, `nas.user` and `nas.remote_path` as whole tokens.
+- Added `tcc_identity.py` to capture the Python interpreter's code-signing identity via `codesign`, persist a `0600` `tcc_identity.json` baseline in `state_dir`, and report drift when the real path or designated requirement changes (ad-hoc signatures are flagged as not surviving upgrades).
 
 ### Fixed
 
 - Read Immich album membership via `POST /api/search/metadata` (`albumIds`, following `assets.nextPage`) when `GET /api/albums/{id}` omits `assets` (Immich 3.x/4.x), so the bridge no longer plans removal of every album it wrote; albums whose search comes back empty despite `assetCount` > 0 are left untouched and reported in `BridgeRunResult.warnings` (#14).
-
-### Added
-
-- Added opt-in `--probe-remote` to `cas doctor` and `cas status` (`remote_probe.py`): a read-only SSH probe that reports a `nas_probe` check (`ok`, `offline`, `auth_failed`, `path_missing`, `marker_missing`, `marker_mismatch`, `marker_corrupt`, `unknown`) plus remote free space, sets the `transfer` layer to `warn` on any non-`ok` state, runs only allow-listed `test`/`cat`/`df` commands within a shared 20-second budget, and never creates `.cas-library.json`. `cas doctor --redact` now also scrubs the configured `nas.host`, `nas.user` and `nas.remote_path` as whole tokens.
 
 ## [0.1.0] - 2026-12-23
 
