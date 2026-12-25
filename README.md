@@ -48,12 +48,19 @@
    pip install -e ".[mcp]"
    ```
 
-2. Create a mode `0600` starter configuration:
+2. Run the guided setup, which asks for each setting, checks every answer, and writes `~/.config/cloudalbumsync/config.yaml` and the API key file `secrets.env` (both mode `0600`). The API key is typed with echo off and is never accepted as a command-line option:
 
    ```bash
-   cas init
-   chmod 600 ~/.config/cloudalbumsync/config.yaml
+   cas setup
    ```
+
+   For unattended setup, put the settings in a YAML answers file (same section layout as `config.yaml`: `state_dir`, `spool.dir`, `photos.library_path`, `nas.{host,user,port,remote_path}`, `immich.{url,external_root}`, plus optional `replace_existing` and `immich_readonly_mount_confirmed` booleans). The API key comes from `CLOUDALBUMSYNC_IMMICH_API_KEY` or an existing secrets file, never from the answers file:
+
+   ```bash
+   cas setup --answers answers.yaml
+   ```
+
+   Prefer editing YAML by hand? `cas init` still writes the documented starter file (mode `0600`) with placeholder values.
 
 3. Configure your Immich API key via environment variable (`CLOUDALBUMSYNC_IMMICH_API_KEY`), `~/.config/cloudalbumsync/secrets.env` (mode `0600`), or macOS Keychain (`security add-generic-password -s cloudalbumsync -a immich -w`). For unattended `launchd` jobs, prefer the `0600` secrets file so locked keychains never stall background runs.
 
@@ -76,6 +83,7 @@
 
 | Command | Purpose |
 | --- | --- |
+| `cas setup [--answers FILE]` | Ask for each setting, validate, and write `config.yaml` plus the `secrets.env` API key (both mode `0600`) |
 | `cas init` | Write starter `~/.config/cloudalbumsync/config.yaml` (mode `0600`) |
 | `cas sync [--dry-run]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
 | `cas export [--dry-run]` | Run Phase 1 local APFS spool export only |

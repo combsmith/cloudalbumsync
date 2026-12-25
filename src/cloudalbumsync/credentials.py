@@ -39,6 +39,64 @@ def _read_secrets_file(path: Path, key_name: str = ENV_API_KEY) -> str | None:
     return None
 
 
+_QUOTE_CHARS = "\"'"
+
+
+def validate_api_key_value(value: str) -> str:
+    """Reject API keys that would corrupt the secrets file or not read back exactly.
+
+    Error messages never include the value itself.
+    """
+    if not value or not value.strip():
+        raise CredentialError("The Immich API key is empty")
+    if "\n" in value or "\r" in value:
+        raise CredentialError("The Immich API key must be a single line (line break found)")
+    if not value.isprintable():
+        raise CredentialError("The Immich API key contains control characters")
+    if value != value.strip() or value[0] in _QUOTE_CHARS or value[-1] in _QUOTE_CHARS:
+        raise CredentialError(
+            "The Immich API key must not start or end with whitespace or quote characters"
+        )
+    return value
+
+
+def read_stored_api_key(path: Path | None, key_name: str = ENV_API_KEY) -> str | None:
+    """Return the API key stored in the secrets file, or None if absent."""
+    if path is None or not os.path.lexists(path):
+        return None
+    return _read_secrets_file(path, key_name)
+
+
+def _replace_key_line(text: str, key_name: str, new_line: str) -> str:
+    out: list[str] = []
+    replaced = False
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        is_assignment = "=" in stripped and not stripped.startswith("#")
+        if is_assignment and stripped.split("=", 1)[0].strip() == key_name:
+            if not replaced:
+                out.append(new_line)
+                replaced = True
+            continue  # drop duplicate definitions so the written key always wins
+        out.append(raw_line)
+    if not replaced:
+        out.append(new_line)
+    return "\n".join(out) + "\n"
+
+
+def write_secrets_file(path: Path, api_key: str, key_name: str = ENV_API_KEY) -> Path:
+    """Write the API key into an owner-only (0600) secrets file, keeping all other lines."""
+    validate_api_key_value(api_key)
+    expanded = path.expanduser()
+    parent = expanded.parent.resolve()
+    with PinnedDir(parent, create=True, mode=0o700) as pinned:
+        existing = ""
+        if pinned.lstat(expanded.name) is not None:
+            existing = pinned.read_text(expanded.name)
+        content = _replace_key_line(existing, key_name, f"{key_name}={api_key}")
+        return pinned.write_atomic(expanded.name, content, mode=0o600)
+
+
 def _run_credential_helper(command: str, timeout: float = 10.0) -> str:
     try:
         tokens = shlex.split(command.strip())
