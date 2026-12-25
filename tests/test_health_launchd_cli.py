@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import json
 import plistlib
+import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from cloudalbumsync.cli import main
 from cloudalbumsync.config import render_default_config
+from cloudalbumsync.exceptions import CanaryFailedError
 from cloudalbumsync.health import (
     evaluate_health,
     render_dashboard_html,
@@ -33,6 +39,16 @@ from cloudalbumsync.models import (
     SpoolConfig,
 )
 from cloudalbumsync.notify import send_notification
+from cloudalbumsync.sanitizers import swiftbar_safe_text
+from cloudalbumsync.tcc_identity import (
+    BASELINE_FILE,
+    STATUS_TIMEOUT_SECONDS,
+    CaptureStatus,
+    IdentityCapture,
+    InterpreterIdentity,
+    load_baseline,
+    save_baseline,
+)
 
 
 def test_swiftbar_and_html_escape_untrusted_text() -> None:
@@ -183,3 +199,297 @@ def test_uninstall_keeps_plist_when_agent_still_loaded(tmp_path: Path) -> None:
         assert uninstall_launchd_agents(agents_dir=agents) == [f"{SYNC_LABEL}.plist"]
     assert link.is_symlink()
     assert target.exists()
+
+
+# --- TCC identity drift -------------------------------------------------------------------
+
+CELLAR = "/opt/homebrew/Cellar/python@3.12"
+OLD_IDENTITY = InterpreterIdentity(
+    executable=f"{CELLAR}/3.12.8/bin/python3.12",
+    python_version="3.12.8",
+    app_executable=f"{CELLAR}/3.12.8/Resources/Python.app/Contents/MacOS/Python",
+    cdhash="0a" * 20,
+    designated_requirement='identifier "org.python.python" and anchor apple generic',
+    team_id="ABCDE12345",
+)
+NEW_IDENTITY = replace(
+    OLD_IDENTITY,
+    executable=f"{CELLAR}/3.12.9/bin/python3.12",
+    app_executable=f"{CELLAR}/3.12.9/Resources/Python.app/Contents/MacOS/Python",
+    cdhash="0b" * 20,
+)
+ADHOC_IDENTITY = replace(
+    OLD_IDENTITY, designated_requirement=f'cdhash H"{"0a" * 20}"', team_id="", app_executable=""
+)
+
+
+def _tcc_cfg(root: Path) -> AppConfig:
+    return AppConfig(
+        state_dir=root / "state",
+        spool=SpoolConfig(dir=root / "spool", free_min_gb=0.0),
+        nas=NasConfig(host="nas.example.invalid", user="sync", remote_path="/volume1/photos"),
+        immich=ImmichConfig(mode="disabled"),
+        photos=PhotosConfig(library_path=root / "Photos.photoslibrary"),
+    )
+
+
+@contextmanager
+def _running(identity: InterpreterIdentity | None, reason: str = "") -> Iterator[None]:
+    """Pretend the current interpreter has `identity` (None: capture is unavailable)."""
+    status = CaptureStatus.UNAVAILABLE if identity is None else CaptureStatus.AVAILABLE
+    capture = IdentityCapture(status=status, identity=identity, reason=reason)
+    with patch("cloudalbumsync.tcc_identity.capture_identity", return_value=capture):
+        yield
+
+
+@contextmanager
+def _canaries(error: str | None = None) -> Iterator[None]:
+    outcome: dict[str, Any] = (
+        {"side_effect": CanaryFailedError(error)}
+        if error
+        else {"return_value": {"asset_count": 3, "library_uuid": "LIB"}}
+    )
+    with (
+        patch("cloudalbumsync.health.check_osxphotos_cli", return_value="0.70.0"),
+        patch("cloudalbumsync.health.verify_photos_library_schema", **outcome),
+    ):
+        yield
+
+
+def _doctor(cfg: AppConfig, capsys: pytest.CaptureFixture[str], *flags: str) -> dict[str, Any]:
+    with patch("cloudalbumsync.cli.load_config", return_value=cfg):
+        assert main(["doctor", *flags]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert isinstance(report, dict)
+    return report
+
+
+def _install(cfg: AppConfig, agents: Path, capsys: pytest.CaptureFixture[str]) -> str:
+    with (
+        patch("cloudalbumsync.cli.load_config", return_value=cfg),
+        patch("cloudalbumsync.launchd.LAUNCH_AGENTS_DIR", agents),
+        patch("cloudalbumsync.launchd.sys.platform", "linux"),
+    ):
+        assert main(["launchd", "install"]) == 0
+    assert launchd_status(agents_dir=agents) == {SYNC_LABEL: True, FLUSH_LABEL: True}
+    return capsys.readouterr().out
+
+
+def test_doctor_drift_warning_survives_consecutive_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    saved = save_baseline(cfg.state_dir, OLD_IDENTITY)
+    before = saved.read_bytes()
+    with _running(NEW_IDENTITY), _canaries():
+        reports = [_doctor(cfg, capsys), _doctor(cfg, capsys)]
+    for report in reports:
+        check = report["checks"]["tcc_identity"]
+        assert check["status"] == "WARN"
+        assert check["old_path"] == OLD_IDENTITY.executable
+        assert check["new_path"] == NEW_IDENTITY.executable
+        assert check["binaries"] == [NEW_IDENTITY.executable, NEW_IDENTITY.app_executable]
+        steps = "\n".join(check["steps"])
+        assert "Privacy & Security > Full Disk Access" in steps
+        assert "Privacy & Security > Automation" in steps
+        assert "cas launchd install" in check["steps"][-1]
+        assert report["overall"] == "warn"
+    assert saved.read_bytes() == before
+
+
+def test_doctor_drift_on_requirement_change_with_same_path(tmp_path: Path) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    save_baseline(cfg.state_dir, OLD_IDENTITY)
+    with _running(ADHOC_IDENTITY), _canaries():
+        check = run_doctor(cfg)["checks"]["tcc_identity"]
+    assert check["status"] == "WARN"
+    assert check["changed"] == ["designated_requirement"]
+    assert check["binaries"] == [ADHOC_IDENTITY.executable]
+
+
+def test_doctor_saves_first_baseline_only_without_errors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    baseline = cfg.state_dir / BASELINE_FILE
+    with _running(OLD_IDENTITY):
+        with _canaries("Full Disk Access denied"):
+            report = _doctor(cfg, capsys)
+        assert report["checks"]["photos_sqlite"].startswith("ERROR")
+        assert report["checks"]["tcc_identity"]["binaries"][0] == OLD_IDENTITY.executable
+        assert not baseline.exists()
+        with _canaries():
+            _doctor(cfg, capsys, "--redact")
+    assert load_baseline(cfg.state_dir).identity == OLD_IDENTITY
+
+
+def test_doctor_keeps_unreadable_baseline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    cfg.state_dir.mkdir()
+    baseline = cfg.state_dir / BASELINE_FILE
+    baseline.write_text("not json", encoding="utf-8")
+    with _running(OLD_IDENTITY), _canaries():
+        report = _doctor(cfg, capsys)
+    check = report["checks"]["tcc_identity"]
+    assert check["status"] == "WARN"
+    assert "cas launchd install" in check["steps"][-1]
+    assert report["overall"] == "ok"
+    assert baseline.read_text(encoding="utf-8") == "not json"
+
+
+def test_doctor_save_failure_is_a_note(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    with (
+        _running(OLD_IDENTITY),
+        _canaries(),
+        patch("cloudalbumsync.tcc_identity.save_baseline", side_effect=OSError("disk full")),
+        patch("cloudalbumsync.cli.load_config", return_value=cfg),
+    ):
+        assert main(["doctor"]) == 0
+    captured = capsys.readouterr()
+    json.loads(captured.out)
+    assert "disk full" in captured.err
+
+
+@pytest.mark.parametrize("with_baseline", [True, False])
+def test_doctor_adhoc_warning_keeps_overall_and_badge(tmp_path: Path, with_baseline: bool) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    if with_baseline:
+        save_baseline(cfg.state_dir, ADHOC_IDENTITY)
+    with _running(ADHOC_IDENTITY), _canaries():
+        report = run_doctor(cfg)
+        badge = render_swiftbar(evaluate_health(cfg)).splitlines()[0]
+    check = report["checks"]["tcc_identity"]
+    assert check["status"] == "WARN"
+    assert "will not survive" in check["summary"]
+    assert check["binaries"] == [ADHOC_IDENTITY.executable]
+    assert report["overall"] == "ok"
+    assert badge == "CAS OK"
+
+
+def test_doctor_unchanged_and_unavailable_identity(tmp_path: Path) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    save_baseline(cfg.state_dir, OLD_IDENTITY)
+    with _canaries():
+        with _running(OLD_IDENTITY):
+            unchanged = run_doctor(cfg)
+        with _running(None, "codesign timed out after 3s"):
+            unavailable = run_doctor(cfg)
+    assert unchanged["checks"]["tcc_identity"]["status"] == "ok"
+    assert unavailable["checks"]["tcc_identity"] == {
+        "status": "unavailable",
+        "reason": "codesign timed out after 3s",
+    }
+    assert unchanged["overall"] == unavailable["overall"] == "ok"
+
+
+def test_status_and_swiftbar_report_drift_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    with patch("cloudalbumsync.cli.load_config", return_value=cfg):
+        with _running(OLD_IDENTITY):
+            assert main(["status", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["overall"] == "ok"
+        assert not (cfg.state_dir / BASELINE_FILE).exists()
+
+        saved = save_baseline(cfg.state_dir, OLD_IDENTITY)
+        before = saved.read_bytes()
+        with _running(NEW_IDENTITY):
+            assert main(["status", "--json"]) == 0
+            report = json.loads(capsys.readouterr().out)
+            assert main(["status", "--swiftbar"]) == 0
+            menu = capsys.readouterr().out.splitlines()
+    assert report["overall"] == "warn"
+    assert [layer["layer"] for layer in report["layers"]] == [
+        "spool",
+        "transfer",
+        "bridge",
+        "freshness",
+    ]
+    freshness = report["layers"][-1]
+    assert freshness["status"] == "warn"
+    assert swiftbar_safe_text(freshness["summary"]) == freshness["summary"]
+    assert menu[0] == "CAS !"
+    assert any("[WARN] Freshness" in line and "TCC drift" in line for line in menu)
+    assert saved.read_bytes() == before
+
+
+def test_status_uses_short_codesign_timeout_and_ignores_unavailable(tmp_path: Path) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    save_baseline(cfg.state_dir, OLD_IDENTITY)
+    expired = subprocess.TimeoutExpired("codesign", STATUS_TIMEOUT_SECONDS)
+    with (
+        patch("cloudalbumsync.tcc_identity.sys.platform", "darwin"),
+        patch(
+            "cloudalbumsync.tcc_identity.resolve_trusted_binary", return_value="/usr/bin/codesign"
+        ),
+        patch("cloudalbumsync.tcc_identity.subprocess.run", side_effect=expired) as run_mock,
+    ):
+        report = evaluate_health(cfg)
+    codesign_calls = [c for c in run_mock.call_args_list if c.args[0][0] == "/usr/bin/codesign"]
+    assert [c.kwargs["timeout"] for c in codesign_calls] == [STATUS_TIMEOUT_SECONDS]
+    assert report.overall == "ok"
+
+
+def test_launchd_install_records_baseline_and_prints_steps_on_drift(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path.resolve()
+    cfg = _tcc_cfg(root)
+    agents = root / "LaunchAgents"
+    with _running(OLD_IDENTITY):
+        first = _install(cfg, agents, capsys)
+    assert "Full Disk Access" not in first
+    assert load_baseline(cfg.state_dir).identity == OLD_IDENTITY
+
+    with _running(NEW_IDENTITY):
+        drifted = _install(cfg, agents, capsys)
+        again = _install(cfg, agents, capsys)
+        assert evaluate_health(cfg).overall == "ok"
+    assert "Privacy & Security > Full Disk Access" in drifted
+    assert "Privacy & Security > Automation" in drifted
+    for path in (OLD_IDENTITY.executable, NEW_IDENTITY.executable, NEW_IDENTITY.app_executable):
+        assert path in drifted
+    assert "Full Disk Access" not in again
+    assert load_baseline(cfg.state_dir).identity == NEW_IDENTITY
+
+
+def test_launchd_install_survives_capture_and_save_failures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path.resolve()
+    cfg = _tcc_cfg(root)
+    save_baseline(cfg.state_dir, OLD_IDENTITY)
+    with _running(None, "interpreter is not code-signed"):
+        out = _install(cfg, root / "LaunchAgents", capsys)
+    assert "Note:" in out
+    assert "interpreter is not code-signed" in out
+    with (
+        _running(NEW_IDENTITY),
+        patch("cloudalbumsync.tcc_identity.save_baseline", side_effect=OSError("disk full")),
+    ):
+        out = _install(cfg, root / "LaunchAgents", capsys)
+    assert "Note:" in out
+    assert "disk full" in out
+    assert "Privacy & Security > Full Disk Access" in out
+    assert load_baseline(cfg.state_dir).identity == OLD_IDENTITY
+
+
+def test_doctor_does_not_baseline_with_structured_check_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _tcc_cfg(tmp_path.resolve())
+    with _running(ADHOC_IDENTITY), _canaries():
+        _doctor(cfg, capsys)
+    assert not (cfg.state_dir / BASELINE_FILE).exists()
+
+
+def test_check_failed_flags_structured_failures() -> None:
+    from cloudalbumsync.cli import _has_error_check
+
+    assert _has_error_check({"nas_probe": {"state": "unreachable"}})
+    assert _has_error_check({"pause": {"error": "corrupt"}})
+    assert not _has_error_check({"nas_probe": {"state": "ok"}, "lock": {"held": False}})
