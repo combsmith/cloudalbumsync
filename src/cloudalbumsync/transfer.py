@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import shlex
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -32,6 +33,7 @@ from .exceptions import (
 )
 from .models import (
     AppConfig,
+    FileExpectation,
     FileStatStamp,
     RemoteMarker,
     SyncedAssetRecord,
@@ -47,6 +49,7 @@ from .sync_db import (
 
 MARKER_FILENAME = ".cas-library.json"
 LAST_BACKUP_STAMP = ".last_db_backup"
+_HASH_CHUNK_BYTES = 1 << 20
 RSYNC_EXCLUDES: tuple[str, ...] = (
     "--exclude=.DS_Store",
     "--exclude=._*",
@@ -369,6 +372,71 @@ def changed_since_manifest(spool_dir: Path, pre_manifest: dict[str, FileStatStam
     return changed
 
 
+def _safe_relpath_parts(relpath: str) -> tuple[str, ...] | None:
+    parts = PurePosixPath(relpath).parts
+    if not parts or any(p in ("", ".", "..", "/") for p in parts):
+        return None
+    return parts
+
+
+def _hash_if_unchanged(root: PinnedDir, relpath: str, stamp: FileStatStamp) -> str | None:
+    """SHA-256 of raw spool bytes, or None unless the file still matches its pre-rsync stamp."""
+    parts = _safe_relpath_parts(relpath)
+    if parts is None:
+        return None
+    matches = _stamp_matcher(stamp)
+    handles: list[PinnedDir] = []
+    try:
+        cur = root
+        for part in parts[:-1]:
+            cur = cur.subdir(part, create=False)
+            handles.append(cur)
+        with cur.open_bytes(parts[-1]) as handle:
+            if not matches(os.fstat(handle.fileno())):
+                return None
+            digest = hashlib.sha256()
+            while chunk := handle.read(_HASH_CHUNK_BYTES):
+                digest.update(chunk)
+            if not matches(os.fstat(handle.fileno())):
+                return None
+        return digest.hexdigest()
+    except (UnsafePathError, OSError):
+        return None
+    finally:
+        for h in reversed(handles):
+            h.close()
+
+
+def build_file_expectations(
+    spool_dir: Path,
+    records: Sequence[SyncedAssetRecord],
+    pre_manifest: dict[str, FileStatStamp],
+    *,
+    now_ts: float | None = None,
+) -> list[FileExpectation]:
+    """Baseline rows for every component of completed records (size/mtime from the manifest)."""
+    now = time.time() if now_ts is None else now_ts
+    by_relpath: dict[str, FileExpectation] = {}
+    with PinnedDir(spool_dir.resolve()) as root:
+        for rec in records:
+            for rel in rec.exported_relpaths:
+                stamp = pre_manifest[rel]
+                digest = (
+                    _hash_if_unchanged(root, rel, stamp)
+                    if PurePosixPath(rel).suffix.lower() == ".xmp"
+                    else None
+                )
+                by_relpath[rel] = FileExpectation(
+                    relpath=rel,
+                    uuid=rec.uuid,
+                    st_size=stamp.st_size,
+                    st_mtime_ns=stamp.st_mtime_ns,
+                    xmp_sha256=digest,
+                    recorded_at=now,
+                )
+    return list(by_relpath.values())
+
+
 def _stamp_matcher(stamp: FileStatStamp) -> Callable[[os.stat_result], bool]:
     def _match(st: os.stat_result) -> bool:
         return (st.st_ino, st.st_size, st.st_mtime_ns) == (
@@ -391,8 +459,8 @@ def _prune_verified_spool_files(
         return pruned, kept_changed
     with PinnedDir(spool_resolved) as root_pinned:
         for relpath, stamp in pre_manifest.items():
-            parts = PurePosixPath(relpath).parts
-            if not parts or any(p in ("", ".", "..", "/") for p in parts):
+            parts = _safe_relpath_parts(relpath)
+            if parts is None:
                 kept_changed += 1
                 continue
             handles: list[PinnedDir] = []
@@ -571,6 +639,10 @@ def run_transfer(
     prior_count = store.synced_count()
     updated = store.upsert_synced_assets(records)
     store.write_skip_and_problem_files(current_signatures=signatures, min_floor=prior_count)
+    # Durable NAS baseline must be committed before any spool file is unlinked.
+    store.replace_file_expectations(
+        build_file_expectations(config.spool.dir, records, pre_manifest)
+    )
 
     # Only prune files accounted for by a completed export record; the rest wait for a later run.
     accounted = {rel for rec in records for rel in rec.exported_relpaths}

@@ -99,6 +99,21 @@ class FileStatStamp:
 
 
 @dataclass(frozen=True)
+class FileExpectation:
+    """Durable post-transfer baseline for one spool file (`xmp_sha256` set only for `.xmp`)."""
+
+    relpath: str
+    uuid: str
+    st_size: int
+    st_mtime_ns: int
+    xmp_sha256: str | None
+    recorded_at: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class SyncedAssetRecord:
     """Signature-aware record of a UUID fully transferred to the NAS."""
 

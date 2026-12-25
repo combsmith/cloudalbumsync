@@ -208,6 +208,29 @@ class PinnedDir:
         check_nlink: bool = True,
     ) -> IO[str]:
         """Open a single regular file safely without following symlinks or blocking on FIFOs."""
+        fd = self._open_regular_fd(name, check_owner=check_owner, check_nlink=check_nlink)
+        try:
+            return os.fdopen(fd, "r", encoding=encoding)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def open_bytes(
+        self,
+        name: str,
+        *,
+        check_owner: bool = True,
+        check_nlink: bool = True,
+    ) -> IO[bytes]:
+        """Open a single regular file for raw binary reads (no decoding), as `open_text` does."""
+        fd = self._open_regular_fd(name, check_owner=check_owner, check_nlink=check_nlink)
+        try:
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _open_regular_fd(self, name: str, *, check_owner: bool, check_nlink: bool) -> int:
         _check_name(name)
         dir_fd = self._require_fd()
         flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
@@ -227,10 +250,10 @@ class PinnedDir:
             )
             if _O_NONBLOCK:
                 os.set_blocking(fd, True)
-            return os.fdopen(fd, "r", encoding=encoding)
         except BaseException:
             os.close(fd)
             raise
+        return fd
 
     def read_text(self, name: str, *, encoding: str = "utf-8") -> str:
         with self.open_text(name, encoding=encoding) as handle:

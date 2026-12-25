@@ -159,3 +159,20 @@ def test_verify_owner_only_file_and_trusted_binary(tmp_path: Path) -> None:
 
     with pytest.raises(UnsafePathError):
         resolve_trusted_binary("definitely-nonexistent-cas-tool")
+
+
+def test_pinned_dir_open_bytes_returns_raw_bytes_and_rejects_unsafe(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    raw = b"\xef\xbb\xbfline\r\n\xff\x00"
+    (root / "side.xmp").write_bytes(raw)
+    (root / "link.xmp").symlink_to(root / "side.xmp")
+    os.mkfifo(root / "pipe.xmp")
+    with PinnedDir(root) as pinned:
+        with pinned.open_bytes("side.xmp") as handle:
+            assert handle.read() == raw
+        with pytest.raises(UnsafePathError):
+            pinned.open_bytes("link.xmp")
+        with pytest.raises(UnsafePathError):
+            pinned.open_bytes("pipe.xmp")
+        with pytest.raises(UnsafePathError):
+            pinned.open_bytes("../side.xmp")
