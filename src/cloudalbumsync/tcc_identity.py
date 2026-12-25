@@ -250,8 +250,10 @@ def save_baseline(state_dir: Path, identity: InterpreterIdentity) -> Path:
 
 def _read_bounded(state_dir: Path) -> str:
     with PinnedDir(state_dir) as pinned, pinned.open_text(BASELINE_FILE) as handle:
+        # read() with large size reads the whole file; size is in characters for text mode.
+        # Encode back to bytes to measure actual byte count, not character count.
         text = handle.read(MAX_BASELINE_BYTES + 1)
-    if len(text) > MAX_BASELINE_BYTES:
+    if len(text.encode("utf-8")) > MAX_BASELINE_BYTES:
         raise ValueError(f"baseline is too large (> {MAX_BASELINE_BYTES} bytes)")
     return text
 
