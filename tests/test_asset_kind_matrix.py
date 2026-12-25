@@ -23,8 +23,9 @@ H: test_album_removal_waits_until_no_file_is_in_the_album and
    test_album_removal_request_for_one_file_keeps_the_other_files_album (known defect, xfail)
 
 Every pair applies. `cas` never reads library scope, hidden or trashed state: `db.photos()` leaves
-out trashed photos and includes hidden and Shared Library ones, so the stub `osxphotos` module is
-the boundary tested here. More burst cases are in `test_burst_frames.py`.
+out trashed photos directly, but trashed burst frames can reach the snapshot via `burst_photos` on a
+selected sibling. The stub `osxphotos` module boundary is tested here. More burst cases are in
+`test_burst_frames.py`.
 
 iCloud Shared Library (photos in a library shared by several people) is not the same as iCloud
 Shared Albums (albums that people subscribe to). Shared Albums are not an asset kind; they are
