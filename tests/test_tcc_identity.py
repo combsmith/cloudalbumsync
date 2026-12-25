@@ -437,6 +437,32 @@ def test_is_adhoc_flag_variants() -> None:
     assert _identity(designated_requirement=combined).is_adhoc is False
 
 
+def test_capture_identity_handles_symlink_loop_resolve_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(ti, "resolve_trusted_binary", lambda _name: Path("/usr/bin/codesign"))
+
+    def _boom(self: Path, strict: bool = False) -> Path:
+        raise RuntimeError("Symlink loop from '/tmp/loop'")
+
+    monkeypatch.setattr(Path, "resolve", _boom)
+    result = capture_identity(executable="/tmp/loop")
+    assert result.status is CaptureStatus.UNAVAILABLE
+    assert "cannot resolve interpreter path" in result.reason
+
+
+def test_load_baseline_handles_deeply_nested_json(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(mode=0o700)
+    deep = ("[" * 1500) + ("]" * 1500)
+    (state_dir / "tcc_identity.json").write_text(deep, encoding="utf-8")
+    os.chmod(state_dir / "tcc_identity.json", 0o600)
+    loaded = load_baseline(state_dir)
+    assert loaded.status is BaselineStatus.UNREADABLE
+    assert "unreadable" in loaded.reason
+
+
 # --- real macOS --------------------------------------------------------------------------
 
 

@@ -210,7 +210,10 @@ def capture_identity(
         codesign = resolve_trusted_binary("codesign")
     except UnsafePathError:
         return _unavailable("codesign not found in trusted system directories")
-    real = str(Path(executable if executable is not None else sys.executable).resolve())
+    try:
+        real = str(Path(executable if executable is not None else sys.executable).resolve())
+    except (OSError, RuntimeError) as exc:
+        return _unavailable(f"cannot resolve interpreter path: {_short(str(exc))}")
     framework = (
         framework_name
         if framework_name is not None
@@ -271,7 +274,7 @@ def load_baseline(state_dir: Path) -> BaselineLoad:
         if not isinstance(raw, dict) or raw.get("schema_version") != SCHEMA_VERSION:
             raise ValueError(f"expected schema_version {SCHEMA_VERSION} object")
         identity = InterpreterIdentity.from_dict(raw.get("identity"))
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return _unreadable(exc)
     return BaselineLoad(status=BaselineStatus.LOADED, identity=identity, reason="")
 
