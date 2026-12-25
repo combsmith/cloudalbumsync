@@ -54,11 +54,15 @@
    cas setup
    ```
 
+   Before writing, setup checks your answers live. If the NAS host key is unknown, it shows the SHA256 fingerprint and adds the key to `known_hosts` only after you type `yes`. It then checks SSH access, the remote path, and that Immich asset paths are under `external_root`, without changing anything on the NAS. If a check fails you can edit, retry, save anyway, or cancel. Reading the Photos library needs Full Disk Access for your terminal.
+
    For unattended setup, put the settings in a YAML answers file (same section layout as `config.yaml`: `state_dir`, `spool.dir`, `photos.library_path`, `nas.{host,user,port,remote_path}`, `immich.{url,external_root}`, plus optional `replace_existing` and `immich_readonly_mount_confirmed` booleans). The API key comes from `CLOUDALBUMSYNC_IMMICH_API_KEY` or an existing secrets file, never from the answers file:
 
    ```bash
    cas setup --answers answers.yaml
    ```
+
+   With `--answers`, the NAS host key must already be in `known_hosts`. An unknown host key, a failed check, or an Immich path mismatch exits non-zero and writes nothing.
 
    Prefer editing YAML by hand? `cas init` still writes the documented starter file (mode `0600`) with placeholder values.
 
@@ -83,7 +87,7 @@
 
 | Command | Purpose |
 | --- | --- |
-| `cas setup [--answers FILE]` | Ask for each setting, validate, and write `config.yaml` plus the `secrets.env` API key (both mode `0600`) |
+| `cas setup [--answers FILE]` | Ask for each setting, validate, check the NAS and Immich, and write `config.yaml` plus the `secrets.env` API key (both mode `0600`) |
 | `cas init` | Write starter `~/.config/cloudalbumsync/config.yaml` (mode `0600`) |
 | `cas sync [--dry-run]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
 | `cas export [--dry-run]` | Run Phase 1 local APFS spool export only |

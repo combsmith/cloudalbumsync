@@ -1,8 +1,8 @@
-"""Guided `cas setup`: collect answers, validate them, then write config and secrets files.
+"""Guided `cas setup`: collect answers, check them live, then write config and secrets files.
 
-The three steps stay separate so later stories can add live checks between collecting and
-writing. Nothing is written until every answer (and the API key) has been collected and the
-whole configuration validates; cancelling with Ctrl-C or end-of-input changes no files.
+Neither file is written until every answer (and the API key) has been collected, the whole
+configuration validates, and the live NAS and Immich checks passed or the user chose to save
+anyway. The checks can add one confirmed NAS host key to `known_hosts` before that.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import re
 import sys
 import urllib.parse
 import warnings
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
@@ -36,12 +36,20 @@ from .config import (
 from .credentials import (
     ENV_API_KEY,
     read_stored_api_key,
+    resolve_immich_api_key,
     validate_api_key_value,
     write_secrets_file,
 )
 from .exceptions import CloudAlbumSyncError, ConfigError, CredentialError
 from .models import AppConfig
 from .sanitizers import terminal_safe_text
+from .setup_checks import (
+    HostKeyMismatchError,
+    SetupCheckError,
+    check_immich_path,
+    check_nas,
+    ssh_config_port,
+)
 
 _T = TypeVar("_T")
 
@@ -56,13 +64,20 @@ FIELD_LABELS: dict[str, str] = {
     "immich.url": "Immich URL",
     "immich.external_root": "Immich external library path inside the container (external_root)",
 }
+NAS_CHECK_KEYS = ("photos.library_path", "nas.host", "nas.user", "nas.port", "nas.remote_path")
+IMMICH_CHECK_KEYS = ("immich.url", "immich.external_root")
+CANCELLED_BEFORE_CHECKS = "Setup cancelled; no files were changed."
+CANCELLED_DURING_CHECKS = (
+    "Setup cancelled; no configuration or API key was written. "
+    "A NAS host key that you confirmed stays in known_hosts."
+)
 ANSWER_CONTROL_KEYS = frozenset({"replace_existing", "immich_readonly_mount_confirmed"})
 _SECRET_LIKE_KEY_RE = re.compile(r"key|secret|token|passw|pwd|credential|auth", re.IGNORECASE)
 _DISPLAYABLE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 class SetupCancelledError(CloudAlbumSyncError):
-    """The user cancelled or declined; no files were changed."""
+    """The user cancelled or declined; no configuration or secrets file was changed."""
 
 
 def _print(text: str) -> None:
@@ -112,6 +127,7 @@ class SetupPlan:
     config_path: Path
     api_key: str | None = field(default=None, repr=False)
     readonly_confirmed: bool = False
+    environ: Mapping[str, str] | None = field(default=None, repr=False)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -143,11 +159,11 @@ def _set(settings: dict[str, Any], key: str, value: Any) -> None:
     cur[leaf] = value
 
 
-def _cancellable(fn: Callable[[], _T]) -> _T:
+def _cancellable(fn: Callable[[], _T], message: str = CANCELLED_BEFORE_CHECKS) -> _T:
     try:
         return fn()
     except (KeyboardInterrupt, EOFError):
-        raise SetupCancelledError("Setup cancelled; no files were changed.") from None
+        raise SetupCancelledError(message) from None
 
 
 def _read_existing_settings(path: Path) -> dict[str, Any] | None:
@@ -241,6 +257,25 @@ def _ask_field(io: SetupIO, settings: Mapping[str, Any], key: str) -> Any:
             io.output_fn("  Please try again.")
 
 
+def _offer_ssh_config_port(io: SetupIO, settings: dict[str, Any]) -> None:
+    """Make a port set in the user's SSH configuration the default for `nas.port`."""
+    port = ssh_config_port(str(_get(settings, "nas.host")), str(_get(settings, "nas.user")))
+    if port is not None and port != _get(settings, "nas.port"):
+        io.output_fn(f"Your SSH configuration uses port {port} for this host.")
+        _set(settings, "nas.port", port)
+
+
+def _ask_fields(io: SetupIO, settings: dict[str, Any], keys: Iterable[str]) -> None:
+    previous_host = _get(settings, "nas.host")
+    for key in keys:
+        # Keep a port the user already chose for this same host.
+        if key == "nas.port" and (
+            _get(settings, "nas.host") != previous_host or _get(settings, key) in (None, 22)
+        ):
+            _offer_ssh_config_port(io, settings)
+        _set(settings, key, _ask_field(io, settings, key))
+
+
 def _ask_api_key(io: SetupIO) -> str:
     while True:
         value = io.secret_fn("Immich API key (input hidden): ").strip()
@@ -264,8 +299,7 @@ def collect_interactive(config_path: Path, io: SetupIO) -> SetupPlan:
         raise SetupCancelledError("Existing configuration left unchanged; no files were changed.")
     settings = _starting_settings(config_path, io)
     io.output_fn("Press Enter to keep the value shown in [brackets].")
-    for key in SETUP_FIELD_KEYS:
-        _set(settings, key, _ask_field(io, settings, key))
+    _ask_fields(io, settings, SETUP_FIELD_KEYS)
     readonly = _ask_yes_no(io, "Is the NAS folder mounted read-only (:ro) in Immich?")
     if not readonly:
         io.output_fn(_readonly_warning(settings))
@@ -397,6 +431,99 @@ def collect_from_answers(
     return plan
 
 
+# --------------------------------------------------------------------------- live checks
+
+
+def _edit_settings(plan: SetupPlan, io: SetupIO, keys: tuple[str, ...]) -> None:
+    """Re-ask `keys` with the current values as defaults until the whole plan validates."""
+    io.output_fn("Press Enter to keep the value shown in [brackets].")
+    while True:
+        _ask_fields(io, plan.settings, keys)
+        try:
+            validate_settings(plan.settings, plan.config_path)
+        except CloudAlbumSyncError as exc:
+            io.output_fn(f"  Invalid answers: {terminal_safe_text(exc)}")
+            continue
+        if keys == IMMICH_CHECK_KEYS and _ask_yes_no(io, "Enter a different Immich API key?"):
+            plan.api_key = _ask_api_key(io)
+        return
+
+
+def _ask_failure_action(io: SetupIO) -> str:
+    actions = ("edit", "retry", "save", "cancel")
+    while True:
+        answer = io.input_fn("[e]dit these settings, [r]etry, [s]ave anyway, or [c]ancel? ").strip()
+        for action in actions:
+            if answer.lower() in (action, action[0]):
+                return action
+        io.output_fn("  Please answer edit, retry, save or cancel.")
+
+
+def _check_until_accepted(
+    plan: SetupPlan, io: SetupIO, check: Callable[[AppConfig], None], keys: tuple[str, ...]
+) -> None:
+    """Repeat `check` until it passes or the user saves anyway; cancelling raises."""
+    while True:
+        try:
+            check(validate_settings(plan.settings, plan.config_path))
+            return
+        except HostKeyMismatchError:
+            raise  # A conflicting host key always stops setup.
+        except CloudAlbumSyncError as exc:
+            # SetupCheckError text is sanitized already and may span several lines.
+            text = str(exc) if isinstance(exc, SetupCheckError) else terminal_safe_text(exc)
+            io.output_fn(f"Check failed: {text}")
+        action = _ask_failure_action(io)
+        if action == "cancel":
+            raise SetupCancelledError(CANCELLED_DURING_CHECKS)
+        if action == "edit":
+            _edit_settings(plan, io, keys)
+        elif action == "save" and _ask_yes_no(
+            io, "Save these settings even though the check failed?"
+        ):
+            return
+
+
+def _check_immich(plan: SetupPlan, cfg: AppConfig, io: SetupIO) -> None:
+    api_key = plan.api_key or read_stored_api_key(_secrets_path(cfg))
+    if api_key is None and plan.environ is not None:
+        api_key = plan.environ.get(ENV_API_KEY, "").strip() or None
+    if api_key is None:
+        api_key = resolve_immich_api_key(
+            secrets_file=_secrets_path(cfg), credential_helper=cfg.immich.credential_helper
+        )
+    if api_key is None:
+        raise SetupCheckError("The Immich check needs an API key, but none is stored.")
+    result = check_immich_path(cfg, api_key)
+    if result.status == "mismatch":
+        raise SetupCheckError(result.message)
+    io.output_fn(result.message)
+
+
+def run_live_checks(plan: SetupPlan, io: SetupIO, *, interactive: bool) -> None:
+    """Check the NAS and Immich settings before anything is written.
+
+    Unattended setup never prompts: the first failed check or mismatch raises.
+    """
+    confirm = io.input_fn if interactive else None
+
+    def nas(cfg: AppConfig) -> None:
+        check_nas(cfg, io.output_fn, confirm)
+
+    def immich(cfg: AppConfig) -> None:
+        if cfg.immich.mode == "immich_api":
+            _check_immich(plan, cfg, io)
+
+    io.output_fn("Checking the NAS and Immich settings...")
+    if interactive:
+        _check_until_accepted(plan, io, nas, NAS_CHECK_KEYS)
+        _check_until_accepted(plan, io, immich, IMMICH_CHECK_KEYS)
+        return
+    cfg = validate_settings(plan.settings, plan.config_path)
+    nas(cfg)
+    immich(cfg)
+
+
 # --------------------------------------------------------------------------- write
 
 
@@ -431,8 +558,14 @@ def run_setup(
                 "Terminal, or use 'cas setup --answers FILE' for unattended setup."
             )
         plan = _cancellable(lambda: collect_interactive(target, io))
+        plan.environ = env
+        _cancellable(
+            lambda: run_live_checks(plan, io, interactive=True), message=CANCELLED_DURING_CHECKS
+        )
     else:
         plan = collect_from_answers(target, answers_path, io, env)
+        plan.environ = env
+        run_live_checks(plan, io, interactive=False)
     write_setup(plan, io)
     io.output_fn("Setup complete. Next: run 'cas doctor' to check the connection.")
     return 0
