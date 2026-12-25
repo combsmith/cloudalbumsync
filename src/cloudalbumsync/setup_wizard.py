@@ -220,7 +220,8 @@ def _ask_yes_no(io: SetupIO, question: str, *, default: bool = False) -> bool:
 def _ask_field(io: SetupIO, settings: Mapping[str, Any], key: str) -> Any:
     default = _display_default(key, _get(settings, key))
     label = FIELD_LABELS[key]
-    prompt = f"{label} [{default}]: " if default is not None else f"{label}: "
+    shown = terminal_safe_text(default) if default is not None else None
+    prompt = f"{label} [{shown}]: " if shown is not None else f"{label}: "
     while True:
         answer = io.input_fn(prompt).strip() or default
         if answer is None:

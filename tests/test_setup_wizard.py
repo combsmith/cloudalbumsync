@@ -287,6 +287,14 @@ def test_existing_config_values_become_defaults(tmp_path: Path) -> None:
     assert load_config(p["config"]).nas.port == 2222
 
 
+def test_prompt_default_is_terminal_sanitized() -> None:
+    s = Scripted([""])
+    settings = {"nas": {"host": "nas.lan.test\x1b]0;pwned\x07\x1b[2J"}}
+    setup_wizard._ask_field(s.io(), settings, "nas.host")
+    assert "\x1b" not in s.prompts[0]
+    assert "\x07" not in s.prompts[0]
+
+
 def test_unreadable_existing_config_falls_back_to_starter(tmp_path: Path) -> None:
     p = _paths(tmp_path)
     p["config"].parent.mkdir(parents=True)
