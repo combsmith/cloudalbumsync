@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added the experimental, default-off `photos.nested_album_folders` setting: new managed albums are created inside Photos folders (one folder per slash), existing albums are reused by recorded album id, full title, or exact folder path, and `AlbumRemoveHelper.swift` removes from nested albums only by recorded album id.
 - `TransferRunResult.warnings`, which reports when the check for other libraries in the subfolders of `nas.remote_path` could not finish (#60).
 - Report Immich traffic per bridge run: `BridgeRunResult` and the `bridge` JSON now carry `immich_requests`, `immich_retries` and `immich_request_seconds` (time in HTTP requests, excluding retry waits); all are zero in `jsonl_queue` and `disabled` modes. A synthetic Immich server and frozen v0.1.0 request-count baselines (`tests/immich_benchmark.py`, `tests/fixtures/`) back later request optimizations (#15).
+- The `Photos.sqlite` canary now checks the columns a sync depends on, not only three tables (`photos_contract.py`). If a macOS update renames or removes one, commands that read the library, including `cas sync` and `cas export`, stop before any work starts and name every missing `TABLE.COLUMN` plus the Photos model version; `cas doctor` shows the same message. Unknown model versions and extra tables or columns are accepted (#78).
 
 ### Changed
 
