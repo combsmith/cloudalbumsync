@@ -133,8 +133,9 @@ def add_item(p):
 for photo in db.photos():
     add_item(photo)
     if getattr(photo, "burst", False):
-        for frame in photo.burst_photos:
-            if frame.uuid.upper() not in items:
+        for frame in getattr(photo, "burst_photos", None) or []:
+            frame_uuid = getattr(frame, "uuid", "")
+            if frame_uuid and frame_uuid.upper() not in items:
                 add_item(frame)
 print(json.dumps(items, sort_keys=True))
 """.strip()

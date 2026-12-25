@@ -253,6 +253,24 @@ def test_snapshot_lists_every_burst_frame_once_with_the_same_fields(
     assert rows[ORDINARY]["albums"] == ["Trip"]
 
 
+@pytest.mark.parametrize("burst_photos", [None, [_Photo("")]])
+def test_snapshot_survives_partial_burst_records(
+    monkeypatch: pytest.MonkeyPatch, burst_photos: list[_Photo] | None
+) -> None:
+    class _Partial(_Photo):
+        @property
+        def burst(self) -> bool:
+            return True
+
+        @property
+        def burst_photos(self) -> list[_Photo] | None:  # type: ignore[override]
+            return burst_photos
+
+    library: list[_Photo] = [_Partial(SELECTED)]
+    rows = json.loads(_snapshot_stdout(monkeypatch, library))
+    assert list(rows) == [SELECTED]
+
+
 def test_frames_new_to_the_snapshot_add_no_tombstones_or_operations(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
