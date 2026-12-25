@@ -38,10 +38,13 @@ from .photos_jxa import (
     snapshot_watermark,
 )
 from .reconciler import reconcile_operations
+from .remote_probe import probe_remote
 from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .spool import run_spool_export
 from .sync_db import SyncStateStore, load_current_signatures
 from .transfer import run_transfer
+
+_PROBE_HELP = "Also run a read-only SSH probe of the NAS (reachability, marker, free space)."
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -77,10 +80,12 @@ def _build_parser() -> argparse.ArgumentParser:
     stat_p.add_argument("--swiftbar", action="store_true")
     stat_p.add_argument("--html", type=Path, default=None)
     stat_p.add_argument("--sandbox", action="store_true")
+    stat_p.add_argument("--probe-remote", action="store_true", help=_PROBE_HELP)
 
     doc_p = sub.add_parser("doctor", help="Run diagnostic preflight checks.")
     doc_p.add_argument("--redact", action="store_true")
     doc_p.add_argument("--json", action="store_true")
+    doc_p.add_argument("--probe-remote", action="store_true", help=_PROBE_HELP)
 
     ld = sub.add_parser("launchd", help="Render, install, uninstall, or inspect LaunchAgents.")
     ld_sub = ld.add_subparsers(dest="launchd_cmd", required=True)
@@ -273,7 +278,10 @@ def _asset_keywords(asset: dict[str, Any]) -> list[str]:
 
 def _handle_status(args: argparse.Namespace) -> None:
     cfg = None if args.sandbox else load_config(args.config)
-    report = evaluate_health(cfg, sandbox=args.sandbox)
+    nas_probe = None
+    if cfg is not None and args.probe_remote:
+        nas_probe = probe_remote(cfg, _local_library_uuid(cfg))
+    report = evaluate_health(cfg, sandbox=args.sandbox, nas_probe=nas_probe)
     if args.swiftbar:
         sys.stdout.write(render_swiftbar(report))
         return
@@ -290,6 +298,15 @@ def _handle_status(args: argparse.Namespace) -> None:
     print(f"Overall: {report.overall.upper()}")
     for layer in report.layers:
         print(f"  [{layer.status.upper()}] {layer.layer}: {layer.summary}")
+
+
+def _local_library_uuid(cfg: AppConfig) -> str | None:
+    """Photos library UUID for the marker identity check, or None when it cannot be read."""
+    try:
+        meta = verify_photos_library_schema(cfg.photos.library_path)
+    except CloudAlbumSyncError:
+        return None
+    return str(meta.get("library_uuid") or "") or None
 
 
 def _handle_launchd(args: argparse.Namespace) -> None:
@@ -340,7 +357,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "doctor":
             cfg = load_config(args.config)
-            print(json.dumps(run_doctor(cfg, redact=args.redact), indent=2, sort_keys=True))
+            print(
+                json.dumps(
+                    run_doctor(cfg, redact=args.redact, probe_remote=args.probe_remote),
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
             return 0
         if args.command == "launchd":
             _handle_launchd(args)

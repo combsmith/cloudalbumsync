@@ -269,6 +269,33 @@ class HealthLayerStatus:
 
 
 @dataclass(frozen=True)
+class RemoteMarker:
+    """Read-only view of the remote `.cas-library.json` marker.
+
+    `state` is one of `present`, `missing`, `corrupt`, `unidentified`, or `unreadable`.
+    """
+
+    state: str
+    library_uuid: str = ""
+    detail: str = ""
+    returncode: int = 0
+
+
+@dataclass(frozen=True)
+class RemoteProbeResult:
+    """Outcome of an opt-in NAS probe; never carries host, user, path, or raw stderr."""
+
+    state: str
+    reachable: bool
+    partial: bool = False
+    free_bytes: int | None = None
+    commands_run: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class HealthReport:
     """Aggregated four-layer status and diagnostic output."""
 

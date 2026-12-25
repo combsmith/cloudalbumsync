@@ -9,13 +9,15 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+from . import remote_probe
 from .canary import check_osxphotos_cli, verify_photos_library_schema
 from .exceptions import CanaryFailedError
 from .ledger import ProvenanceLedger
 from .lock import inspect_lock
-from .models import AppConfig, HealthLayerStatus, HealthReport
+from .models import AppConfig, HealthLayerStatus, HealthReport, RemoteProbeResult
+from .remote_probe import Runner
 from .sandbox import sandbox_health_report
-from .sanitizers import redact_sensitive_text, swiftbar_safe_text
+from .sanitizers import redact_literal_tokens, redact_sensitive_text, swiftbar_safe_text
 from .spool import dir_size_bytes
 from .sync_db import SyncStateStore
 from .transfer import LAST_BACKUP_STAMP
@@ -26,8 +28,13 @@ def evaluate_health(
     *,
     sandbox: bool = False,
     now_ts: float | None = None,
+    nas_probe: RemoteProbeResult | None = None,
 ) -> HealthReport:
-    """Evaluate all four CloudAlbumSync observability layers."""
+    """Evaluate all four CloudAlbumSync observability layers.
+
+    `nas_probe` (from the opt-in `--probe-remote`) is attached to the transfer layer; any
+    state other than `ok` downgrades that layer to `warn`.
+    """
     now = time.time() if now_ts is None else now_ts
     if sandbox or config is None:
         return sandbox_health_report(now)
@@ -79,6 +86,20 @@ def evaluate_health(
         )
         else "warn"
     )
+    transfer_summary = (
+        f"{summary['synced_count']} synced UUIDs; DR backup age={_fmt_days(backup_age_days)}"
+    )
+    transfer_details: dict[str, Any] = {
+        "synced_count": summary["synced_count"],
+        "db_backup_age_days": backup_age_days,
+    }
+    checks: dict[str, Any] = {"lock": lock_info}
+    if nas_probe is not None:
+        if nas_probe.state != "ok":
+            transfer_status = "warn"
+        transfer_summary += f"; {_fmt_probe(nas_probe)}"
+        transfer_details["nas_probe"] = nas_probe.to_dict()
+        checks["nas_probe"] = nas_probe.to_dict()
 
     entries = ledger.read_entries()
     quarantined_ops = sum(1 for e in entries if e.status == "quarantined_unwritable")
@@ -97,14 +118,8 @@ def evaluate_health(
         HealthLayerStatus(
             layer="transfer",
             status=transfer_status,
-            summary=(
-                f"{summary['synced_count']} synced UUIDs; "
-                f"DR backup age={_fmt_days(backup_age_days)}"
-            ),
-            details={
-                "synced_count": summary["synced_count"],
-                "db_backup_age_days": backup_age_days,
-            },
+            summary=transfer_summary,
+            details=transfer_details,
         ),
         HealthLayerStatus(
             layer="bridge",
@@ -130,42 +145,72 @@ def evaluate_health(
         ),
     )
     overall = "warn" if any(layer.status != "ok" for layer in layers) else "ok"
-    return HealthReport(
-        overall=overall, generated_at=now, layers=layers, checks={"lock": lock_info}
-    )
+    return HealthReport(overall=overall, generated_at=now, layers=layers, checks=checks)
 
 
 def _fmt_days(days: float | None) -> str:
     return "never" if days is None else f"{days:.1f}d"
 
 
-def run_doctor(config: AppConfig, *, redact: bool = False) -> dict[str, Any]:
-    """Run local diagnostic checks and optionally scrub identifiers/secrets/UUIDs."""
-    report = evaluate_health(config).to_dict()
+def _fmt_probe(probe: RemoteProbeResult) -> str:
+    text = f"NAS probe={probe.state}"
+    if probe.free_bytes is not None:
+        text += f", remote free {probe.free_bytes / (1024**3):.1f} GiB"
+    return text + (" (partial)" if probe.partial else "")
+
+
+def run_doctor(
+    config: AppConfig,
+    *,
+    redact: bool = False,
+    probe_remote: bool = False,
+    runner: Runner | None = None,
+) -> dict[str, Any]:
+    """Run local diagnostic checks and optionally scrub identifiers/secrets/UUIDs.
+
+    SSH is only started when `probe_remote` is set.
+    """
     checks: dict[str, Any] = {}
     try:
         checks["osxphotos_version"] = check_osxphotos_cli()
     except CanaryFailedError as exc:
         checks["osxphotos_version"] = f"ERROR: {exc}"
+    library_uuid: str | None = None
     try:
         meta = verify_photos_library_schema(config.photos.library_path)
         checks["photos_sqlite"] = f"ok (assets={meta['asset_count']})"
+        library_uuid = str(meta.get("library_uuid") or "") or None
     except CanaryFailedError as exc:
         checks["photos_sqlite"] = f"ERROR: {exc}"
+    nas_probe = (
+        remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
+    )
+    report = evaluate_health(config, nas_probe=nas_probe).to_dict()
     existing = report.get("checks")
     report["checks"] = {**(existing if isinstance(existing, dict) else {}), **checks}
     if redact:
-        return dict(_redact_obj(report))
+        return dict(_redact_obj(report, _configured_literals(config)))
     return report
 
 
-def _redact_obj(value: Any) -> Any:
+def _configured_literals(config: AppConfig) -> dict[str, str]:
+    """Configured NAS identifiers that generic redaction patterns cannot recognize."""
+    path = config.nas.remote_path
+    return {
+        config.nas.host: "<HOST>",
+        config.nas.user: "<USER>",
+        path: "<REMOTE_PATH>",
+        path.rstrip("/"): "<REMOTE_PATH>",
+    }
+
+
+def _redact_obj(value: Any, literals: dict[str, str]) -> Any:
     if isinstance(value, str):
-        return redact_sensitive_text(value)
+        return redact_sensitive_text(redact_literal_tokens(value, literals))
     if isinstance(value, list):
-        return [_redact_obj(item) for item in value]
+        return [_redact_obj(item, literals) for item in value]
     if isinstance(value, dict):
-        return {str(k): _redact_obj(v) for k, v in value.items()}
+        return {str(k): _redact_obj(v, literals) for k, v in value.items()}
     return value
 
 
