@@ -1,0 +1,640 @@
+"""Opt-in read-only NAS probe (`--probe-remote`) for `cas doctor` / `cas status`."""
+
+from __future__ import annotations
+
+import json
+import shlex
+import subprocess
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from cloudalbumsync.cli import main
+from cloudalbumsync.exceptions import CanaryFailedError, RemoteCommandNotAllowedError
+from cloudalbumsync.health import evaluate_health, run_doctor
+from cloudalbumsync.models import (
+    AppConfig,
+    HealthLayerStatus,
+    HealthReport,
+    ImmichConfig,
+    NasConfig,
+    PhotosConfig,
+    RemoteProbeResult,
+    SpoolConfig,
+)
+from cloudalbumsync.remote_probe import (
+    CALL_TIMEOUT_SECONDS,
+    PROBE_BUDGET_SECONDS,
+    PROBE_STATES,
+    READ_ONLY_PROGRAMS,
+    ProbeBudget,
+    classify_ssh_failure,
+    parse_df_available_bytes,
+    probe_remote,
+    run_remote_readonly,
+)
+from cloudalbumsync.sanitizers import redact_literal_tokens
+from cloudalbumsync.transfer import (
+    MARKER_FILENAME,
+    parse_remote_marker,
+    read_remote_library_marker,
+    verify_remote_library_marker,
+)
+
+LIB_UUID = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
+OTHER_UUID = "99999999-8888-4777-8666-555555555555"
+DF_OUT = (
+    "Filesystem     1024-blocks      Used Available Capacity Mounted on\n"
+    "/dev/md0        1000000000 400000000 600000000      40% /volume1\n"
+)
+MARKER_OK = json.dumps({"library_uuid": LIB_UUID, "created_at": 1.0})
+TRUSTED = "cloudalbumsync.transfer.resolve_trusted_binary"
+
+ISSUED_REMOTE_COMMANDS: list[list[str]] = []
+
+
+def _cfg(root: Path, *, host: str = "nas.example.invalid", user: str = "photos-sync") -> AppConfig:
+    spool = root / "spool"
+    state = root / "state"
+    spool.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    return AppConfig(
+        state_dir=state,
+        spool=SpoolConfig(dir=spool),
+        nas=NasConfig(host=host, user=user, remote_path="/volume1/photos"),
+        immich=ImmichConfig(mode="disabled"),
+        photos=PhotosConfig(library_path=root / "Photos.photoslibrary"),
+    )
+
+
+def _proc(rc: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=rc, stdout=out, stderr=err)
+
+
+Step = subprocess.CompletedProcess[str] | BaseException
+
+
+class FakeRunner:
+    """Scripted SSH runner recording every remote argv it is asked to run."""
+
+    def __init__(self, steps: list[Step], *, clock: FakeClock | None = None) -> None:
+        self.steps = list(steps)
+        self.calls: list[dict[str, Any]] = []
+        self.clock = clock
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        remote = shlex.split(cmd[-1])
+        ISSUED_REMOTE_COMMANDS.append(remote)
+        self.calls.append({"cmd": cmd, "remote": remote, **kwargs})
+        step = self.steps.pop(0)
+        if self.clock is not None:
+            self.clock.now += (
+                float(kwargs.get("timeout", 0))
+                if isinstance(step, subprocess.TimeoutExpired)
+                else self.clock.per_call
+            )
+        if isinstance(step, BaseException):
+            raise step
+        return step
+
+    @property
+    def programs(self) -> list[str]:
+        return [c["remote"][0] for c in self.calls]
+
+
+class FakeClock:
+    def __init__(self, per_call: float = 0.1) -> None:
+        self.now = 1000.0
+        self.per_call = per_call
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture(autouse=True)
+def _trusted_ssh() -> Iterator[None]:
+    with patch(TRUSTED, side_effect=lambda n: f"/usr/bin/{n}"):
+        yield
+
+
+def _probe(
+    tmp_path: Path,
+    steps: list[Step],
+    *,
+    expected: str | None = LIB_UUID,
+    clock: FakeClock | None = None,
+) -> tuple[RemoteProbeResult, FakeRunner]:
+    runner = FakeRunner(steps, clock=clock)
+    kwargs: dict[str, Any] = {"runner": runner}
+    if clock is not None:
+        kwargs["clock"] = clock
+    return probe_remote(_cfg(tmp_path.resolve()), expected, **kwargs), runner
+
+
+def _timeout() -> subprocess.TimeoutExpired:
+    return subprocess.TimeoutExpired(cmd="ssh", timeout=CALL_TIMEOUT_SECONDS)
+
+
+# --- states -------------------------------------------------------------------------------
+
+
+def test_probe_ok_reports_free_space(tmp_path: Path) -> None:
+    result, runner = _probe(tmp_path, [_proc(), _proc(out=MARKER_OK), _proc(out=DF_OUT)])
+    assert result.state == "ok"
+    assert result.reachable is True
+    assert result.partial is False
+    assert result.free_bytes == 600000000 * 1024
+    assert runner.programs == ["test", "cat", "df"]
+    assert runner.calls[0]["remote"] == ["test", "-d", "/volume1/photos"]
+    assert runner.calls[1]["remote"] == ["cat", f"/volume1/photos/{MARKER_FILENAME}"]
+    assert runner.calls[2]["remote"] == ["df", "-Pk", "/volume1/photos"]
+    for call in runner.calls:
+        assert call["stdin"] is subprocess.DEVNULL
+        assert "input" not in call
+        assert "-o" in call["cmd"] and "BatchMode=yes" in call["cmd"]
+    assert set(result.to_dict()) == {"state", "reachable", "partial", "free_bytes", "commands_run"}
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        _proc(255, err="ssh: connect to host nas port 22: Connection refused"),
+        _proc(255, err="ssh: Could not resolve hostname nas: nodename nor servname provided"),
+        _proc(255, err=""),
+        subprocess.TimeoutExpired(cmd="ssh", timeout=CALL_TIMEOUT_SECONDS),
+        OSError("ssh vanished"),
+    ],
+)
+def test_probe_offline_stops_after_first_call(tmp_path: Path, first: Step) -> None:
+    result, runner = _probe(tmp_path, [first])
+    expected_state = "unknown" if isinstance(first, OSError) else "offline"
+    assert result.state == expected_state
+    assert result.reachable is False
+    assert len(runner.calls) == 1
+    assert runner.calls[0]["timeout"] <= 12
+    assert result.free_bytes is None
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "user@nas: Permission denied (publickey).",
+        "Host key verification failed.",
+        "@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@",
+        "No ED25519 host key is known for nas and you have requested strict checking.",
+        "Received disconnect: Too many authentication failures",
+    ],
+)
+def test_probe_auth_failure(tmp_path: Path, stderr: str) -> None:
+    result, runner = _probe(tmp_path, [_proc(255, err=stderr)])
+    assert result.state == "auth_failed"
+    assert len(runner.calls) == 1
+    assert "nas" not in json.dumps(result.to_dict())
+
+
+def test_probe_path_missing(tmp_path: Path) -> None:
+    result, runner = _probe(tmp_path, [_proc(1)])
+    assert result.state == "path_missing"
+    assert result.reachable is True
+    assert runner.programs == ["test"]
+
+
+def test_probe_unexpected_test_exit_is_unknown(tmp_path: Path) -> None:
+    result, runner = _probe(tmp_path, [_proc(127, err="sh: test: not found")])
+    assert result.state == "unknown"
+    assert result.reachable is True
+    assert runner.programs == ["test"]
+
+
+def test_probe_marker_missing_is_not_created(tmp_path: Path) -> None:
+    err = f"cat: /volume1/photos/{MARKER_FILENAME}: No such file or directory"
+    result, runner = _probe(tmp_path, [_proc(), _proc(1, err=err), _proc(out=DF_OUT)])
+    assert result.state == "marker_missing"
+    assert runner.programs == ["test", "cat", "df"]
+    assert all(c["remote"][0] != "tee" for c in runner.calls)
+    assert result.free_bytes == 600000000 * 1024
+
+
+def test_probe_marker_mismatch(tmp_path: Path) -> None:
+    body = json.dumps({"library_uuid": OTHER_UUID})
+    result, _ = _probe(tmp_path, [_proc(), _proc(out=body), _proc(out=DF_OUT)])
+    assert result.state == "marker_mismatch"
+    assert OTHER_UUID not in json.dumps(result.to_dict())
+
+
+@pytest.mark.parametrize("body", ["{not json", "{}", '{"library_uuid": ""}', "[1]"])
+def test_probe_marker_corrupt(tmp_path: Path, body: str) -> None:
+    result, _ = _probe(tmp_path, [_proc(), _proc(out=body), _proc(out=DF_OUT)])
+    assert result.state == "marker_corrupt"
+
+
+def test_probe_marker_unreadable_is_unknown(tmp_path: Path) -> None:
+    result, _ = _probe(
+        tmp_path, [_proc(), _proc(1, err="cat: Permission denied"), _proc(out=DF_OUT)]
+    )
+    assert result.state == "unknown"
+    assert result.reachable is True
+
+
+def test_probe_ssh_failure_on_marker_read(tmp_path: Path) -> None:
+    result, runner = _probe(tmp_path, [_proc(), _proc(255, err="Connection reset by peer")])
+    assert result.state == "offline"
+    assert runner.programs == ["test", "cat"]
+
+
+def test_probe_unknown_local_library_still_reports_reachability(tmp_path: Path) -> None:
+    result, runner = _probe(
+        tmp_path, [_proc(), _proc(out=MARKER_OK), _proc(out=DF_OUT)], expected=None
+    )
+    assert result.state == "unknown"
+    assert result.reachable is True
+    assert result.free_bytes == 600000000 * 1024
+    assert runner.programs == ["test", "cat", "df"]
+    missing, _ = _probe(tmp_path, [_proc(), _proc(1), _proc(out=DF_OUT)], expected=None)
+    assert missing.state == "marker_missing"
+
+
+def test_probe_df_failures_keep_state_without_free_space(tmp_path: Path) -> None:
+    for df_step in (_proc(1, err="df: no"), _proc(out="garbage"), _proc(255)):
+        result, _ = _probe(tmp_path, [_proc(), _proc(out=MARKER_OK), df_step])
+        assert result.state == "ok"
+        assert result.free_bytes is None
+        assert result.partial is False
+
+
+def test_probe_later_timeout_marks_partial(tmp_path: Path) -> None:
+    result, _ = _probe(tmp_path, [_proc(), _timeout()])
+    assert result.state == "unknown"
+    assert result.partial is True
+    df_result, _ = _probe(tmp_path, [_proc(), _proc(out=MARKER_OK), _timeout()])
+    assert df_result.state == "ok"
+    assert df_result.partial is True
+    assert df_result.free_bytes is None
+
+
+def test_probe_states_are_closed_set(tmp_path: Path) -> None:
+    assert set(PROBE_STATES) == {
+        "ok",
+        "offline",
+        "auth_failed",
+        "path_missing",
+        "marker_missing",
+        "marker_mismatch",
+        "marker_corrupt",
+        "unknown",
+    }
+
+
+def test_probe_invalid_remote_path_starts_no_ssh(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    bad = AppConfig(
+        state_dir=cfg.state_dir,
+        spool=cfg.spool,
+        nas=NasConfig(host=cfg.nas.host, user=cfg.nas.user, remote_path="relative/../x"),
+        immich=cfg.immich,
+        photos=cfg.photos,
+    )
+    runner = FakeRunner([])
+    result = probe_remote(bad, LIB_UUID, runner=runner)
+    assert result.state == "unknown"
+    assert runner.calls == []
+
+
+def test_probe_untrusted_ssh_binary_is_unknown(tmp_path: Path) -> None:
+    from cloudalbumsync.exceptions import UnsafePathError
+
+    runner = FakeRunner([])
+    with patch(TRUSTED, side_effect=UnsafePathError("no ssh")):
+        result = probe_remote(_cfg(tmp_path.resolve()), LIB_UUID, runner=runner)
+    assert result.state == "unknown"
+    assert result.reachable is False
+    assert runner.calls == []
+
+
+# --- time budget --------------------------------------------------------------------------
+
+
+def test_budget_shared_across_calls_and_marks_partial(tmp_path: Path) -> None:
+    clock = FakeClock(per_call=11.0)
+    result, runner = _probe(
+        tmp_path, [_proc(), _proc(out=MARKER_OK), _proc(out=DF_OUT)], clock=clock
+    )
+    # 11 s + 11 s > 20 s: the df call must never start.
+    assert runner.programs == ["test", "cat"]
+    assert result.state == "ok"
+    assert result.partial is True
+    assert result.free_bytes is None
+    assert runner.calls[0]["timeout"] == pytest.approx(CALL_TIMEOUT_SECONDS)
+    assert runner.calls[1]["timeout"] == pytest.approx(PROBE_BUDGET_SECONDS - 11.0)
+
+
+def test_budget_spent_before_marker_read(tmp_path: Path) -> None:
+    clock = FakeClock(per_call=20.0)
+    result, runner = _probe(tmp_path, [_proc()], clock=clock)
+    assert runner.programs == ["test"]
+    assert result.state == "unknown"
+    assert result.reachable is True
+    assert result.partial is True
+
+
+def test_budget_object_is_reusable() -> None:
+    clock = FakeClock()
+    budget = ProbeBudget(5.0, clock=clock)
+    assert budget.remaining() == pytest.approx(5.0)
+    assert budget.call_timeout() == pytest.approx(5.0)
+    clock.now += 3.0
+    assert budget.call_timeout() == pytest.approx(2.0)
+    clock.now += 10.0
+    assert budget.remaining() == 0.0
+    assert budget.spent is True
+    big = ProbeBudget(clock=clock)
+    assert big.call_timeout() == pytest.approx(CALL_TIMEOUT_SECONDS)
+    assert CALL_TIMEOUT_SECONDS <= 12
+    assert PROBE_BUDGET_SECONDS == 20
+
+
+def test_helper_skips_when_budget_spent(tmp_path: Path) -> None:
+    clock = FakeClock()
+    budget = ProbeBudget(1.0, clock=clock)
+    clock.now += 2.0
+    runner = FakeRunner([])
+    res = run_remote_readonly(
+        _cfg(tmp_path.resolve()), ["test", "-d", "/x"], budget=budget, runner=runner
+    )
+    assert res.status == "skipped"
+    assert runner.calls == []
+
+
+# --- allow-list ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["tee", "/volume1/photos/x"],
+        ["rm", "-rf", "/"],
+        ["/bin/cat", "/etc/passwd"],
+        ["sh", "-c", "cat x"],
+        [],
+    ],
+)
+def test_helper_rejects_programs_outside_allow_list(tmp_path: Path, argv: list[str]) -> None:
+    runner = FakeRunner([])
+    with pytest.raises(RemoteCommandNotAllowedError):
+        run_remote_readonly(_cfg(tmp_path.resolve()), argv, budget=ProbeBudget(), runner=runner)
+    assert runner.calls == []
+
+
+# --- helpers ------------------------------------------------------------------------------
+
+
+def test_classify_ssh_failure() -> None:
+    assert classify_ssh_failure("Permission denied (publickey,password).") == "auth_failed"
+    assert classify_ssh_failure("ssh: connect to host x: Operation timed out") == "offline"
+    assert classify_ssh_failure("") == "offline"
+
+
+def test_parse_df_available_bytes() -> None:
+    assert parse_df_available_bytes(DF_OUT) == 600000000 * 1024
+    assert parse_df_available_bytes("") is None
+    assert parse_df_available_bytes("Filesystem\n/dev/x 1 2\n") is None
+    assert parse_df_available_bytes("h\n/dev/x 1 2 nope 4% /v\n") is None
+    assert parse_df_available_bytes("h\n/dev/x 1 2 -5 4% /v\n") is None
+
+
+# --- transfer marker behaviour unchanged --------------------------------------------------
+
+
+def test_parse_remote_marker_states() -> None:
+    assert parse_remote_marker(_proc(out=MARKER_OK)).library_uuid == LIB_UUID
+    assert parse_remote_marker(_proc(out=MARKER_OK)).state == "present"
+    assert parse_remote_marker(_proc(1)).state == "missing"
+    assert parse_remote_marker(_proc(0, out="  ")).state == "missing"
+    assert parse_remote_marker(_proc(1, err="No such file or directory")).state == "missing"
+    assert parse_remote_marker(_proc(1, err="Permission denied")).state == "unreadable"
+    assert parse_remote_marker(_proc(2)).state == "unreadable"
+    assert parse_remote_marker(_proc(out="{bad")).state == "corrupt"
+    assert parse_remote_marker(_proc(out="{}")).state == "unidentified"
+
+
+def test_read_remote_library_marker_is_read_only(tmp_path: Path) -> None:
+    runner = MagicMock(return_value=_proc(1))
+    marker = read_remote_library_marker(_cfg(tmp_path.resolve()), runner=runner)
+    assert marker.state == "missing"
+    assert runner.call_count == 1
+    assert shlex.split(runner.call_args.args[0][-1])[0] == "cat"
+
+
+def test_transfer_still_creates_marker_on_first_use(tmp_path: Path) -> None:
+    runner = MagicMock(side_effect=[_proc(), _proc(1), _proc()])
+    verify_remote_library_marker(_cfg(tmp_path.resolve()), LIB_UUID, runner=runner)
+    assert runner.call_count == 3
+    write = runner.call_args_list[2]
+    assert shlex.split(write.args[0][-1]) == ["tee", f"/volume1/photos/{MARKER_FILENAME}"]
+    assert json.loads(write.kwargs["input"])["library_uuid"] == LIB_UUID
+
+
+def test_transfer_marker_errors_unchanged(tmp_path: Path) -> None:
+    from cloudalbumsync.exceptions import RemoteLibraryMismatchError, TransferError
+
+    cfg = _cfg(tmp_path.resolve())
+    with pytest.raises(RemoteLibraryMismatchError, match="Corrupt remote marker"):
+        verify_remote_library_marker(
+            cfg, LIB_UUID, runner=MagicMock(side_effect=[_proc(), _proc(out="{x")])
+        )
+    with pytest.raises(TransferError, match="exit=2"):
+        verify_remote_library_marker(
+            cfg, LIB_UUID, runner=MagicMock(side_effect=[_proc(), _proc(2)])
+        )
+    verify_remote_library_marker(
+        cfg, LIB_UUID, runner=MagicMock(side_effect=[_proc(), _proc(out=MARKER_OK)])
+    )
+
+
+# --- health / doctor / status -------------------------------------------------------------
+
+
+def _probe_result(state: str, **kw: Any) -> RemoteProbeResult:
+    return RemoteProbeResult(state=state, reachable=state != "offline", **kw)
+
+
+@pytest.mark.parametrize("state", [s for s in PROBE_STATES if s != "ok"])
+def test_non_ok_probe_warns_transfer_layer(tmp_path: Path, state: str) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    report = evaluate_health(cfg, nas_probe=_probe_result(state))
+    transfer = next(layer for layer in report.layers if layer.layer == "transfer")
+    assert transfer.status == "warn"
+    assert report.overall == "warn"
+    assert report.checks["nas_probe"]["state"] == state
+    assert transfer.details["nas_probe"]["state"] == state
+
+
+def test_ok_probe_keeps_transfer_ok(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    report = evaluate_health(cfg, nas_probe=_probe_result("ok", free_bytes=5 * 1024**3))
+    transfer = next(layer for layer in report.layers if layer.layer == "transfer")
+    assert transfer.status == "ok"
+    assert report.checks["nas_probe"]["free_bytes"] == 5 * 1024**3
+    assert "NAS probe=ok" in transfer.summary
+    partial = evaluate_health(cfg, nas_probe=_probe_result("ok", partial=True))
+    assert "partial" in next(x for x in partial.layers if x.layer == "transfer").summary
+    assert "nas_probe" not in evaluate_health(cfg).checks
+
+
+def _no_canary() -> Any:
+    return (
+        patch("cloudalbumsync.health.check_osxphotos_cli", return_value="0.70.0"),
+        patch(
+            "cloudalbumsync.health.verify_photos_library_schema",
+            return_value={"asset_count": 3, "library_uuid": LIB_UUID},
+        ),
+    )
+
+
+def test_doctor_without_flag_starts_no_ssh(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    canary_a, canary_b = _no_canary()
+    with canary_a, canary_b, patch("cloudalbumsync.remote_probe.probe_remote") as probe:
+        report = run_doctor(cfg)
+    probe.assert_not_called()
+    assert "nas_probe" not in report["checks"]
+
+
+def test_doctor_with_flag_uses_library_uuid(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    runner = FakeRunner([_proc(), _proc(out=MARKER_OK), _proc(out=DF_OUT)])
+    canary_a, canary_b = _no_canary()
+    with canary_a, canary_b:
+        report = run_doctor(cfg, probe_remote=True, runner=runner)
+    assert report["checks"]["nas_probe"]["state"] == "ok"
+    assert len(runner.calls) == 3
+
+
+def test_doctor_unreadable_library_reports_unknown_identity(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    runner = FakeRunner([_proc(), _proc(out=MARKER_OK), _proc(out=DF_OUT)])
+    with (
+        patch("cloudalbumsync.health.check_osxphotos_cli", return_value="0.70.0"),
+        patch(
+            "cloudalbumsync.health.verify_photos_library_schema",
+            side_effect=CanaryFailedError("no FDA"),
+        ),
+    ):
+        report = run_doctor(cfg, probe_remote=True, runner=runner)
+    assert report["checks"]["nas_probe"]["state"] == "unknown"
+    assert report["checks"]["nas_probe"]["reachable"] is True
+
+
+def test_doctor_redacts_configured_nas_values(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve(), host="mynas", user="sync")
+    leaky = HealthReport(
+        overall="warn",
+        generated_at=1.0,
+        layers=(
+            HealthLayerStatus(
+                layer="transfer",
+                status="warn",
+                summary="mynas unreachable at /volume1/photos/cas for sync; 3 synced",
+                details={"note": ["mynas:22", "sync"]},
+            ),
+        ),
+    )
+    canary_a, canary_b = _no_canary()
+    with canary_a, canary_b, patch("cloudalbumsync.health.evaluate_health", return_value=leaky):
+        report = run_doctor(cfg, redact=True)
+    text = json.dumps(report)
+    assert "mynas" not in text
+    assert "/volume1/photos" not in text
+    assert '"sync"' not in text and "for sync;" not in text
+    assert "3 synced" in text
+    assert "<HOST>" in text and "<USER>" in text and "<REMOTE_PATH>" in text
+
+
+def test_redact_literal_tokens_matches_whole_tokens() -> None:
+    values = {"sync": "<USER>", "mynas": "<HOST>", "/volume1/photos": "<REMOTE_PATH>"}
+    out = redact_literal_tokens("sync synced resync mynas mynas2 /volume1/photos/x", values)
+    assert out == "<USER> synced resync <HOST> mynas2 <REMOTE_PATH>/x"
+    assert redact_literal_tokens("abc", {"": "<X>"}) == "abc"
+
+
+def _cli_cfg(tmp_path: Path) -> Path:
+    from cloudalbumsync.config import render_default_config
+
+    root = tmp_path.resolve()
+    path = root / "config.yaml"
+    path.write_text(
+        render_default_config()
+        .replace("~/Library/Application Support/CloudAlbumSync", str(root / "state"))
+        .replace("~/Library/Caches/CloudAlbumSync/spool", str(root / "spool")),
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+    return path
+
+
+def _ssh_guard() -> tuple[Any, list[list[str]]]:
+    seen: list[list[str]] = []
+    real: Callable[..., Any] = subprocess.run
+
+    def guard(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, list) and cmd and str(cmd[0]).endswith("ssh"):
+            seen.append(cmd)
+            ISSUED_REMOTE_COMMANDS.append(shlex.split(cmd[-1]))
+            return _proc(255, err="Connection refused")
+        return real(cmd, *args, **kwargs)
+
+    return patch("subprocess.run", side_effect=guard), seen
+
+
+def test_cli_status_and_doctor_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    cfg_path = _cli_cfg(tmp_path)
+    guard, seen = _ssh_guard()
+    canary_a, canary_b = _no_canary()
+    with guard, canary_a, canary_b:
+        assert main(["--config", str(cfg_path), "status", "--json"]) == 0
+        assert "nas_probe" not in json.loads(capsys.readouterr().out)["checks"]
+        assert main(["--config", str(cfg_path), "doctor", "--json"]) == 0
+        capsys.readouterr()
+        assert seen == []
+        assert main(["status", "--sandbox", "--probe-remote"]) == 0
+        capsys.readouterr()
+        assert seen == []
+
+        assert main(["--config", str(cfg_path), "status", "--json", "--probe-remote"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["checks"]["nas_probe"]["state"] == "offline"
+        assert len(seen) == 1
+        assert main(["--config", str(cfg_path), "status", "--probe-remote"]) == 0
+        assert "[WARN] transfer" in capsys.readouterr().out
+        assert main(["--config", str(cfg_path), "doctor", "--probe-remote", "--redact"]) == 0
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["checks"]["nas_probe"]["state"] == "offline"
+    assert len(seen) == 3
+
+
+def test_cli_status_probe_with_unreadable_library(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path = _cli_cfg(tmp_path)
+    fake = MagicMock(return_value=_probe_result("unknown"))
+    with (
+        patch("cloudalbumsync.cli.probe_remote", fake),
+        patch(
+            "cloudalbumsync.cli.verify_photos_library_schema",
+            side_effect=CanaryFailedError("no FDA"),
+        ),
+    ):
+        assert main(["--config", str(cfg_path), "status", "--json", "--probe-remote"]) == 0
+    assert fake.call_args.args[1] is None
+    assert json.loads(capsys.readouterr().out)["checks"]["nas_probe"]["state"] == "unknown"
+
+
+def test_zz_every_issued_command_is_on_allow_list() -> None:
+    # Last test in the module: covers every probe scenario above (pytest keeps file order).
+    assert ISSUED_REMOTE_COMMANDS, "probe scenarios issued no commands"
+    assert frozenset({"test", "cat", "df"}) == READ_ONLY_PROGRAMS
+    for argv in ISSUED_REMOTE_COMMANDS:
+        assert argv[0] in READ_ONLY_PROGRAMS, argv

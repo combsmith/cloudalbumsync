@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Mapping
 from typing import Any
 
 _TERMINAL_ESCAPE_RE = re.compile(
@@ -65,6 +66,23 @@ def csv_safe_cell(val: Any) -> Any:
     ):
         return "'" + val
     return val
+
+
+_TOKEN_CHARS = r"A-Za-z0-9._\-"
+
+
+def redact_literal_tokens(text: str, replacements: Mapping[str, str]) -> str:
+    """Replace configured literal values (host, user, path) only where they form whole tokens.
+
+    Longer values are replaced first. A value never matches inside a longer word, so a user
+    named `sync` leaves `synced` untouched; a path may still be followed by `/`.
+    """
+    redacted = text
+    for value in sorted((v for v in replacements if v), key=len, reverse=True):
+        pattern = rf"(?<![{_TOKEN_CHARS}]){re.escape(value)}(?![{_TOKEN_CHARS}])"
+        # Escape backslashes so the placeholder is inserted literally, never as a group ref.
+        redacted = re.sub(pattern, replacements[value].replace("\\", "\\\\"), redacted)
+    return redacted
 
 
 def redact_sensitive_text(text: str) -> str:
