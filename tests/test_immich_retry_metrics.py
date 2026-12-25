@@ -253,11 +253,13 @@ def test_bridge_json_reports_metrics(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     bridge = _bridge_json(_cfg(tmp_path.resolve()), argv, lambda: capsys.readouterr().out)
-    # 1 album list + 2 album details + 2 search pages, plus the 503 that was retried.
-    assert sum(bridge_env.requests.values()) == 5
-    assert bridge["immich_requests"] == 6
+    # 1 album list + 2 album details + 2 search pages, plus 1 offline canary query on live runs,
+    # plus the 503 that was retried.
+    canary = int("--dry-run" not in argv)
+    assert sum(bridge_env.requests.values()) == 5 + canary
+    assert bridge["immich_requests"] == 6 + canary
     assert bridge["immich_retries"] == 1
-    assert bridge["immich_request_seconds"] == 1.5
+    assert bridge["immich_request_seconds"] == 1.5 + 0.25 * canary
 
 
 @pytest.mark.parametrize("mode", ["jsonl_queue", "disabled"])
