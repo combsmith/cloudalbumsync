@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `heartbeat.py`, the building block for opt-in heartbeat pings: it builds a payload of a status, fixed reason codes and the version, without error text, names or paths, and sends it to Healthchecks. No command sends a ping yet (#138).
 - Added the optional `monitoring.provider` setting (`disabled` by default, or `healthchecks`) and the lookup of its secret ping URLs, `CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL` and `CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL`, from the environment, the secrets file, the macOS Keychain or `keyring`. A ping URL in the YAML config is refused. Named profiles use only their own URLs. This only loads and checks the settings; no pings are sent yet (#137).
 - `cas sync`, `cas transfer` and `cas flush` now keep `cas-manifest.json` in `nas.remote_path`: every archived photo with its files, albums, keywords and favorite flag, including photos archived before this version and photos that later left the library. It is uploaded only when its content changed or the file is missing or empty on the NAS, and a file that cannot be trusted is not overwritten. The new `manifest_status` in the `transfer` result shows the outcome; a problem adds a warning and never fails the transfer (#131).
+- Added `cas restore --verify --sandbox [--json]`, which shows with made-up data how much of the files, keywords, favorites and albums an archive could restore, and what is missing. This version cannot check a real archive yet (`restore_check.py`, #132).
 
 ### Changed
 

@@ -18,7 +18,7 @@ from datetime import date
 from pathlib import PurePosixPath
 
 from .models import DriftExample, RemoteDriftResult, SidecarCheckResult, SyncedAssetRecord
-from .sanitizers import terminal_safe_text
+from .sanitizers import display_text
 
 ROTATING_ASSETS = 200
 RECENT_ASSETS = 25
@@ -243,13 +243,6 @@ def parse_hash_reply(stdout: str, asked: Collection[str]) -> dict[str, str]:
 # --- results ------------------------------------------------------------------------------
 
 
-def _display_relpath(relpath: str) -> str:
-    """Make a relpath safe to print or serialise: no lone surrogates, escapes, or `Cf` chars."""
-    text = relpath.encode("utf-8", "replace").decode("utf-8")
-    text = terminal_safe_text(text)
-    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-
-
 def summarize_drift(
     relpaths: Sequence[str],
     reply: StatReply,
@@ -272,11 +265,11 @@ def summarize_drift(
         expected = baselines.get(rel)
         no_baseline += expected is None
         if size is None:
-            issues.append(DriftExample("missing", _display_relpath(rel)))
+            issues.append(DriftExample("missing", display_text(rel)))
         elif rel in verdicts.changed:
-            issues.append(DriftExample("sidecar_changed", _display_relpath(rel)))
+            issues.append(DriftExample("sidecar_changed", display_text(rel)))
         elif expected is not None and size != expected and rel not in size_settled:
-            issues.append(DriftExample("size_mismatch", _display_relpath(rel)))
+            issues.append(DriftExample("size_mismatch", display_text(rel)))
     counts = Counter(issue.issue for issue in issues)
     state = "drift" if issues else "ok"
     return RemoteDriftResult(

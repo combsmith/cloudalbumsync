@@ -47,6 +47,15 @@ def terminal_safe_text(val: Any) -> str:
     return _TERMINAL_CONTROL_RE.sub("", text)
 
 
+def display_text(text: str) -> str:
+    """Make a file, album or keyword name safe to print or serialise.
+
+    Also replaces lone surrogates (names that are not valid UTF-8) and drops `Cf` characters.
+    """
+    cleaned = terminal_safe_text(text.encode("utf-8", "replace").decode("utf-8"))
+    return "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+
+
 def swiftbar_safe_text(val: Any, *, max_len: int = 160) -> str:
     """Neutralize SwiftBar DSL directives (`|`, newlines, escapes) in menu text."""
     cleaned = terminal_safe_text(val).replace("|", "\u00a6").strip()
