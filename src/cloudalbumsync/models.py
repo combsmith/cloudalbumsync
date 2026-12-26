@@ -55,6 +55,7 @@ class ImmichConfig:
     request_timeout_seconds: float = 30.0
     expect_readonly_mount: bool = True
     page_size: int = 1000
+    full_reconcile_interval_hours: int = 24  # 0 makes every bridge run a full sweep
 
 
 @dataclass(frozen=True)
@@ -286,6 +287,8 @@ class BridgeRunResult:
     immich_requests: int = 0
     immich_retries: int = 0
     immich_request_seconds: float = 0.0
+    # "full" or "incremental" in `immich_api` mode; None in every other mode.
+    sweep: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonify_dict(asdict(self))

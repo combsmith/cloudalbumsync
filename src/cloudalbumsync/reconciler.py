@@ -66,11 +66,13 @@ def reconcile_operations(
     quarantined_ops: set[str] | None = None,
     conflict_policy: str = "fill_empty_only",
     unverified_albums: Collection[str] = frozenset(),
+    suppress_removals: bool = False,
 ) -> list[WritebackOperation]:
     """Collapse multi-asset Apple UUID records into safe, idempotent write-back operations.
 
     Album names in `unverified_albums` had membership that could not be read reliably from
-    Immich; no operation removes any asset from them (fail closed).
+    Immich; no operation removes any asset from them (fail closed). `suppress_removals` extends
+    that to every album, for runs that did not read all of Immich.
     """
     grouped: dict[str, list[dict[str, Any]]] = {}
     for rec in asset_records:
@@ -95,6 +97,7 @@ def reconcile_operations(
             written_albums=written_map.get(uid, {}),
             conflict_policy=conflict_policy,
             unverified_albums=unverified_albums,
+            suppress_removals=suppress_removals,
         )
         if op is None:
             continue
@@ -118,6 +121,7 @@ def _build_uuid_operation(
     written_albums: dict[str, str],
     conflict_policy: str,
     unverified_albums: Collection[str],
+    suppress_removals: bool,
 ) -> WritebackOperation | None:
     desired_albums: set[str] = set()
     requested_remove_albums: set[str] = set()
@@ -161,7 +165,8 @@ def _build_uuid_operation(
         sorted(
             a
             for a in written_albums
-            if ledger.is_managed_album(a)
+            if not suppress_removals
+            and ledger.is_managed_album(a)
             and (
                 normalize_album_name(a) in requested_remove_nfc
                 or normalize_album_name(a) not in desired_albums_nfc

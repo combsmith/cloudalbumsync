@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ._safe_io import PinnedDir
+from .bridge_state import AlbumCache, CachedAlbum, album_stamp, plan_sweep
 from .canary import (
     check_osxphotos_cli,
     check_photos_automation_tcc,
@@ -85,6 +86,7 @@ from .transfer import run_transfer
 _PAUSABLE_COMMANDS = ("sync", "export", "flush")
 # Export results that end a recorded hold: the export made all the progress one run allows.
 _HOLD_CLEARING_STATUSES = frozenset({"ok", "capped_runtime"})
+_BRIDGE_COMMANDS = ("sync", "flush", "bridge")
 _PROBE_HELP = (
     "Also run a read-only SSH probe of the NAS "
     "(reachability, marker, free space, sample of archived files)."
@@ -140,6 +142,12 @@ def _build_parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="Run despite `cas pause` or the power policy; the saved pause is kept.",
             )
+        if name in _BRIDGE_COMMANDS:
+            p.add_argument(
+                "--full-reconcile",
+                action="store_true",
+                help="Reread every Immich album now and apply album removals (immich_api mode).",
+            )
 
     pause_p = sub.add_parser("pause", help="Save a pause (4 hours unless told otherwise).")
     length = pause_p.add_mutually_exclusive_group()
@@ -180,7 +188,13 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunResult:
+def _run_bridge_phase(
+    config: AppConfig,
+    *,
+    dry_run: bool = False,
+    full_reconcile: bool = False,
+    now_ts: float | None = None,
+) -> BridgeRunResult:
     if config.immich.mode == "disabled" or not config.photos.writeback_enabled:
         return BridgeRunResult(status="disabled")
     verify_system_photo_library(config.photos.library_path)
@@ -206,9 +220,18 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         tombstones_added, quarantined = ledger.reconcile_snapshot_confirmation(
             snapshot, watermark=watermark
         )
+    sweep = None
+    if config.immich.mode == "immich_api":
+        now = time.time() if now_ts is None else now_ts
+        sweep = plan_sweep(config, ledger, now=now, force=full_reconcile)
+    incremental = sweep is not None and not sweep.is_full
     stats = ImmichRequestStats()
     asset_records, unverified_albums = _fetch_bridge_records(
-        config, record_canary=not dry_run, stats=stats
+        config,
+        record_canary=not dry_run,
+        stats=stats,
+        cache=sweep.cache if sweep else None,
+        full_sweep=not incremental,
     )
     ops = reconcile_operations(
         asset_records,
@@ -217,12 +240,10 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         quarantined_ops=quarantined,
         conflict_policy=config.photos.conflict_policy,
         unverified_albums=unverified_albums,
+        suppress_removals=incremental,
     )
-    warnings = _bridge_warnings(
-        config,
-        unverified_albums,
-        matched_nothing=_scan_matched_nothing(config, asset_records),
-    )
+    matched_nothing = _scan_matched_nothing(config, asset_records)
+    warnings = _bridge_warnings(config, unverified_albums, matched_nothing=matched_nothing)
     if dry_run:
         return BridgeRunResult(
             status="dry_run",
@@ -233,9 +254,14 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
             immich_requests=stats.requests,
             immich_retries=stats.retries,
             immich_request_seconds=round(stats.seconds, 3),
+            sweep=sweep.kind if sweep else None,
         )
     applied, missing = apply_jxa_batches(ops, config=config, ledger=ledger, watermark=watermark)
     removed = run_photokit_removals(ops, config=config, ledger=ledger)
+    # A scan that matched nothing (Immich has not scanned the library yet, or the mount is gone)
+    # evaluated no asset, so it must not count as a sweep and put the next one off by a day.
+    if sweep is not None and sweep.cache.complete and not matched_nothing:
+        sweep.save(ledger)
     return BridgeRunResult(
         status="ok",
         ops_planned=len(ops),
@@ -248,6 +274,7 @@ def _run_bridge_phase(config: AppConfig, *, dry_run: bool = False) -> BridgeRunR
         immich_requests=stats.requests,
         immich_retries=stats.retries,
         immich_request_seconds=round(stats.seconds, 3),
+        sweep=sweep.kind if sweep else None,
     )
 
 
@@ -285,12 +312,19 @@ BridgeRecords = tuple[list[dict[str, object]], frozenset[str]]
 
 
 def _fetch_bridge_records(
-    config: AppConfig, *, record_canary: bool = False, stats: ImmichRequestStats | None = None
+    config: AppConfig,
+    *,
+    record_canary: bool = False,
+    stats: ImmichRequestStats | None = None,
+    cache: AlbumCache | None = None,
+    full_sweep: bool = True,
 ) -> BridgeRecords:
     """Return bridge records plus album names whose Immich membership could not be verified.
 
-    With `record_canary`, the counts from this full sweep and one extra offline-asset request
-    are written to `state_dir` as the Immich mount canary.
+    With `record_canary`, one extra offline-asset request and the counts from this run are
+    written to `state_dir` as the Immich mount canary; without `full_sweep`, the live and
+    matched counts of the last full sweep are kept.
+    Album membership is read through `cache` when given, which is marked complete at the end.
     Immich traffic is added to `stats` when given; it stays untouched if no request is sent.
     """
     if config.immich.mode == "jsonl_queue":
@@ -313,7 +347,7 @@ def _fetch_bridge_records(
     ) as client:
         if stats is not None:
             client.stats = stats
-        membership, unverified = _album_membership(client)
+        membership, unverified = _album_membership(client, cache)
         records: list[dict[str, object]] = []
         live_count = 0
         for asset in _iter_external_assets(client, config.immich):
@@ -336,12 +370,25 @@ def _fetch_bridge_records(
                 }
             )
         if record_canary:
-            _record_bridge_canary(client, config, live_count=live_count, matched_count=len(records))
+            _record_bridge_canary(
+                client,
+                config,
+                live_count=live_count,
+                matched_count=len(records),
+                full_sweep=full_sweep,
+            )
+    if cache is not None:
+        cache.complete = True
     return records, unverified
 
 
 def _record_bridge_canary(
-    client: ImmichClient, config: AppConfig, *, live_count: int, matched_count: int
+    client: ImmichClient,
+    config: AppConfig,
+    *,
+    live_count: int,
+    matched_count: int,
+    full_sweep: bool,
 ) -> None:
     """Record the Immich mount canary without ever failing metadata reconciliation."""
     try:
@@ -355,6 +402,7 @@ def _record_bridge_canary(
             live_count=live_count,
             matched_count=matched_count,
             synced_count=synced_count,
+            full_sweep=full_sweep,
         )
 
 
@@ -375,14 +423,20 @@ def _count_offline(client: ImmichClient, config: AppConfig) -> tuple[int, bool] 
 MAX_SCAN_ASSETS = 10_000_000  # bounds a scan whose server never stops handing out tokens
 
 
-def _album_membership(client: ImmichClient) -> tuple[dict[str, set[str]], frozenset[str]]:
+def _album_membership(
+    client: ImmichClient, cache: AlbumCache | None = None
+) -> tuple[dict[str, set[str]], frozenset[str]]:
     """Map asset id -> album names, plus album names whose membership is unverified.
 
     Immich 2.x embeds `assets` in `GET /api/albums/{id}` (an explicit `[]` is a real answer).
     Immich 3.x+ omits the key; membership then comes from search `albumIds`, and once one album
     lacks `assets` the per-album GET is skipped for the rest of the run. Membership is marked
     unverified if: assetCount is missing/invalid or if search returns fewer/no assets than expected.
+
+    Albums that `cache` knows with unchanged change fields are not requested. Verified albums are
+    stored in `cache.current`; unverified ones never are.
     """
+    cache = AlbumCache() if cache is None else cache
     membership: dict[str, set[str]] = {}
     unverified: set[str] = set()
     use_search = False
@@ -391,20 +445,42 @@ def _album_membership(client: ImmichClient) -> tuple[dict[str, set[str]], frozen
         album_name = str(album.get("albumName", ""))
         if not album_id or not album_name:
             continue
-        assets: Any = None
-        if not use_search:
-            detail = client.get_album(album_id)
-            use_search = "assets" not in detail
-            assets = detail.get("assets")
-        if not isinstance(assets, list):
-            assets = client.search_album_assets(album_id)
-            asset_count, has_valid_count = _asset_count(album)
-            distinct_ids = {str(a.get("id", "")) for a in assets}
-            if not has_valid_count or len(distinct_ids) < asset_count:
+        stamp = album_stamp(album)
+        entry = cache.lookup(album_id, stamp)
+        if entry is not None:
+            asset_ids = entry.asset_ids
+        else:
+            asset_ids, verified, use_search = _fetch_album(client, album, use_search=use_search)
+            if not verified:
                 unverified.add(album_name)
-        for asset in assets:
-            membership.setdefault(str(asset.get("id", "")), set()).add(album_name)
+            elif stamp is not None:
+                entry = CachedAlbum(stamp, asset_ids)
+        if entry is not None:
+            cache.current[album_id] = entry
+        for asset_id in asset_ids:
+            membership.setdefault(asset_id, set()).add(album_name)
     return membership, frozenset(unverified)
+
+
+def _fetch_album(
+    client: ImmichClient, album: dict[str, Any], *, use_search: bool
+) -> tuple[tuple[str, ...], bool, bool]:
+    """Return (asset ids, membership is verified, whether to use search from now on)."""
+    album_id = str(album.get("id", ""))
+    assets: Any = None
+    if not use_search:
+        detail = client.get_album(album_id)
+        use_search = "assets" not in detail
+        assets = detail.get("assets")
+    verified = True
+    searched = not isinstance(assets, list)
+    if searched:
+        assets = client.search_album_assets(album_id)
+    asset_ids = tuple(sorted({str(asset.get("id", "")) for asset in assets}))
+    if searched:
+        asset_count, has_valid_count = _asset_count(album)
+        verified = has_valid_count and len(asset_ids) >= asset_count
+    return asset_ids, verified, use_search
 
 
 def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
@@ -728,8 +804,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.command == "transfer":
                     return 0
 
-            if args.command in ("sync", "flush", "bridge"):
-                br_res = _run_bridge_phase(cfg, dry_run=args.dry_run)
+            if args.command in _BRIDGE_COMMANDS:
+                br_res = _run_bridge_phase(
+                    cfg, dry_run=args.dry_run, full_reconcile=args.full_reconcile
+                )
                 print(json.dumps({"bridge": br_res.to_dict()}, indent=2, sort_keys=True))
         return 0
     except CloudAlbumSyncError as exc:
