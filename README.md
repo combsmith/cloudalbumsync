@@ -229,7 +229,7 @@ This needs `immich.mode: immich_api` and a Photos snapshot, which `cas sync` and
 
 - `albums` lists each album to mirror: its Immich name (`Photos/`, then the folder names and title), whether it exists, and its `photos` counts. Every photo is counted once: `already_there`, `to_add`, `hidden`, `not_exported` (not exported yet) or `not_in_immich` (exported, but not found in Immich).
 - `membership_verified: false` means that Immich either did not return a valid photo count for that album, or returned fewer photos than counted, so `to_add` may be too high.
-- `skipped_albums` counts albums that would not be mirrored: made by the bridge, in `photos.protected_albums`, iCloud Shared Albums, without a title, with an empty folder name or a `/` in a folder name or title, with the same resulting name as another album, or matching no single Immich album of your own (`ambiguous_in_immich`).
+- `skipped_albums` counts albums that would not be mirrored: made by the bridge, in `photos.protected_albums`, iCloud Shared Albums, without a title, with an empty folder name or a `/` in a folder name or title, with the same resulting name as another album, or matching more than one Immich album of your own or an album whose owner or id is unclear (`ambiguous_in_immich`; a name with no matching Immich album is planned with `exists: false`).
 - `state` is `blocked`, with a `reason` and a `hint` but no plan, when Immich has no assets under `immich.external_root` or fewer than 90% of them match your exported files.
 - `snapshot_age_seconds` is the age of the Photos snapshot. The preview does not refresh it.
 
