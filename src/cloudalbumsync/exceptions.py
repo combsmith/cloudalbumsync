@@ -67,3 +67,15 @@ class ImmichApiError(CloudAlbumSyncError):
 
 class MetadataBridgeError(CloudAlbumSyncError):
     """Metadata reconciliation or Photos write-back failed."""
+
+
+class ArchiveManifestError(CloudAlbumSyncError):
+    """`cas-manifest.json` cannot be used; messages never contain file content."""
+
+
+class ArchiveManifestFormatError(ArchiveManifestError):
+    """The manifest is damaged, too large, or breaks a rule of its format."""
+
+
+class ArchiveManifestVersionError(ArchiveManifestError):
+    """The manifest has a format version that this release does not support."""
