@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Test corpus of real Photos database layouts from macOS 15.4 to 27.2 (`tests/fixtures/photos_schemas/`): the canary is checked against each one, and `scripts/photos_schema_fixture.py` turns a shared fingerprint or a local `Photos.sqlite` into a new fixture (#81).
 
+- Added `docs/beta-soak-checklist.md`, a seven-night checklist for beta testers on a disposable Mac setup, with a simulated canary trip on a throwaway library, what to check before sharing `cas doctor --redact` output, and a results form (#83).
+
 ### Changed
 
 - Bridge runs between full sweeps now ask Immich only for assets updated since the last successful run, plus the members of changed albums, instead of scanning the whole library. A run is a full sweep when the Immich version cannot be read. The first run after upgrading, and the run after changing `conflict_policy` or `nested_album_folders`, is also a full sweep. Photos already in an album that is renamed in Immich get the new name at the next full sweep. Album searches now use `immich.page_size` too (#18).
