@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `cas --profile <name> launchd install` now schedules a named profile with its own LaunchAgents (`com.combsmith.cloudalbumsync.<name>.sync` and `.flush`), logs and fixed daily time between 02:30 and 05:59. `launchd uninstall` and `launchd status` act on the selected profile even when its config is missing or invalid, and `--all` covers the default configuration and every profile. Labels and schedule of the default configuration are unchanged (#70).
 
+- Test corpus of real Photos database layouts from macOS 15.4 to 27.2 (`tests/fixtures/photos_schemas/`): the canary is checked against each one, and `scripts/photos_schema_fixture.py` turns a shared fingerprint or a local `Photos.sqlite` into a new fixture (#81).
+
 ### Changed
 
 - Bridge runs between full sweeps now ask Immich only for assets updated since the last successful run, plus the members of changed albums, instead of scanning the whole library. A run is a full sweep when the Immich version cannot be read. The first run after upgrading, and the run after changing `conflict_policy` or `nested_album_folders`, is also a full sweep. Photos already in an album that is renamed in Immich get the new name at the next full sweep. Album searches now use `immich.page_size` too (#18).
@@ -66,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Swift helpers are now compiled in a temporary folder and moved into `state_dir/bin` when complete, so an interrupted or parallel compile no longer leaves a broken helper there (#54).
 - Metadata write-back now sends and tracks each album, the favorite and the keyword set of a photo as separate writes. When one fails, the others are still recorded and only the failed one is tried again, and a pending or quarantined write is not repeated when the photo gains another change. Ledger rows and `missing_state.json` files from earlier versions stay valid, and `ops_planned`, `ops_applied` and `ops_missing` still count photos (#64).
 - `cas launchd install` and `uninstall` now use `launchctl bootstrap` / `bootout` instead of `load` / `unload`. Installing again reloads the agents so that changes take effect, which stops a scheduled run in progress, and `install` prints a note when macOS did not load an agent (#70).
+- When the canary finds missing tables or columns, its message now also asks the user to run `cas doctor --schema-fingerprint` and share the result (#81).
 
 ### Fixed
 

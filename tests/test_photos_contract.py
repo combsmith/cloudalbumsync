@@ -126,6 +126,16 @@ def test_every_missing_item_and_the_model_version_are_reported(tmp_path: Path) -
     )
 
 
+def test_drift_message_asks_for_the_schema_fingerprint(tmp_path: Path) -> None:
+    lib = _make_library(tmp_path / "Lib.photoslibrary", _without("ZASSET", "ZUUID"))
+    with pytest.raises(CanaryFailedError) as excinfo:
+        verify_photos_library_schema(lib)
+    message = str(excinfo.value)
+    assert "run `cas doctor --schema-fingerprint` and share the result" in message
+    assert "https://github.com/combsmith/cloudalbumsync/discussions" in message
+    assert str(tmp_path) not in message
+
+
 def test_extra_tables_and_columns_pass(tmp_path: Path) -> None:
     schema = {table: (*columns, "ZEXTRA") for table, columns in PHOTOS_SCHEMA.items()}
     schema["ZBRANDNEW"] = ("Z_PK",)
@@ -263,3 +273,4 @@ def test_doctor_shows_the_missing_column(tmp_path: Path) -> None:
         check = run_doctor(cfg, redact=True)["checks"]["photos_sqlite"]
     assert check.startswith("ERROR: ")
     assert "ZASSET.ZUUID (Photos model version 19320)" in check
+    assert "`cas doctor --schema-fingerprint`" in check

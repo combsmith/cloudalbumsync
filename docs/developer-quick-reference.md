@@ -17,6 +17,14 @@ uv pip compile pyproject.toml requirements/build-backend.in --extra build \
   --generate-hashes --no-annotate -o requirements/build.txt
 ```
 
+## Adding a Photos Database Layout
+
+When a new macOS release changes the Photos database, turn a shared `cas doctor --schema-fingerprint` report into a test fixture and record its source in [the fixtures README](../tests/fixtures/photos_schemas/README.md):
+
+```bash
+python scripts/photos_schema_fixture.py <fingerprint.json or Photos.sqlite>
+```
+
 ## macOS-Specific Verification
 
 On macOS runners (and `ci.yml`'s `macos-smoke` job):
