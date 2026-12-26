@@ -65,6 +65,15 @@ def cfg(default_config: Path) -> AppConfig:
 
 
 @pytest.fixture
+def agents_dir(tmp_path: Path) -> Iterator[Path]:
+    """An empty LaunchAgents folder, so the developer's installed plists are never read."""
+    path = tmp_path / "isolated-agents"
+    path.mkdir()
+    with patch("cloudalbumsync.launchd.LAUNCH_AGENTS_DIR", path):
+        yield path
+
+
+@pytest.fixture
 def menu(capsys: pytest.CaptureFixture[str]) -> Callable[..., list[str]]:
     """Run `cas <argv> --swiftbar` with a trusted `cas` program and return the menu lines."""
 
@@ -197,6 +206,7 @@ def _completed(returncode: int) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout="", stderr="")
 
 
+@pytest.mark.usefixtures("agents_dir")
 def test_run_flush_starts_the_installed_agent(capsys: pytest.CaptureFixture[str]) -> None:
     with (
         patch("cloudalbumsync.launchd.sys.platform", "darwin"),
@@ -212,6 +222,7 @@ def test_run_flush_starts_the_installed_agent(capsys: pytest.CaptureFixture[str]
     assert "Started" in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("agents_dir")
 def test_flush_agent_is_not_started_when_unavailable() -> None:
     with patch("cloudalbumsync.launchd.sys.platform", "linux"):
         assert start_flush_agent() is False
@@ -345,6 +356,24 @@ def test_flush_agent_requires_matching_config(tmp_path: Path) -> None:
         assert start_flush_agent(mine) is False
         run.assert_not_called()
         assert start_flush_agent(other) is True
+
+
+def test_flush_agent_config_ignores_malformed_xml(tmp_path: Path) -> None:
+    from cloudalbumsync.launchd import _agent_config
+
+    plist = tmp_path / "a.plist"
+    plist.write_bytes(b'<?xml version="1.0"?><plist><dict>')
+    assert _agent_config(plist) is None
+
+
+def test_menu_has_no_actions_with_the_interpreter_fallback(
+    default_config: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with patch(
+        "cloudalbumsync.launchd.resolve_trusted_binary", side_effect=UnsafePathError("none")
+    ):
+        assert main(["status", "--swiftbar"]) == 0
+    assert "bash=" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("root", [["cas", "--config", "x"], {"ProgramArguments": "oops"}])

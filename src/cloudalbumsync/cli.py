@@ -617,6 +617,10 @@ def _handle_status(args: argparse.Namespace) -> None:
         # The actions control the default config, so a menu for another config has none.
         has_actions = not report.sandbox and args.config is None
         prefix = cas_command_prefix() if has_actions else None
+        if prefix is not None and len(prefix) > 1:
+            # Interpreter fallback: it may name a base Python without this package (venv
+            # symlink), and SwiftBar actions run silently, so offer no actions at all.
+            prefix = None
         sys.stdout.write(render_swiftbar(report, action_prefix=prefix))
         return
     if args.html is not None:

@@ -375,7 +375,7 @@ def _agent_config(plist: Path) -> str | None:
     """Return the `--config` value the installed flush plist passes, or None when it has none."""
     try:
         data = plistlib.loads(plist.read_bytes())
-    except (OSError, plistlib.InvalidFileException, ValueError):
+    except (OSError, plistlib.InvalidFileException, ValueError, ExpatError):
         return None
     if not isinstance(data, dict):
         return None
