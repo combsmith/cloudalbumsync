@@ -35,3 +35,7 @@ Walk the user through each gate in order without asking them to paste API keys o
    - `cas pause` holds `cas sync`, `cas export` and `cas flush` (including scheduled runs) for 4 hours; use `--hours N` or `--indefinite` for another length and `--reason TEXT` to add a note. Held runs report `paused_user` and exit 0.
    - `cas resume` ends the pause early; a timed pause ends by itself. `cas status` shows an active pause.
    - `--ignore-pause` on `sync`, `export` or `flush` runs that command once and keeps the pause.
+9. **Battery and Low Power Mode:**
+   - By default (`power.on_battery: flush_only`), `cas sync` on battery skips the export but still runs the transfer and bridge, and `cas export` does nothing. Use `pause` to hold `sync`, `export` and `flush` completely, or `full` to run as on AC power.
+   - `power.respect_low_power_mode: true` (default) applies at least `flush_only` in Low Power Mode, even on AC power.
+   - Held phases report `paused_power` and exit 0. For a first sync on battery, plug the Mac in or add `--ignore-pause`, which overrides the power settings for that run.

@@ -18,7 +18,7 @@ from typing import Any
 from ._safe_io import resolve_trusted_binary, sqlite_ro_uri
 from .exceptions import SpoolError, UnsafePathError
 from .models import AppConfig, FileStatStamp, SpoolRunResult
-from .run_gate import RunGate
+from .run_gate import HELD_STATUSES, RunGate
 from .sync_db import (
     PROBLEM_UUIDS_FILE,
     SKIP_UUIDS_FILE,
@@ -153,8 +153,8 @@ def _run_watched_attempt(
     """Run one export attempt with `PYTHONUNBUFFERED=1` and zero-progress watchdog.
 
     Returns `(outcome, uuid_or_reason)` where outcome is one of:
-    `ok`, `timeout_cap`, `paused_user`, `paused_disk_guard`, `stalled_online`,
-    `stalled_offline`, `failed`.
+    `ok`, `timeout_cap`, `paused_user`, `paused_power`, `paused_disk_guard`,
+    `stalled_online`, `stalled_offline`, `failed`.
     """
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
@@ -183,11 +183,11 @@ def _run_watched_attempt(
                     return "timeout_cap", "max runtime cap reached"
                 if now - last_disk_check >= DISK_RECHECK_SECONDS:
                     last_disk_check = now
-                    # Before the disk guard: `sync` still transfers after a disk pause.
+                    # Before the disk guard: `sync` always transfers after a disk pause.
                     held = gate() if gate is not None else None
-                    if held is not None and held.mode == "pause":
+                    if held is not None and held.mode != "full":
                         _terminate_process_group(proc)
-                        return "paused_user", held.detail
+                        return held.status, held.detail
                     disk_ok, disk_detail = check_disk_guard(config)
                     if not disk_ok:
                         _terminate_process_group(proc)
@@ -362,7 +362,8 @@ def run_spool_export(
 ) -> SpoolRunResult:
     """Execute Phase 1 local spool export with disk guard, dynamic skip list, and watchdog.
 
-    `gate` is re-checked on the disk guard interval; a pause stops the export (`paused_user`).
+    `gate` is re-checked on the disk guard interval; a hold stops the export with the
+    gate's status (`paused_user` or `paused_power`).
     """
     ok, detail = check_disk_guard(config)
     if not ok:
@@ -406,10 +407,10 @@ def run_spool_export(
                 problem_count=problem_count,
                 detail=detail,
             )
-        if outcome == "paused_user":
+        if outcome in HELD_STATUSES:
             _bind_exports(_load_finished_relpath_map(config))
             return SpoolRunResult(
-                status="paused_user",
+                status=outcome,
                 attempts=attempt,
                 quarantined_uuids=tuple(quarantined),
                 skipped_count=skip_count,

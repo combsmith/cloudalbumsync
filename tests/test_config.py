@@ -9,11 +9,12 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 
 from cloudalbumsync.cli import _run_bridge_phase, main
 from cloudalbumsync.config import load_config, render_default_config, starter_settings
 from cloudalbumsync.exceptions import ConfigError, SystemLibraryMismatchError, UnsafePathError
-from cloudalbumsync.models import SpoolRunResult, TransferRunResult
+from cloudalbumsync.models import PowerConfig, SpoolRunResult, TransferRunResult
 
 DETECT = "cloudalbumsync.config.detect_system_photo_library"
 
@@ -137,6 +138,57 @@ def test_nested_album_folders_is_a_strict_boolean_defaulting_to_false(tmp_path: 
         body = starter.replace(line, f"  nested_album_folders: {bad}\n")
         with pytest.raises(ConfigError, match=r"photos\.nested_album_folders must be a YAML bool"):
             load_config(_write_cfg(root / "bad.yaml", body))
+
+
+# --------------------------------------------------------------------------- power policy
+
+
+def _without_power() -> str:
+    body, found, _section = render_default_config().partition("\npower:\n")
+    assert found
+    return body + "\n"
+
+
+def _power_cfg(root: Path, lines: str) -> Path:
+    return _write_cfg(root / "power.yaml", f"{_without_power()}power:\n{lines}")
+
+
+def test_power_section_is_optional_and_defaults_to_flush_only(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    assert PowerConfig() == PowerConfig(on_battery="flush_only", respect_low_power_mode=True)
+    assert "power" not in yaml.safe_load(_without_power())
+    assert load_config(_write_cfg(root / "none.yaml", _without_power())).power == PowerConfig()
+    with pytest.raises(ConfigError, match="'power' must be a mapping"):
+        load_config(_write_cfg(root / "list.yaml", _without_power() + "power: [full]\n"))
+
+
+def test_init_writes_the_power_section_with_comments(tmp_path: Path) -> None:
+    target = tmp_path.resolve() / "config.yaml"
+    assert main(["init", "--output", str(target)]) == 0
+    section = target.read_text(encoding="utf-8").partition("\npower:\n")[2]
+    assert yaml.safe_load(section) == {"on_battery": "flush_only", "respect_low_power_mode": True}
+    comments = "\n".join(ln for ln in section.splitlines() if ln.lstrip().startswith("#"))
+    assert all(word in comments for word in ("flush_only", "pause", "full", "Low Power Mode"))
+    assert load_config(target).power == PowerConfig()
+
+
+@pytest.mark.parametrize("on_battery", ["pause", "flush_only", "full"])
+def test_power_settings_are_read(tmp_path: Path, on_battery: str) -> None:
+    lines = f"  on_battery: {on_battery}\n  respect_low_power_mode: false\n"
+    power = load_config(_power_cfg(tmp_path.resolve(), lines)).power
+    assert (power.on_battery, power.respect_low_power_mode) == (on_battery, False)
+
+
+@pytest.mark.parametrize("bad", ["on", "off", "null", "1", "[full]", "Full", '"full "', "stop"])
+def test_invalid_on_battery_is_rejected(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(ConfigError, match=r"power\.on_battery must be one of"):
+        load_config(_power_cfg(tmp_path.resolve(), f"  on_battery: {bad}\n"))
+
+
+@pytest.mark.parametrize("bad", ['"true"', "1", "null"])
+def test_invalid_respect_low_power_mode_is_rejected(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(ConfigError, match=r"power\.respect_low_power_mode must be a YAML bool"):
+        load_config(_power_cfg(tmp_path.resolve(), f"  respect_low_power_mode: {bad}\n"))
 
 
 # --------------------------------------------------------------------------- write-back default

@@ -9,7 +9,7 @@ import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
@@ -22,7 +22,15 @@ from ._safe_io import (
 )
 from .canary import detect_system_photo_library
 from .exceptions import ConfigError
-from .models import AppConfig, ImmichConfig, NasConfig, PhotosConfig, SpoolConfig
+from .models import (
+    AppConfig,
+    BatteryPolicy,
+    ImmichConfig,
+    NasConfig,
+    PhotosConfig,
+    PowerConfig,
+    SpoolConfig,
+)
 from .profiles import (
     CONFIG_DIR,
     fold_path,
@@ -43,6 +51,7 @@ DEFAULT_KEYCHAIN_ACCOUNT = "immich"
 DEFAULT_PHOTOS_LIBRARY = Path.home() / "Pictures" / "Photos Library.photoslibrary"
 VALID_IMMICH_MODES = frozenset({"immich_api", "jsonl_queue", "disabled"})
 VALID_CONFLICT_POLICIES = frozenset({"fill_empty_only", "immich_wins"})
+VALID_BATTERY_POLICIES = frozenset({"pause", "flush_only", "full"})
 PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
 NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
 MAX_IMMICH_PAGE_SIZE = 1000  # Immich rejects larger search pages
@@ -234,6 +243,21 @@ def _parse_photos(raw: dict[str, Any]) -> PhotosConfig:
     )
 
 
+def _parse_power(raw: dict[str, Any]) -> PowerConfig:
+    on_battery = raw.get("on_battery", "flush_only")
+    # YAML reads a bare `on` or `off` as a boolean, so anything but a listed string is refused.
+    if not isinstance(on_battery, str) or on_battery not in VALID_BATTERY_POLICIES:
+        raise ConfigError(
+            f"power.on_battery must be one of {sorted(VALID_BATTERY_POLICIES)}, got {on_battery!r}"
+        )
+    return PowerConfig(
+        on_battery=cast(BatteryPolicy, on_battery),
+        respect_low_power_mode=_as_bool(
+            raw.get("respect_low_power_mode", True), "power.respect_low_power_mode"
+        ),
+    )
+
+
 def profile_init_command(profile: str | None) -> str:
     """Return the `cas init` command line that creates this profile's config."""
     return "cas init" if profile is None else f"cas --profile {profile} init"
@@ -336,6 +360,7 @@ def _build_config(raw: dict[str, Any], cfg_path: Path, profile: str | None) -> A
         secrets_file=secrets_file,
         config_path=cfg_path,
         profile=profile,
+        power=_parse_power(_as_dict(raw, "power")),
     )
 
 
@@ -394,6 +419,15 @@ photos:
   # ("Immich/Travel/2026-Alps" becomes album "2026-Alps" in folder "Immich" > "Travel").
   # Existing flat albums are reused where they are, never moved.
   nested_album_folders: false
+
+power:
+  # What sync, export and flush do while the Mac runs on battery:
+  #   flush_only  download nothing, but still send already exported photos to the NAS (default)
+  #   pause       do nothing until the Mac is plugged in
+  #   full        run as on AC power
+  on_battery: flush_only
+  # Apply at least flush_only while Low Power Mode is on, even on AC power.
+  respect_low_power_mode: true
 """
 
 
