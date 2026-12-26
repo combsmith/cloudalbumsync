@@ -387,12 +387,13 @@ def test_credentials_notify_launchd_lock_canary_branches(
         patch("cloudalbumsync.launchd.sys.platform", "darwin"),
         patch("cloudalbumsync.launchd.resolve_trusted_binary", return_value="/bin/launchctl"),
         patch("cloudalbumsync.launchd.subprocess.run", return_value=fake_ok),
+        patch("cloudalbumsync.launchd.sleep"),
     ):
         install_launchd_agents(root / "state", agents_dir=agents, load=True)
 
     def _launchctl(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
-        # `launchctl list <label>` failing means the agent is no longer loaded.
-        rc = 1 if cmd[1] == "list" else 0
+        # `launchctl print <target>` failing means the agent is no longer loaded.
+        rc = 1 if cmd[1] == "print" else 0
         return subprocess.CompletedProcess(args=cmd, returncode=rc, stdout="", stderr="")
 
     with (

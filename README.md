@@ -133,7 +133,8 @@
 | `cas doctor [--redact] [--json]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity, profiles that share paths) |
 | `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only |
 | `cas doctor --schema-fingerprint` | Print only the layout of your Photos database as JSON, safe to post in public (see [below](#sharing-your-photos-database-layout)) |
-| `cas launchd {render,install,uninstall,status}` | Manage `Aqua` LaunchAgents; `install` also records the Python binary that holds your privacy grants |
+| `cas launchd {render,install,uninstall,status}` | Manage the `Aqua` LaunchAgents of the default configuration, or of one profile with `--profile`; `install` also records the Python binary that holds your privacy grants |
+| `cas launchd {uninstall,status} --all` | Do this for the default configuration and every named profile, including profiles whose file was deleted |
 
 ### TCC drift warning after an upgrade
 
@@ -142,6 +143,7 @@ macOS ties the Full Disk Access and Automation grants to the Python binary. When
 1. Run `cas doctor` to list the binaries to grant again.
 2. In System Settings → Privacy & Security, allow each one under Full Disk Access, and allow it to control Photos under Automation.
 3. Run `cas launchd install` again to record the new binary. Only this step clears the warning.
+4. For a named profile, run `cas --profile NAME launchd install` instead.
 
 ## Full Sweeps and Incremental Ticks
 
@@ -185,8 +187,25 @@ Names use 1 to 32 lowercase letters, digits and hyphens, and `default` is reserv
 - To share one key between two of your own libraries, name the same `secrets_file` or `keychain_account` in both files.
 - Every profile, including the default configuration, needs its own `state_dir`, `spool.dir`, Photos library and NAS path, and none may be inside another's. Otherwise `sync`, `export`, `transfer`, `flush`, `bridge` and `launchd install` stop before doing anything and name the settings to change; `cas doctor` shows the same result as `profile_isolation`. A profile that cannot be loaded is skipped with a warning.
 - `--profile` cannot be combined with `--config`. Passing the profile's file with `--config` does the same as `--profile`.
-- `cas setup` and `cas launchd` do not support named profiles yet, so run their syncs yourself. The MCP server reports only the default configuration.
+- `cas setup` does not support named profiles yet, and the MCP server reports only the default configuration.
 - Only one profile works at a time for each macOS user. While another profile is running, `cas flush` is skipped (status `skipped_busy`, exit code 0), and `sync`, `export`, `transfer` and `bridge` wait up to 6 hours before they fail. `--dry-run` does not wait.
+
+### Scheduling a second profile
+
+Each profile has its own pair of LaunchAgents, so installing or removing one never affects another:
+
+```bash
+cas --profile archive launchd install     # schedules only this profile
+cas --profile archive launchd status
+cas --profile archive launchd uninstall   # also works after you delete the profile's file
+cas launchd status --all                  # the default configuration and every profile
+```
+
+- The labels are `com.combsmith.cloudalbumsync.archive.sync` and `com.combsmith.cloudalbumsync.archive.flush`, and the logs are in `logs` inside the profile's `state_dir`.
+- The default configuration syncs daily at 02:15. A named profile syncs at a fixed time between 02:30 and 05:59 that is computed from its name; `cas --profile archive launchd render` shows it. Every profile flushes every 30 minutes.
+- `cas launchd uninstall --all` removes only LaunchAgents that CloudAlbumSync wrote. `--all` cannot be combined with `--profile` or `--config`.
+- Installing again reloads the agents, which stops a scheduled run of that profile that is in progress.
+- A second configuration kept elsewhere and selected with `--config` shares the default configuration's labels, so installing it replaces the default schedule. Move its file to `~/.config/cloudalbumsync/profiles/<name>.yaml` to schedule both. Any setting the file leaves out then uses the profile's defaults above.
 
 ## Sharing Your Photos Database Layout
 
