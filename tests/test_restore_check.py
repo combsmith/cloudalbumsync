@@ -22,6 +22,7 @@ from cloudalbumsync.archive_manifest import (
 )
 from cloudalbumsync.cli import main
 from cloudalbumsync.models import PhotoSnapshotItem
+from cloudalbumsync.remote_sample import is_sidecar
 from cloudalbumsync.restore_check import (
     MAX_TEXT_ITEMS,
     FieldResult,
@@ -83,10 +84,9 @@ def compare(
     sidecars: Mapping[str, Collection[str]] | None = None,
 ) -> RestoreReport:
     """Compare with every file present and every sidecar read as empty, unless told otherwise."""
-    from pathlib import PurePosixPath
     listed = {rel for asset in assets for rel in asset.relpaths}
     present = listed - set(missing) - set(unanswered)
-    read = {rel: () for rel in present if PurePosixPath(rel).suffix.lower() == ".xmp"} if sidecars is None else sidecars
+    read = {rel: () for rel in present if is_sidecar(rel)} if sidecars is None else sidecars
     return compare_archive(
         ArchiveManifest(LIBRARY, 0.0, tuple(assets)),
         FileCheck(present=frozenset(present), missing=frozenset(missing)),
