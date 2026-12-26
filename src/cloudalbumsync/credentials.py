@@ -297,8 +297,8 @@ def _check_ping_url(value: str, variable: str) -> str:
     # Raised outside any `except` block: urllib errors can quote the URL, which is a secret.
     if not _is_ping_url(value):
         raise CredentialError(
-            f"The ping URL {variable} is not valid. It must be a single line starting with "
-            "http:// or https://, with a host and without a user name, password, space or "
+            f"The ping URL {variable} is not valid. It must be a single line using the http or "
+            "https scheme, with a host and without a user name, password, space or "
             "fragment (#)"
         )
     return value
