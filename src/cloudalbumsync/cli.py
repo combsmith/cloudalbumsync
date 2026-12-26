@@ -471,6 +471,8 @@ def _bridge_record(
         "keywords": _asset_keywords(asset),
         "favorite": asset.get("isFavorite"),
         "isEdited": bool(asset.get("isEdited", False)),
+        "visibility": asset.get("visibility"),
+        "ownerId": asset.get("ownerId"),
     }
 
 

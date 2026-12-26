@@ -25,7 +25,7 @@ def _as_bool(value: object) -> bool | None:
     return None
 
 
-def _media_priority(item: dict[str, Any]) -> int:
+def media_priority(item: dict[str, Any]) -> int:
     """Tie-breaker priority: edited still (4) > original still (3) > RAW (2) > Live video (1)."""
     path = str(item.get("originalPath", "")).lower()
     is_edited = "_edited" in path or bool(item.get("isEdited", False))
@@ -266,7 +266,7 @@ def _resolve_scalar_favorite(
         return None
     winner = max(
         candidates,
-        key=lambda rec: (str(rec.get("updatedAt", "")), _media_priority(rec)),
+        key=lambda rec: (str(rec.get("updatedAt", "")), media_priority(rec)),
     )
     desired = bool(_as_bool(winner.get("favorite")))
     if existing is not None:
