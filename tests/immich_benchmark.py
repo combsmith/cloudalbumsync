@@ -246,7 +246,7 @@ class SyntheticImmichServer:
         unstacked_only: bool = False,
     ) -> tuple[list[int], bool] | None:
         """Return one page of timeline indexes and whether more follow, or None if unmodelled."""
-        if unstacked_only and (album_ids or path is None or since is not None):
+        if unstacked_only and (album_ids or path is None):
             return None
         if album_ids:
             number = self._album_number(album_ids[0])
