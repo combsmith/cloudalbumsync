@@ -237,6 +237,7 @@ class SyntheticImmichServer:
             return list(range(first, min(first + size, total))), first + size < total
         if path is None:
             # Since-only search: no path restriction, so the whole timeline is a candidate.
+            assert since is not None  # the both-None case returned above
             matches = list(range(self.spec.timeline_assets))
             unedited = self.spec.asset(0)["updatedAt"]
             matches = [i for i in matches if self.edited.get(i, unedited) >= since]
