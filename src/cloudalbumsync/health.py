@@ -27,6 +27,7 @@ from .exceptions import (
     CloudAlbumSyncError,
     ImmichApiError,
     PauseStateError,
+    UnsafePathError,
 )
 from .immich import (
     NO_LIVE_ASSETS,
@@ -616,7 +617,7 @@ def open_dashboard(path: Path) -> bool:
             timeout=15,
             capture_output=True,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnsafePathError) as exc:
         raise CloudAlbumSyncError(failure) from exc
     if res.returncode != 0:
         raise CloudAlbumSyncError(failure)
