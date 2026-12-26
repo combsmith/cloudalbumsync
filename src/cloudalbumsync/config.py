@@ -34,7 +34,7 @@ from .models import (
 )
 from .profiles import (
     CONFIG_DIR,
-    fold_path,
+    paths_overlap,
     profile_config_path,
     profile_from_config_path,
     profile_keychain_account,
@@ -57,6 +57,7 @@ PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
 NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
 MAX_IMMICH_PAGE_SIZE = 1000  # Immich rejects larger search pages
 DEFAULT_FULL_RECONCILE_INTERVAL_HOURS = 24
+_paths_overlap = paths_overlap
 
 
 def _expand_path(raw: Any, label: str) -> Path:
@@ -323,11 +324,6 @@ def load_config(
         return _build_config(raw, cfg_path, profile)
     except (ValueError, TypeError, OverflowError) as exc:
         raise ConfigError(f"Invalid value in {cfg_path}: {exc}") from exc
-
-
-def _paths_overlap(a: Path, b: Path) -> bool:
-    fa, fb = fold_path(a), fold_path(b)
-    return fa == fb or fa.is_relative_to(fb) or fb.is_relative_to(fa)
 
 
 def _check_spool_library_disjoint(spool_dir: Path, library_path: Path) -> None:
