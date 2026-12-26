@@ -754,23 +754,26 @@ def _report_held_run(cfg: AppConfig, command: str, gate: RunGate) -> None:
 
 
 @contextlib.contextmanager
-def _shared_turn(args: argparse.Namespace, cfg: AppConfig, lock: RunLock) -> Iterator[bool]:
-    """Hold the lock shared by all configs of this macOS user; yield whether the run may work.
+def _shared_turn(
+    args: argparse.Namespace, cfg: AppConfig, lock: RunLock
+) -> Iterator[tuple[bool, bool]]:
+    """Hold the lock shared by all configs of this macOS user.
 
-    `flush` is skipped while another run holds it; other commands wait. A dry run never takes it.
+    Yields `(may_work, waited)`. `flush` skips while another run holds it; other commands wait.
+    A dry run never takes the lock.
     """
     if args.dry_run:
-        yield True
+        yield True, False
         return
     slot = RunSlot(profile=config_label(cfg.profile, cfg.config_path), command=args.command)
     if not slot.acquire(wait=args.command != "flush"):
         busy = RunGate(mode="pause", status="skipped_busy", detail=f"running: {slot.holder}")
         _report_held_run(cfg, args.command, busy)
-        yield False
+        yield False, False
         return
     try:
         lock.restart_clock()
-        yield True
+        yield True, slot.waited
     finally:
         slot.release()
 
@@ -820,11 +823,11 @@ def main(argv: list[str] | None = None) -> int:
         store = SyncStateStore(cfg.state_dir)
         with (
             RunLock(cfg.state_dir, command=args.command) as lock,
-            _shared_turn(args, cfg, lock) as may_work,
+            _shared_turn(args, cfg, lock) as (may_work, waited),
         ):
             if not may_work:
                 return 0
-            if check_gate is not None:
+            if waited and check_gate is not None:
                 # A pause or power change may have happened while this run waited for its turn.
                 held = check_gate()
                 if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):

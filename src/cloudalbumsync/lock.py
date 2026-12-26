@@ -320,6 +320,7 @@ class RunSlot:
         self.path = RUN_SLOT_PATH if path is None else path
         self.max_wait = RUN_SLOT_MAX_WAIT_SECONDS if max_wait is None else max_wait
         self.holder = _UNKNOWN_HOLDER  # description of the run that made `acquire` wait or skip
+        self.waited = False
         self._clock = clock or time.monotonic
         self._sleep = sleep or time.sleep
         self._fd: int | None = None
@@ -378,6 +379,7 @@ class RunSlot:
             return True
         if not wait:
             return False
+        self.waited = True
         print(f"Waiting for {self.holder} to finish.", file=sys.stderr)
         while not _try_flock(fd):
             remaining = deadline - self._clock()
@@ -398,6 +400,7 @@ class RunSlot:
             if holder is not None:
                 self.holder = holder
                 return False
+            self.waited = True
             self._sleep(_HOLDER_READ_DELAY_SECONDS)
         return False
 
