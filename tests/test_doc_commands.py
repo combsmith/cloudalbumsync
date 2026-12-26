@@ -29,16 +29,38 @@ def expand(command: str) -> list[str]:
     return list(itertools.chain.from_iterable(expand(f"{head}{c}{tail}") for c in choices))
 
 
+_PROSE_GROUPS = frozenset({("launchd",), ("problems",)})
+_PLACEHOLDERS = {"<command>": "status", "<name>": "archive", "<profile>": "archive"}
+
+
+def _normalize_placeholders(argv: list[str]) -> list[str]:
+    result: list[str] = []
+    for idx, token in enumerate(argv):
+        if idx > 0 and argv[idx - 1] == "--hours" and token == "N":
+            result.append("4")
+        else:
+            result.append(_PLACEHOLDERS.get(token, token))
+    return result
+
+
 def cas_commands(markdown: str) -> list[list[str]]:
     """Return the arguments of each `cas` command in fenced blocks and inline code."""
-    snippets = [line for block in _FENCE_RE.findall(markdown) for line in block.splitlines()]
-    snippets += _INLINE_RE.findall(_FENCE_RE.sub("", markdown))
+    entries: list[tuple[str, bool]] = [
+        (line, False) for block in _FENCE_RE.findall(markdown) for line in block.splitlines()
+    ]
+    for line in _FENCE_RE.sub("", markdown).splitlines():
+        is_prose = not line.lstrip().startswith("|")
+        entries += [(snippet, is_prose) for snippet in _INLINE_RE.findall(line)]
     commands: list[list[str]] = []
-    for snippet in snippets:
+    for snippet, is_prose in entries:
         # A table cell writes `|` as `\|`.
         for part in re.split(r"&&|;", snippet.replace("\\|", "|")):
             if re.match(r"cas\s+\S", part.strip()):
-                commands += [shlex.split(c, comments=True)[1:] for c in expand(part.strip())]
+                for expanded in expand(part.strip()):
+                    argv = shlex.split(expanded, comments=True)[1:]
+                    if is_prose and tuple(argv) in _PROSE_GROUPS:
+                        continue
+                    commands.append(_normalize_placeholders(argv))
     return commands
 
 
