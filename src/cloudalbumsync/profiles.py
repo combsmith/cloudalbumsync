@@ -24,6 +24,7 @@ PROFILES_STATE_ROOT = Path.home() / "Library" / "Application Support" / "CloudAl
 PROFILES_CACHE_ROOT = Path.home() / "Library" / "Caches" / "CloudAlbumSync-profiles"
 PROFILE_SUFFIX = ".yaml"
 RESERVED_PROFILE_NAME = "default"
+CUSTOM_CONFIG_LABEL = "custom config"  # the space keeps it distinct from any profile name
 _PROFILE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
@@ -107,6 +108,16 @@ def profile_from_config_path(path: Path) -> str | None:
             f"Files in the profiles folder must be named <name>{PROFILE_SUFFIX}: {expanded}"
         )
     return validate_profile_name(expanded.stem)
+
+
+def config_label(profile: str | None, config_path: Path | None) -> str:
+    """Return the name shown for a config: its profile, `default`, or `custom config`."""
+    if profile is not None:
+        return profile
+    default = CONFIG_DIR / "config.yaml"
+    if config_path is None or fold_path(config_path.resolve()) == fold_path(default.resolve()):
+        return RESERVED_PROFILE_NAME
+    return CUSTOM_CONFIG_LABEL
 
 
 def _is_valid_name(name: str) -> bool:

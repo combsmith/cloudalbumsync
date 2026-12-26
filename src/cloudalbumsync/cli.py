@@ -47,7 +47,7 @@ from .launchd import (
     uninstall_launchd_agents,
 )
 from .ledger import ProvenanceLedger
-from .lock import RunLock
+from .lock import RunLock, RunSlot
 from .models import (
     AppConfig,
     BridgeRunResult,
@@ -63,7 +63,12 @@ from .photos_jxa import (
     run_photokit_removals,
     snapshot_watermark,
 )
-from .profiles import check_isolation, profile_config_path, profile_from_config_path
+from .profiles import (
+    check_isolation,
+    config_label,
+    profile_config_path,
+    profile_from_config_path,
+)
 from .reconciler import reconcile_operations
 from .remote_probe import probe_remote
 from .run_gate import (
@@ -785,6 +790,31 @@ def _report_held_run(cfg: AppConfig, command: str, gate: RunGate) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
 
 
+@contextlib.contextmanager
+def _shared_turn(
+    args: argparse.Namespace, cfg: AppConfig, lock: RunLock
+) -> Iterator[tuple[bool, bool]]:
+    """Hold the lock shared by all configs of this macOS user.
+
+    Yields `(may_work, waited)`. `flush` skips while another run holds it; other commands wait.
+    A dry run never takes the lock.
+    """
+    if args.dry_run:
+        yield True, False
+        return
+    slot = RunSlot(profile=config_label(cfg.profile, cfg.config_path), command=args.command)
+    if not slot.acquire(wait=args.command != "flush"):
+        busy = RunGate(mode="pause", status="skipped_busy", detail=f"running: {slot.holder}")
+        _report_held_run(cfg, args.command, busy)
+        yield False, False
+        return
+    try:
+        lock.restart_clock()
+        yield True, slot.waited
+    finally:
+        slot.release()
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for `cloudalbumsync` and `cas`."""
     parser = _build_parser()
@@ -828,7 +858,18 @@ def main(argv: list[str] | None = None) -> int:
             _report_held_run(cfg, args.command, held)
             return 0
         store = SyncStateStore(cfg.state_dir)
-        with RunLock(cfg.state_dir, command=args.command) as lock:
+        with (
+            RunLock(cfg.state_dir, command=args.command) as lock,
+            _shared_turn(args, cfg, lock) as (may_work, waited),
+        ):
+            if not may_work:
+                return 0
+            if waited and check_gate is not None:
+                # A pause or power change may have happened while this run waited for its turn.
+                held = check_gate()
+                if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
+                    _report_held_run(cfg, args.command, held)
+                    return 0
             if args.command == "sync" and held.mode == "flush_only":
                 _report_held_run(cfg, args.command, held)  # then continue exactly like `cas flush`
             if args.command in ("sync", "export") and held.mode == "full":
