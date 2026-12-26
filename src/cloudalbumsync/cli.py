@@ -54,8 +54,8 @@ from .launchd import (
     installed_agent_profiles,
     launchd_status,
     render_launchd_plists,
-    uninstall_all_launchd_agents,
     start_flush_agent,
+    uninstall_all_launchd_agents,
     uninstall_launchd_agents,
 )
 from .ledger import ProvenanceLedger

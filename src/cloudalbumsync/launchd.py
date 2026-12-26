@@ -401,7 +401,8 @@ def start_flush_agent(config_path: Path | None = None, profile: str | None = Non
     """Ask launchd to start the flush LaunchAgent; False when it is not loaded.
 
     Without a profile, the default agent is started only if it was installed for `config_path`
-    (or the default config when None); otherwise False, so the caller flushes the requested configuration itself.
+    (or the default config when None); otherwise False, so the caller flushes the requested
+    configuration itself.
 
     The agent runs with its own privacy grants, whichever app asked for the flush. `kickstart`
     returns at once, so True means started, not finished.
