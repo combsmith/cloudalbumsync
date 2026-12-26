@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `docs/beta-soak-checklist.md`, a seven-night checklist for beta testers on a disposable Mac setup, with a simulated canary trip on a throwaway library, what to check before sharing `cas doctor --redact` output, and a results form (#83).
 - Each PyPI release now opens a pull request in `combsmith/homebrew-tap` with the updated formula, or updates the open one for that version. The new `homebrew-tap` job in `publish.yml` checks the published `sha256` against the build, runs `brew audit --strict`, and skips with a notice until the `HOMEBREW_TAP_GITHUB_TOKEN` secret exists. A manual dry run prints the formula changes (#30).
+- The Photos snapshot now records the exact folder path of every album in a new `album_paths` field (folder names plus title, as a list), so albums with the same title in different folders and names that contain `/` can be told apart. The `albums` field is unchanged, and snapshots saved by earlier versions still load. The new `read_photos_snapshot` returns the live snapshot without changing anything in `state_dir` (#130).
 
 ### Changed
 

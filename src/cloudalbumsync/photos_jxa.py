@@ -1,4 +1,4 @@
-"""Hybrid JXA batch applier, PhotoKit removal helper runner, and 6-field PhotosDB snapshot."""
+"""Hybrid JXA batch applier, PhotoKit removal helper runner, and PhotosDB snapshot."""
 
 from __future__ import annotations
 
@@ -242,29 +242,34 @@ function run(argv) {
 # (`Immich/Travel/2026-Alps`) IN ADDITION to the plain title: replacing the plain title would
 # make every managed album vanish between snapshots and create phantom tombstones on upgrade.
 # Segments that are empty or contain `/` would not split back unambiguously, so they are skipped.
+# `album_paths` lists every album as `[*folders, title]` instead, so no name is ambiguous there; it
+# is null when `osxphotos` gives no album details.
 # `db.photos()` leaves out unselected burst frames, but `osxphotos export` adds them back through
 # `burst_photos`, so they need rows here too or they never reach the skip list. Trashed frames are
 # kept because the export does not filter them either.
 SNAPSHOT_PY_SNIPPET = r"""
 import json, sys, osxphotos
-def joined_paths(p):
-    out = set()
-    for info in getattr(p, "album_info", None) or []:
-        parts = [str(x) for x in (info.folder_names or [])]
-        if not parts:
-            continue
-        parts.append(str(info.title or ""))
-        if all(parts) and not any("/" in x for x in parts):
-            out.add("/".join(parts))
-    return out
+def album_paths(p):
+    infos = getattr(p, "album_info", None)
+    if infos is None:
+        return None
+    return sorted({(*map(str, i.folder_names or []), str(i.title or "")) for i in infos})
+def joined_paths(paths):
+    return {
+        "/".join(parts)
+        for parts in paths or []
+        if len(parts) > 1 and all(parts) and not any("/" in x for x in parts)
+    }
 db = osxphotos.PhotosDB(dbfile=sys.argv[1])
 items = {}
 def add_item(p):
+    paths = album_paths(p)
     items[p.uuid.upper()] = {
         "uuid": p.uuid.upper(),
         "original_filename": p.original_filename or "",
         "date": p.date.isoformat() if p.date else "",
-        "albums": sorted(set(p.albums or []) | joined_paths(p)),
+        "albums": sorted(set(p.albums or []) | joined_paths(paths)),
+        "album_paths": paths,
         "keywords": sorted(set(p.keywords or [])),
         "favorite": bool(p.favorite),
         "mod_ts": p.date_modified.timestamp() if p.date_modified else 0.0,
@@ -295,23 +300,10 @@ def resolve_osxphotos_python(osxphotos_bin: str) -> str:
     return sys.executable
 
 
-def refresh_photos_snapshot(
-    config: AppConfig,
-    *,
-    force: bool = False,
-    now_ts: float | None = None,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> tuple[dict[str, PhotoSnapshotItem], bool, bool]:
-    """Refresh the 6-field PhotosDB snapshot when older than `snapshot_max_age_hours`.
-
-    Returns `(snapshot_dict, refreshed, changed)`.
-    """
-    now = time.time() if now_ts is None else now_ts
-    snap_path = config.state_dir / SNAPSHOT_FILE
-    max_age_s = config.photos.snapshot_max_age_hours * 3600
-    if not force and snap_path.exists() and (now - snap_path.stat().st_mtime) < max_age_s:
-        return _load_snapshot_file(config.state_dir), False, False
-
+def _run_snapshot_script(
+    config: AppConfig, runner: Callable[..., subprocess.CompletedProcess[str]]
+) -> str:
+    """Read the live Photos library through `osxphotos` and return the snapshot JSON."""
     osxphotos_bin = resolve_trusted_binary("osxphotos")
     py_bin = resolve_osxphotos_python(osxphotos_bin)
     cmd = [py_bin, "-E", "-I", "-c", SNAPSHOT_PY_SNIPPET, str(config.photos.library_path)]
@@ -325,12 +317,44 @@ def refresh_photos_snapshot(
         raise MetadataBridgeError(
             f"PhotosDB snapshot failed (exit={proc.returncode}): {proc.stderr.strip()[:300]}"
         )
+    return proc.stdout
 
-    digest = hashlib.sha256(proc.stdout.encode("utf-8")).hexdigest()
+
+def read_photos_snapshot(
+    config: AppConfig,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, PhotoSnapshotItem]:
+    """Return the live snapshot without creating or changing any file in `state_dir`.
+
+    Saving it would move `snapshot_watermark`, which counts toward quarantining pending writes.
+    """
+    return _parse_snapshot(_run_snapshot_script(config, runner))
+
+
+def refresh_photos_snapshot(
+    config: AppConfig,
+    *,
+    force: bool = False,
+    now_ts: float | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[dict[str, PhotoSnapshotItem], bool, bool]:
+    """Refresh the PhotosDB snapshot when older than `snapshot_max_age_hours`.
+
+    Returns `(snapshot_dict, refreshed, changed)`.
+    """
+    now = time.time() if now_ts is None else now_ts
+    snap_path = config.state_dir / SNAPSHOT_FILE
+    max_age_s = config.photos.snapshot_max_age_hours * 3600
+    if not force and snap_path.exists() and (now - snap_path.stat().st_mtime) < max_age_s:
+        return _load_snapshot_file(config.state_dir), False, False
+
+    stdout = _run_snapshot_script(config, runner)
+    digest = hashlib.sha256(stdout.encode("utf-8")).hexdigest()
     prev_sha = _read_prev_sha(config.state_dir)
     changed = digest != prev_sha
     with PinnedDir(config.state_dir, create=True) as pinned:
-        pinned.write_atomic(SNAPSHOT_FILE, proc.stdout, mode=0o600)
+        pinned.write_atomic(SNAPSHOT_FILE, stdout, mode=0o600)
         pinned.write_atomic(SNAPSHOT_SHA_FILE, digest + "\n", mode=0o600)
     return _load_snapshot_file(config.state_dir), True, changed
 
@@ -353,7 +377,18 @@ def _read_prev_sha(state_dir: Path) -> str:
 
 def _load_snapshot_file(state_dir: Path) -> dict[str, PhotoSnapshotItem]:
     with PinnedDir(state_dir) as pinned:
-        raw = json.loads(pinned.read_text(SNAPSHOT_FILE))
+        return _parse_snapshot(pinned.read_text(SNAPSHOT_FILE))
+
+
+def _parse_album_paths(value: list[list[str]] | None) -> tuple[tuple[str, ...], ...] | None:
+    """Keep a missing field (snapshot from an earlier version) distinct from "in no album"."""
+    if value is None:
+        return None
+    return tuple(tuple(str(part) for part in path) for path in value)
+
+
+def _parse_snapshot(text: str) -> dict[str, PhotoSnapshotItem]:
+    raw = json.loads(text)
     items: dict[str, PhotoSnapshotItem] = {}
     for uid, row in dict(raw).items():
         items[uid.upper()] = PhotoSnapshotItem(
@@ -364,6 +399,7 @@ def _load_snapshot_file(state_dir: Path) -> dict[str, PhotoSnapshotItem]:
             keywords=tuple(str(x) for x in row.get("keywords", [])),
             favorite=bool(row.get("favorite", False)),
             mod_ts=float(row.get("mod_ts", 0.0) or 0.0),
+            album_paths=_parse_album_paths(row.get("album_paths")),
         )
     return items
 
