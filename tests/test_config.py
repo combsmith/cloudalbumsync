@@ -16,6 +16,7 @@ import yaml
 from cloudalbumsync.cli import _run_bridge_phase, main
 from cloudalbumsync.config import (
     load_config,
+    render_config,
     render_default_config,
     render_profile_config,
     starter_settings,
@@ -23,6 +24,7 @@ from cloudalbumsync.config import (
 from cloudalbumsync.exceptions import ConfigError, SystemLibraryMismatchError, UnsafePathError
 from cloudalbumsync.models import (
     ForwardMirrorConfig,
+    MonitoringConfig,
     NetworkConfig,
     PowerConfig,
     SpoolRunResult,
@@ -239,6 +241,76 @@ def test_network_setting_is_read(tmp_path: Path, on_expensive: str) -> None:
 def test_invalid_on_expensive_is_rejected(tmp_path: Path, bad: str) -> None:
     with pytest.raises(ConfigError, match=r"network\.on_expensive must be one of"):
         load_config(_network_cfg(tmp_path.resolve(), bad))
+
+
+# --------------------------------------------------------------------------- monitoring
+
+
+def _monitoring_cfg(root: Path, section: object) -> Path:
+    settings = {**starter_settings(), "monitoring": section}
+    return _write_cfg(root / "monitoring.yaml", yaml.safe_dump(settings))
+
+
+def test_monitoring_section_is_optional_and_disabled_by_default(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    settings = starter_settings()
+    assert settings.pop("monitoring") == {"provider": "disabled"}
+    assert MonitoringConfig() == MonitoringConfig(provider="disabled")
+    omitted = load_config(_write_cfg(root / "none.yaml", yaml.safe_dump(settings)))
+    assert omitted.monitoring == MonitoringConfig()
+    assert load_config(_monitoring_cfg(root, {})).monitoring == MonitoringConfig()
+    with pytest.raises(ConfigError, match="'monitoring' must be a mapping"):
+        load_config(_monitoring_cfg(root, ["healthchecks"]))
+
+
+@pytest.mark.parametrize("provider", ["disabled", "healthchecks"])
+def test_monitoring_provider_is_read(tmp_path: Path, provider: str) -> None:
+    config = load_config(_monitoring_cfg(tmp_path.resolve(), {"provider": provider}))
+    assert config.monitoring.provider == provider
+
+
+@pytest.mark.parametrize(
+    "bad", [False, True, None, 1, ["disabled"], "Disabled", "healthchecks ", "off", ""]
+)
+def test_invalid_monitoring_provider_lists_the_valid_values(tmp_path: Path, bad: object) -> None:
+    with pytest.raises(ConfigError, match=r"monitoring\.provider .*'disabled', 'healthchecks'"):
+        load_config(_monitoring_cfg(tmp_path.resolve(), {"provider": bad}))
+
+
+@pytest.mark.parametrize("key", ["url", "sync_url", "flush_url", "provider"])
+def test_ping_url_in_the_config_is_refused_without_repeating_it(tmp_path: Path, key: str) -> None:
+    section = {"provider": "healthchecks", key: "https://ping.example.invalid/fake-token"}
+    with pytest.raises(ConfigError) as err:
+        load_config(_monitoring_cfg(tmp_path.resolve(), section))
+    assert "ping.example" not in str(err.value)
+    assert "fake-token" not in str(err.value)
+    if key != "provider":
+        assert f"monitoring.{key}" in str(err.value)
+        assert "secrets file" in str(err.value)
+        assert "CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL" in str(err.value)
+        assert "CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL" in str(err.value)
+
+
+def test_other_unknown_monitoring_keys_are_ignored(tmp_path: Path) -> None:
+    config = load_config(_monitoring_cfg(tmp_path.resolve(), {"interval": 5}))
+    assert config.monitoring == MonitoringConfig()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [render_default_config(), render_profile_config("archive"), render_config(starter_settings())],
+    ids=["init", "profile-init", "setup"],
+)
+def test_written_configs_document_the_disabled_monitoring_section(text: str) -> None:
+    assert yaml.safe_load(text)["monitoring"] == {"provider": "disabled"}
+    comments = "\n".join(ln for ln in text.splitlines() if ln.lstrip().startswith("#"))
+    for word in (
+        "healthchecks",
+        "secrets file",
+        "CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL",
+        "CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL",
+    ):
+        assert word in comments
 
 
 # --------------------------------------------------------------------------- write-back default

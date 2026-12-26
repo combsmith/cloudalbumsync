@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 # What a run may still do while a power or network rule applies.
 HoldPolicy = Literal["pause", "flush_only", "full"]
+MonitoringProvider = Literal["disabled", "healthchecks"]
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,13 @@ class ForwardMirrorConfig:
 
 
 @dataclass(frozen=True)
+class MonitoringConfig:
+    """Opt-in heartbeat pings; the ping URLs are secrets and never part of the configuration."""
+
+    provider: MonitoringProvider = "disabled"
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Validated top-level application configuration."""
 
@@ -115,6 +123,7 @@ class AppConfig:
     network: NetworkConfig = NetworkConfig()
     # None when the config has no `forward_mirror` section, which differs from its defaults.
     forward_mirror: ForwardMirrorConfig | None = None
+    monitoring: MonitoringConfig = MonitoringConfig()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to plain JSON-safe primitives."""
