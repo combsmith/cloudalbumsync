@@ -42,8 +42,10 @@ from .immich import (
 )
 from .launchd import (
     install_and_record_identity,
+    installed_agent_profiles,
     launchd_status,
     render_launchd_plists,
+    uninstall_all_launchd_agents,
     uninstall_launchd_agents,
 )
 from .ledger import ProvenanceLedger
@@ -66,6 +68,7 @@ from .photos_jxa import (
 from .profiles import (
     check_isolation,
     config_label,
+    list_profiles,
     profile_config_path,
     profile_from_config_path,
 )
@@ -194,7 +197,14 @@ def _build_parser() -> argparse.ArgumentParser:
     ld = sub.add_parser("launchd", help="Render, install, uninstall, or inspect LaunchAgents.")
     ld_sub = ld.add_subparsers(dest="launchd_cmd", required=True)
     for action in ("render", "install", "uninstall", "status"):
-        ld_sub.add_parser(action)
+        ld_action = ld_sub.add_parser(action)
+        if action in ("uninstall", "status"):
+            ld_action.add_argument(
+                "--all",
+                action="store_true",
+                dest="all_profiles",
+                help="Act on the default config and every named profile, including deleted ones.",
+            )
 
     return parser
 
@@ -668,17 +678,12 @@ def _handle_init(args: argparse.Namespace, profile: str | None) -> None:
 
 
 def _refuse_for_profile(command: str, profile: str | None) -> None:
-    """Stop commands that would write files shared by all profiles."""
-    if profile is None or command not in ("setup", "launchd"):
+    """Stop `cas setup`, which writes files of the default configuration."""
+    if profile is None or command != "setup":
         return
-    if command == "setup":
-        raise ConfigError(
-            f"'cas setup' is not supported for named profiles. Run "
-            f"'{profile_init_command(profile)}' and edit the file it writes."
-        )
     raise ConfigError(
-        f"'cas launchd' is not supported for named profiles yet (profile {profile!r}): "
-        "LaunchAgents exist only for the default configuration. Nothing was changed."
+        f"'cas setup' is not supported for named profiles. Run "
+        f"'{profile_init_command(profile)}' and edit the file it writes."
     )
 
 
@@ -699,27 +704,47 @@ def _require_isolated_profile(cfg: AppConfig) -> None:
         )
 
 
-def _handle_launchd(args: argparse.Namespace) -> None:
+def _launchd_status_all() -> dict[str, bool]:
+    """Status of the default config, all named profiles, and agents whose config is gone."""
+    names = {entry.name for entry in list_profiles()} | installed_agent_profiles()
+    return {label: found for name in names for label, found in launchd_status(profile=name).items()}
+
+
+def _handle_launchd(args: argparse.Namespace, profile: str | None) -> None:
+    """Manage the LaunchAgents of `profile`, or of the default config when it is None.
+
+    `uninstall` and `status` never load the config, so they also work when it is broken or gone.
+    """
+    if args.launchd_cmd in ("uninstall", "status"):
+        if args.all_profiles and args.config is not None:
+            raise ConfigError("--all cannot be combined with --profile or --config")
+        if args.launchd_cmd == "status":
+            status = _launchd_status_all() if args.all_profiles else launchd_status(profile=profile)
+            print(json.dumps(status, indent=2, sort_keys=True))
+            return
+        removed = (
+            uninstall_all_launchd_agents()
+            if args.all_profiles
+            else uninstall_launchd_agents(profile=profile)
+        )
+        for name in removed:
+            print(f"Removed {name}")
+        return
     cfg = load_config(args.config)
     if args.launchd_cmd == "render":
-        plists = render_launchd_plists(cfg.state_dir, config_path=cfg.config_path)
+        plists = render_launchd_plists(cfg.state_dir, config_path=cfg.config_path, profile=profile)
         for name, data in plists.items():
             print(f"# --- {name} ---")
             print(data.decode("utf-8"))
         return
-    if args.launchd_cmd == "install":
-        _require_isolated_profile(cfg)
-        written, messages = install_and_record_identity(cfg.state_dir, config_path=cfg.config_path)
-        for path in written:
-            print(f"Installed {path}")
-        for message in messages:
-            print(message)
-        return
-    if args.launchd_cmd == "uninstall":
-        for name in uninstall_launchd_agents():
-            print(f"Removed {name}")
-        return
-    print(json.dumps(launchd_status(), indent=2, sort_keys=True))
+    _require_isolated_profile(cfg)
+    written, messages = install_and_record_identity(
+        cfg.state_dir, config_path=cfg.config_path, profile=profile
+    )
+    for path in written:
+        print(f"Installed {path}")
+    for message in messages:
+        print(message)
 
 
 def _handle_problems(args: argparse.Namespace) -> None:
@@ -934,7 +959,7 @@ def main(argv: list[str] | None = None) -> int:
             _handle_doctor(args)
             return 0
         if args.command == "launchd":
-            _handle_launchd(args)
+            _handle_launchd(args, profile)
             return 0
         if args.command == "problems":
             _handle_problems(args)

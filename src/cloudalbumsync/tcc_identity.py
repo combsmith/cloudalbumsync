@@ -40,7 +40,10 @@ REGRANT_STEPS = (
     "Open System Settings > Privacy & Security > Automation and allow the same binaries to "
     "control Photos.",
 )
-REINSTALL_STEP = "Then run `cas launchd install` again to record the new binary."
+REINSTALL_STEP = (
+    "Then run `cas launchd install` again to record the new binary "
+    "(for a named profile: `cas --profile NAME launchd install`)."
+)
 _REASON_MAX_LEN = 200
 
 _CDHASH_RE = re.compile(r"^CDHash=([0-9A-Fa-f]{40,64})[ \t]*$", re.MULTILINE)

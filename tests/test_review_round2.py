@@ -123,21 +123,21 @@ def test_inspect_lock_invalid_pid_and_unreadable(tmp_path: Path) -> None:
 
 def test_launchctl_helpers() -> None:
     with patch("cloudalbumsync.launchd.subprocess.run", side_effect=OSError):
-        assert _launchctl_ok("/bin/launchctl", "list", "x") is False
+        assert _launchctl_ok("/bin/launchctl", "print", "x") is False
     with patch("cloudalbumsync.launchd.resolve_trusted_binary", side_effect=UnsafePathError("n")):
-        assert _unload_agent("lbl", Path("/x.plist")) is False
+        assert _unload_agent("lbl") is False
     calls: list[list[str]] = []
 
     def run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         calls.append(cmd)
-        return _proc(1 if cmd[1] in ("unload", "list") else 0)
+        return _proc(1 if cmd[1] in ("bootout", "print") else 0)
 
     with (
         patch("cloudalbumsync.launchd.resolve_trusted_binary", return_value="/bin/launchctl"),
         patch("cloudalbumsync.launchd.subprocess.run", side_effect=run),
     ):
-        assert _unload_agent("lbl", Path("/x.plist")) is True
-    assert [c[1] for c in calls] == ["unload", "remove", "list"]
+        assert _unload_agent("lbl") is True
+    assert [c[1] for c in calls] == ["bootout", "print"]
 
 
 def test_iter_external_assets_pages_until_no_token() -> None:

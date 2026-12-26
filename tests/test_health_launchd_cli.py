@@ -296,13 +296,14 @@ def test_uninstall_keeps_plist_when_agent_still_loaded(tmp_path: Path) -> None:
 
     def _unloaded(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(
-            args=cmd, returncode=1 if cmd[1] == "list" else 0, stdout="", stderr=""
+            args=cmd, returncode=1 if cmd[1] == "print" else 0, stdout="", stderr=""
         )
 
     with (
         patch("cloudalbumsync.launchd.sys.platform", "darwin"),
         patch("cloudalbumsync.launchd.resolve_trusted_binary", return_value="/bin/launchctl"),
         patch("cloudalbumsync.launchd.subprocess.run", side_effect=_still_loaded),
+        patch("cloudalbumsync.launchd.sleep"),
     ):
         assert uninstall_launchd_agents(agents_dir=agents) == []
     assert (agents / f"{SYNC_LABEL}.plist").exists()

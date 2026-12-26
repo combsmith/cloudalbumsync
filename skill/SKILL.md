@@ -20,7 +20,7 @@ Walk the user through each gate in order without asking them to paste API keys o
    - It then runs the doctor checks and a dry run. macOS may ask whether the terminal may control Photos (Automation); the user should allow it.
    - If it reports an `ERROR` or a failed dry run, the files are kept. Follow the fix shown for each problem, then continue with step 5. A `WARN` does not fail setup.
    - After a successful dry run it offers the LaunchAgents and the SwiftBar plugin link. If the user accepts both, only the permission grants in step 6 remain.
-   - Each configuration manages one macOS System Photo Library; for a secondary export-only library (write-back is off by default when `photos.writeback_enabled` is not set and the library is confirmed to differ from the System Photo Library, but stays on if that cannot be determined, so set `photos.writeback_enabled: false` explicitly; an explicit `true` makes the bridge step fail), use a separate config file, `state_dir`, `spool.dir`, and `nas.remote_path`. The LaunchAgents use fixed labels and plist filenames, so they schedule only one configuration (a second install overwrites the first); run secondary libraries manually with `cas --config SECOND sync`.
+   - Each configuration manages one macOS System Photo Library; for a secondary export-only library (write-back is off by default when `photos.writeback_enabled` is not set and the library is confirmed to differ from the System Photo Library, but stays on if that cannot be determined, so set `photos.writeback_enabled: false` explicitly; an explicit `true` makes the bridge step fail), use a named profile (`cas --profile archive init`) with its own `state_dir`, `spool.dir`, and `nas.remote_path`. Each profile gets its own schedule in step 6. If the user already has a second config file elsewhere, have them move it to `~/.config/cloudalbumsync/profiles/<name>.yaml`; installed with `--config`, it would replace the default schedule.
 4. **Manual path (only if the user prefers to edit YAML):**
    - Run `cas init && chmod 600 ~/.config/cloudalbumsync/config.yaml`, then have the user edit the file.
    - Confirm `spool.dir` and `state_dir` are separate APFS directories.
@@ -32,6 +32,7 @@ Walk the user through each gate in order without asking them to paste API keys o
    - Run `cas sync --dry-run` and review planned counts.
 6. **Schedule LaunchAgents & SwiftBar:**
    - Run `cas launchd install` (`LimitLoadToSessionType=Aqua`) if setup did not install them.
+   - For a second profile, run `cas --profile archive launchd install` as well. Its agents are separate, and its daily sync runs at a fixed time between 02:30 and 05:59. Check all of them with `cas launchd status --all`.
    - A dry run in the terminal does not prove that scheduled runs have access. Have the user allow the Python binary that setup or `cas doctor` names under Full Disk Access, and allow it to control Photos under Automation.
    - Optionally symlink `swiftbar.15m.sh` from the installed package templates into the SwiftBar plugins folder, if setup did not link it.
 7. **Clear a TCC drift warning after an upgrade:**

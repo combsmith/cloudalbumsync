@@ -363,26 +363,6 @@ def test_setup_refuses_a_named_profile(
     assert _tree(home) == []
 
 
-@pytest.mark.parametrize("action", ["render", "install", "uninstall", "status"])
-def test_launchd_refuses_a_named_profile(
-    action: str, home: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _profile("archive")
-    before = _tree(home)
-    for selector in _selectors():
-        with (
-            patch("cloudalbumsync.cli.render_launchd_plists") as render,
-            patch("cloudalbumsync.cli.install_and_record_identity") as install,
-            patch("cloudalbumsync.cli.uninstall_launchd_agents") as uninstall,
-            patch("cloudalbumsync.cli.launchd_status") as status,
-        ):
-            assert main([*selector, "launchd", action]) == 1
-        for mock in (render, install, uninstall, status):
-            mock.assert_not_called()
-        assert "not supported for named profiles" in capsys.readouterr().err
-    assert _tree(home) == before
-
-
 # --------------------------------------------------------------------------- default (AC 8), AC 9
 
 
@@ -633,8 +613,7 @@ def test_writing_commands_stop_before_any_work(
     _isolated(None, home, **{"spool.dir": str(home / "shared")})
     _isolated("archive", home, **{"state_dir": str(home / "shared" / "state")})
     before = _tree(home)
-    selectors = [[]] if command[0] == "launchd" else [[], *_selectors()]
-    for selector in selectors:
+    for selector in [[], *_selectors()]:
         with (
             patch("cloudalbumsync.cli.evaluate_run_gate") as gate,
             patch("cloudalbumsync.cli.SyncStateStore") as store,

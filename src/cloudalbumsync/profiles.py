@@ -120,7 +120,8 @@ def config_label(profile: str | None, config_path: Path | None) -> str:
     return CUSTOM_CONFIG_LABEL
 
 
-def _is_valid_name(name: str) -> bool:
+def is_valid_profile_name(name: str) -> bool:
+    """True if `--profile` accepts `name`."""
     return name != RESERVED_PROFILE_NAME and _PROFILE_NAME_RE.fullmatch(name) is not None
 
 
@@ -135,7 +136,9 @@ def list_profiles() -> tuple[ProfileEntry, ...]:
             files = [Path(entry) for entry in pinned.listdir()]
     except FileNotFoundError:
         return (default,)
-    names = sorted(f.stem for f in files if f.suffix == PROFILE_SUFFIX and _is_valid_name(f.stem))
+    names = sorted(
+        f.stem for f in files if f.suffix == PROFILE_SUFFIX and is_valid_profile_name(f.stem)
+    )
     return (default, *(ProfileEntry(name, profile_config_path(name)) for name in names))
 
 

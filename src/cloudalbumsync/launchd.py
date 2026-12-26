@@ -1,22 +1,72 @@
-"""launchd plist renderer and lifecycle manager (Aqua session, explicit absolute paths)."""
+"""launchd plist renderer and lifecycle manager (Aqua session, explicit absolute paths).
+
+The default config and each named profile have their own pair of agents, told apart by label.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import plistlib
+import re
 import stat
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from time import sleep
 from typing import Any
+from xml.parsers.expat import ExpatError
 
 from ._safe_io import PinnedDir, resolve_trusted_binary
 from .exceptions import UnsafePathError
+from .profiles import is_valid_profile_name
 from .tcc_identity import check_identity, record_baseline, regrant_lines
 
-SYNC_LABEL = "com.combsmith.cloudalbumsync.sync"
-FLUSH_LABEL = "com.combsmith.cloudalbumsync.flush"
+LABEL_PREFIX = "com.combsmith.cloudalbumsync"
+# Labels of the default config, unchanged since v0.1.0 so that existing installs keep working.
+SYNC_LABEL = f"{LABEL_PREFIX}.sync"
+FLUSH_LABEL = f"{LABEL_PREFIX}.flush"
 LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
+# Profile names contain no dots, so the default labels can never look like a profile's.
+_PLIST_NAME_RE = re.compile(
+    rf"(?P<label>{re.escape(LABEL_PREFIX)}\.(?:(?P<profile>[^.]+)\.)?(?:sync|flush))\.plist"
+)
+_MAX_PLIST_BYTES = 1_000_000
+# What `plistlib` and a safe open can raise for a damaged, foreign or unreadable file.
+_PLIST_READ_ERRORS = (
+    OSError,
+    UnsafePathError,
+    ExpatError,
+    ValueError,
+    TypeError,
+    LookupError,
+    AttributeError,
+    OverflowError,
+    RecursionError,
+)
+_FIRST_SYNC_MINUTE = 2 * 60 + 30  # 02:30, after the default config's 02:15
+_SYNC_WINDOW_MINUTES = 210  # so the last possible start is 05:59
+_BOOTOUT_POLLS = 20
+_BOOTOUT_POLL_SECONDS = 0.5
+
+
+def agent_labels(profile: str | None = None) -> tuple[str, str]:
+    """Return the sync and flush labels of a named profile, or of the default config."""
+    if profile is None:
+        return SYNC_LABEL, FLUSH_LABEL
+    return f"{LABEL_PREFIX}.{profile}.sync", f"{LABEL_PREFIX}.{profile}.flush"
+
+
+def daily_sync_time(profile: str) -> dict[str, int]:
+    """Return a named profile's daily start, from 02:30 to 05:59, computed from its name.
+
+    Two names can share a minute; their runs then take turns through the shared run slot.
+    """
+    digest = hashlib.sha256(profile.encode("utf-8")).digest()
+    offset = int.from_bytes(digest[:8], "big") % _SYNC_WINDOW_MINUTES
+    hour, minute = divmod(_FIRST_SYNC_MINUTE + offset, 60)
+    return {"Hour": hour, "Minute": minute}
 
 
 def _owner_only_writable(path: Path) -> bool:
@@ -100,33 +150,45 @@ def build_plist_dict(
 
 
 def render_launchd_plists(
-    state_dir: Path, *, cas_binary: str | None = None, config_path: Path | None = None
+    state_dir: Path,
+    *,
+    cas_binary: str | None = None,
+    config_path: Path | None = None,
+    profile: str | None = None,
 ) -> dict[str, bytes]:
-    """Render XML plists for daily sync and 30-minute reconnect flush agents."""
+    """Render XML plists for daily sync and 30-minute reconnect flush agents.
+
+    A named profile is started with `--profile`; `config_path` is used only without one.
+    """
     binary = cas_binary or _resolve_cas_binary()
     args_prefix = (
         [binary, "-m", "cloudalbumsync"]
         if binary == str(Path(sys.executable).resolve())
         else [binary]
     )
-    if config_path is not None:
+    if profile is not None:
+        args_prefix = [*args_prefix, "--profile", profile]
+    elif config_path is not None:
         args_prefix = [*args_prefix, "--config", str(config_path.resolve())]
+    sync_label, flush_label = agent_labels(profile)
     log_dir = state_dir.resolve() / "logs"
     sync_plist = build_plist_dict(
-        SYNC_LABEL,
+        sync_label,
         [*args_prefix, "sync"],
         log_dir=log_dir,
-        start_calendar_interval={"Hour": 2, "Minute": 15},
+        start_calendar_interval=(
+            {"Hour": 2, "Minute": 15} if profile is None else daily_sync_time(profile)
+        ),
     )
     flush_plist = build_plist_dict(
-        FLUSH_LABEL,
+        flush_label,
         [*args_prefix, "flush"],
         log_dir=log_dir,
         start_interval_seconds=1800,
     )
     return {
-        f"{SYNC_LABEL}.plist": plistlib.dumps(sync_plist, fmt=plistlib.FMT_XML),
-        f"{FLUSH_LABEL}.plist": plistlib.dumps(flush_plist, fmt=plistlib.FMT_XML),
+        f"{sync_label}.plist": plistlib.dumps(sync_plist, fmt=plistlib.FMT_XML),
+        f"{flush_label}.plist": plistlib.dumps(flush_plist, fmt=plistlib.FMT_XML),
     }
 
 
@@ -136,38 +198,46 @@ def install_launchd_agents(
     agents_dir: Path | None = None,
     load: bool = True,
     config_path: Path | None = None,
+    profile: str | None = None,
+    on_problem: Callable[[str], None] | None = None,
 ) -> list[Path]:
-    """Write LaunchAgent plists atomically and optionally register them via `launchctl`."""
+    """Write LaunchAgent plists atomically and optionally register them via `launchctl`.
+
+    `on_problem` receives one message for each agent that could not be loaded.
+    """
     target_dir = (agents_dir or LAUNCH_AGENTS_DIR).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     (state_dir.resolve() / "logs").mkdir(parents=True, exist_ok=True)
-    rendered = render_launchd_plists(state_dir, config_path=config_path)
+    rendered = render_launchd_plists(state_dir, config_path=config_path, profile=profile)
     written: list[Path] = []
     with PinnedDir(target_dir, create=True, mode=0o755) as pinned:
         for name, data in rendered.items():
             written.append(pinned.write_atomic(name, data.decode("utf-8"), mode=0o644))
     if load and sys.platform == "darwin":
-        try:
-            launchctl = resolve_trusted_binary("launchctl")
-            for path in written:
-                subprocess.run([launchctl, "load", "-w", str(path)], check=False, timeout=15)
-        except UnsafePathError:
-            pass
+        for label, path in zip(agent_labels(profile), written, strict=True):
+            if not _load_agent(label, path) and on_problem is not None:
+                on_problem(
+                    f"Note: macOS did not load {label}. It is loaded at your next login, or "
+                    "when you repeat the install from a logged-in desktop session."
+                )
     return written
 
 
 def install_and_record_identity(
-    state_dir: Path, *, config_path: Path | None = None
+    state_dir: Path, *, config_path: Path | None = None, profile: str | None = None
 ) -> tuple[list[Path], list[str]]:
     """Install the LaunchAgents and save the interpreter identity as the new baseline.
 
     Returns the written plists and the lines to show the user: re-grant steps when the earlier
-    baseline had drifted, and a note when the identity could not be captured or saved. Neither
-    of those fails the install.
+    baseline had drifted, and a note when an agent could not be loaded or the identity could not
+    be captured or saved. None of those fails the install.
     """
-    written = install_launchd_agents(state_dir, config_path=config_path)
+    messages: list[str] = []
+    written = install_launchd_agents(
+        state_dir, config_path=config_path, profile=profile, on_problem=messages.append
+    )
     comparison = check_identity(state_dir)
-    messages = regrant_lines(comparison)
+    messages.extend(regrant_lines(comparison))
     if comparison.current is None:
         problem = comparison.reason
     else:
@@ -177,27 +247,77 @@ def install_and_record_identity(
     return written, messages
 
 
-def uninstall_launchd_agents(*, agents_dir: Path | None = None) -> list[str]:
-    """Unload and delete CloudAlbumSync LaunchAgent plists."""
+def uninstall_launchd_agents(
+    *, agents_dir: Path | None = None, profile: str | None = None
+) -> list[str]:
+    """Unload and delete the LaunchAgent plists of one profile, or of the default config."""
     target_dir = (agents_dir or LAUNCH_AGENTS_DIR).resolve()
-    removed: list[str] = []
     if not target_dir.exists():
-        return removed
+        return []
     with PinnedDir(target_dir) as pinned:
-        for label in (SYNC_LABEL, FLUSH_LABEL):
-            name = f"{label}.plist"
-            full = target_dir / name
-            try:
-                st = os.lstat(full)
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                continue  # never follow or unload via a symlinked/non-regular entry
-            if sys.platform == "darwin" and not _unload_agent(label, full):
-                continue  # still loaded: keep the plist so the agent stays manageable
-            pinned.unlink(name, missing_ok=True)
-            removed.append(name)
+        return _remove_agents(pinned, agent_labels(profile))
+
+
+def uninstall_all_launchd_agents(*, agents_dir: Path | None = None) -> list[str]:
+    """Unload and delete every plist CloudAlbumSync wrote, also for profiles that are gone."""
+    target_dir = (agents_dir or LAUNCH_AGENTS_DIR).resolve()
+    if not target_dir.exists():
+        return []
+    with PinnedDir(target_dir) as pinned:
+        return _remove_agents(pinned, tuple(_find_agents(pinned)))
+
+
+def _remove_agents(pinned: PinnedDir, labels: tuple[str, ...]) -> list[str]:
+    removed: list[str] = []
+    for label in labels:
+        name = f"{label}.plist"
+        st = pinned.lstat(name)
+        if st is None or not stat.S_ISREG(st.st_mode):
+            continue  # never follow or unload via a symlinked/non-regular entry
+        if sys.platform == "darwin" and not _unload_agent(label):
+            continue  # still loaded: keep the plist so the agent stays manageable
+        pinned.unlink(name, missing_ok=True)
+        removed.append(name)
     return removed
+
+
+def _find_agents(pinned: PinnedDir) -> dict[str, str | None]:
+    """Map the label of each plist CloudAlbumSync wrote to its profile (None: default config)."""
+    found: dict[str, str | None] = {}
+    for name in pinned.listdir():
+        match = _PLIST_NAME_RE.fullmatch(name)
+        if match is None:
+            continue
+        label, profile = match["label"], match["profile"]
+        if profile is not None and not is_valid_profile_name(profile):
+            continue
+        if _is_own_plist(pinned, name, label):
+            found[label] = profile
+    return found
+
+
+def _is_own_plist(pinned: PinnedDir, name: str, label: str) -> bool:
+    """True if a regular, readable plist has this label and starts CloudAlbumSync."""
+    try:
+        with pinned.open_bytes(name) as handle:
+            data = handle.read(_MAX_PLIST_BYTES + 1)
+        if len(data) > _MAX_PLIST_BYTES:
+            return False
+        plist = plistlib.loads(data)
+    except _PLIST_READ_ERRORS:
+        return False
+    return (
+        isinstance(plist, dict)
+        and plist.get("Label") == label
+        and _starts_cloudalbumsync(plist.get("ProgramArguments"))
+    )
+
+
+def _starts_cloudalbumsync(args: object) -> bool:
+    """Check only the text: an upgrade may have removed the program the plist points to."""
+    if not isinstance(args, list) or not args or not isinstance(args[0], str):
+        return False
+    return Path(args[0]).name == "cas" or args[1:3] == ["-m", "cloudalbumsync"]
 
 
 def _launchctl_ok(launchctl: str, *args: str) -> bool:
@@ -210,21 +330,56 @@ def _launchctl_ok(launchctl: str, *args: str) -> bool:
     return res.returncode == 0
 
 
-def _unload_agent(label: str, plist: Path) -> bool:
+def _gui_domain() -> str:
+    """Return the launchd domain of the user's desktop session, where `Aqua` agents live."""
+    return f"gui/{os.getuid()}"
+
+
+def _bootout(launchctl: str, label: str) -> bool:
+    """Unload an agent and wait until it is gone: `bootout` can return while it still stops."""
+    target = f"{_gui_domain()}/{label}"
+    _launchctl_ok(launchctl, "bootout", target)
+    for _ in range(_BOOTOUT_POLLS):
+        if not _launchctl_ok(launchctl, "print", target):
+            return True
+        sleep(_BOOTOUT_POLL_SECONDS)
+    return False
+
+
+def _load_agent(label: str, plist: Path) -> bool:
+    """Load a LaunchAgent, replacing a loaded one so that a changed plist takes effect."""
+    try:
+        launchctl = resolve_trusted_binary("launchctl")
+    except UnsafePathError:
+        return False
+    # Like the former `load -w`: clear a "disabled" mark, which would make bootstrap fail.
+    _launchctl_ok(launchctl, "enable", f"{_gui_domain()}/{label}")
+    if not _bootout(launchctl, label):
+        return False
+    return _launchctl_ok(launchctl, "bootstrap", _gui_domain(), str(plist))
+
+
+def _unload_agent(label: str) -> bool:
     """Unload a LaunchAgent; return True only when it is verifiably no longer loaded."""
     try:
         launchctl = resolve_trusted_binary("launchctl")
     except UnsafePathError:
         return False
-    if not _launchctl_ok(launchctl, "unload", str(plist)):
-        _launchctl_ok(launchctl, "remove", label)
-    return not _launchctl_ok(launchctl, "list", label)
+    return _bootout(launchctl, label)
 
 
-def launchd_status(*, agents_dir: Path | None = None) -> dict[str, bool]:
-    """Return install presence of sync and flush LaunchAgent plists."""
+def launchd_status(
+    *, agents_dir: Path | None = None, profile: str | None = None
+) -> dict[str, bool]:
+    """Return install presence of the sync and flush plists of one profile or the default."""
     target_dir = (agents_dir or LAUNCH_AGENTS_DIR).resolve()
-    return {
-        SYNC_LABEL: (target_dir / f"{SYNC_LABEL}.plist").is_file(),
-        FLUSH_LABEL: (target_dir / f"{FLUSH_LABEL}.plist").is_file(),
-    }
+    return {label: (target_dir / f"{label}.plist").is_file() for label in agent_labels(profile)}
+
+
+def installed_agent_profiles(*, agents_dir: Path | None = None) -> set[str | None]:
+    """Return the profiles that have a CloudAlbumSync plist (None: the default config)."""
+    target_dir = (agents_dir or LAUNCH_AGENTS_DIR).resolve()
+    if not target_dir.exists():
+        return set()
+    with PinnedDir(target_dir) as pinned:
+        return set(_find_agents(pinned).values())
