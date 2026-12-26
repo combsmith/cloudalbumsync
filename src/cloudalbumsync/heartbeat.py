@@ -20,6 +20,9 @@ import httpx
 
 from . import __version__
 from .exceptions import (
+    ArchiveManifestError,
+    ArchiveManifestFormatError,
+    ArchiveManifestVersionError,
     CanaryFailedError,
     ConfigError,
     CredentialError,
@@ -72,6 +75,9 @@ FAILURES: Mapping[type[BaseException], Failure] = MappingProxyType(
         ImmichApiError: Failure("bridge", "immich_api_failed"),
         MetadataBridgeError: Failure("bridge", "photos_writeback_failed"),
         CredentialError: Failure("bridge", "credentials_unavailable"),
+        ArchiveManifestVersionError: Failure("transfer", "manifest_version_unsupported"),
+        ArchiveManifestFormatError: Failure("transfer", "manifest_format_invalid"),
+        ArchiveManifestError: Failure("transfer", "manifest_failed"),
     }
 )
 
