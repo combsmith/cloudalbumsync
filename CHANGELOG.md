@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Bridge runs between full sweeps now ask Immich only for assets updated since the last successful run, plus the members of changed albums, instead of scanning the whole library. A run is a full sweep when the Immich version cannot be read. The first run after upgrading, and the run after changing `conflict_policy` or `nested_album_folders`, is also a full sweep. Photos already in an album that is renamed in Immich get the new name at the next full sweep. Album searches now use `immich.page_size` too (#18).
 - In `immich_api` mode, bridge runs between full sweeps request only the Immich albums that changed and never remove photos from albums. A removal made in Immich now reaches Photos at the next full sweep, by default up to about a day later (#17).
 - Metadata write-back finds each photo by id (`<uuid>/L0/001`) and scans the library only when that id does not exist, looks up each album once per batch, and returns `elapsed_ms` per operation (#62).
 - Full Immich scans now ask the server only for assets under `immich.external_root` (except when it is `/` or contains non-ASCII characters or a backslash), follow the server's next-page token, and use the structured `filter` + `cursor` search body on Immich 3.2.0 and later. Planned operations are unchanged (#16).
