@@ -191,7 +191,7 @@ def _check_keywords(
     for keyword in sorted(_nfc_set(photo.keywords)):
         if keyword in found:
             tally.recovered += 1
-            if keyword not in from_sidecar and tally.manifest_only is not None:
+            if keyword not in from_sidecar and tally.manifest_only is not None and not unread:
                 tally.manifest_only += 1
         elif unread:
             tally.not_verified += 1

@@ -83,9 +83,10 @@ def compare(
     sidecars: Mapping[str, Collection[str]] | None = None,
 ) -> RestoreReport:
     """Compare with every file present and every sidecar read as empty, unless told otherwise."""
+    from pathlib import PurePosixPath
     listed = {rel for asset in assets for rel in asset.relpaths}
     present = listed - set(missing) - set(unanswered)
-    read = {rel: () for rel in present if rel.endswith(".xmp")} if sidecars is None else sidecars
+    read = {rel: () for rel in present if PurePosixPath(rel).suffix.lower() == ".xmp"} if sidecars is None else sidecars
     return compare_archive(
         ArchiveManifest(LIBRARY, 0.0, tuple(assets)),
         FileCheck(present=frozenset(present), missing=frozenset(missing)),
