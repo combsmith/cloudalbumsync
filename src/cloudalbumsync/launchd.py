@@ -18,6 +18,7 @@ from time import sleep
 from typing import Any
 from xml.parsers.expat import ExpatError
 
+from . import config as _config_mod
 from ._safe_io import PinnedDir, resolve_trusted_binary
 from .exceptions import UnsafePathError
 from .profiles import is_valid_profile_name
@@ -383,6 +384,14 @@ def _agent_config(plist: Path) -> str | None:
     return None
 
 
+def _default_agent_matches(config_path: Path | None) -> bool:
+    """Tell whether the installed default flush agent runs the wanted config (None: the default)."""
+    installed = _agent_config(LAUNCH_AGENTS_DIR / f"{FLUSH_LABEL}.plist")
+    if config_path is not None:
+        return installed is not None and Path(installed) == config_path.resolve()
+    return installed is None or Path(installed) == _config_mod.DEFAULT_CONFIG_PATH.resolve()
+
+
 def start_flush_agent(config_path: Path | None = None, profile: str | None = None) -> bool:
     """Ask launchd to start the flush LaunchAgent; False when it is not loaded.
 
@@ -395,10 +404,8 @@ def start_flush_agent(config_path: Path | None = None, profile: str | None = Non
     if sys.platform != "darwin":
         return False
     # A profile has its own agent, named for it, so only the default agent needs this check.
-    if config_path is not None and profile is None:
-        installed = _agent_config(LAUNCH_AGENTS_DIR / f"{FLUSH_LABEL}.plist")
-        if installed is None or Path(installed) != config_path.resolve():
-            return False
+    if profile is None and not _default_agent_matches(config_path):
+        return False
     try:
         launchctl = resolve_trusted_binary("launchctl")
     except UnsafePathError:
