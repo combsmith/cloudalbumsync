@@ -3,6 +3,10 @@
 Neither file is written until every answer (and the API key) has been collected, the whole
 configuration validates, and the live NAS and Immich checks passed or the user chose to save
 anyway. The checks can add one confirmed NAS host key to `known_hosts` before that.
+
+After writing, setup runs the doctor report and a sync dry run (both passed in by `cli.py`, which
+imports this module). Only when both pass can it install the LaunchAgents or link the SwiftBar
+plugin. Nothing after the write removes the files.
 """
 
 from __future__ import annotations
@@ -10,6 +14,9 @@ from __future__ import annotations
 import getpass
 import os
 import re
+import shlex
+import sqlite3
+import subprocess
 import sys
 import urllib.parse
 import warnings
@@ -20,6 +27,7 @@ from typing import Any, TypeVar
 
 import yaml
 
+from . import swiftbar_link
 from ._safe_io import PinnedDir
 from .canary import detect_system_photo_library
 from .config import (
@@ -40,9 +48,20 @@ from .credentials import (
     validate_api_key_value,
     write_secrets_file,
 )
-from .exceptions import CloudAlbumSyncError, ConfigError, CredentialError
+from .exceptions import (
+    CanaryFailedError,
+    CloudAlbumSyncError,
+    ConfigError,
+    CredentialError,
+    ImmichApiError,
+    LockHeldError,
+    SystemLibraryMismatchError,
+    TCCPermissionError,
+    TransferError,
+)
+from .launchd import FLUSH_LABEL, SYNC_LABEL, install_and_record_identity
 from .models import AppConfig
-from .sanitizers import terminal_safe_text
+from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .setup_checks import (
     HostKeyMismatchError,
     SetupCheckError,
@@ -50,6 +69,7 @@ from .setup_checks import (
     check_nas,
     ssh_config_port,
 )
+from .tcc_identity import REGRANT_STEPS, check_identity
 
 _T = TypeVar("_T")
 
@@ -71,13 +91,22 @@ CANCELLED_DURING_CHECKS = (
     "Setup cancelled; no configuration or API key was written. "
     "A NAS host key that you confirmed stays in known_hosts."
 )
-ANSWER_CONTROL_KEYS = frozenset({"replace_existing", "immich_readonly_mount_confirmed"})
+CANCELLED_AFTER_WRITE = "Setup stopped. The configuration and API key files were kept."
+ANSWER_CONTROL_KEYS = frozenset(
+    {
+        "replace_existing",
+        "immich_readonly_mount_confirmed",
+        "install_launch_agents",
+        "swiftbar_plugin_dir",
+        "swiftbar_replace_existing",
+    }
+)
 _SECRET_LIKE_KEY_RE = re.compile(r"key|secret|token|passw|pwd|credential|auth", re.IGNORECASE)
 _DISPLAYABLE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 class SetupCancelledError(CloudAlbumSyncError):
-    """The user cancelled or declined; no configuration or secrets file was changed."""
+    """The user cancelled or declined; the message says which files were changed."""
 
 
 def _print(text: str) -> None:
@@ -128,6 +157,18 @@ class SetupPlan:
     api_key: str | None = field(default=None, repr=False)
     readonly_confirmed: bool = False
     environ: Mapping[str, str] | None = field(default=None, repr=False)
+    # Set only by an answers file; interactive setup asks after the dry run.
+    install_agents: bool = False
+    swiftbar_dir: Path | None = None
+    swiftbar_replace: bool = False
+
+
+@dataclass(frozen=True)
+class FinalChecks:
+    """The doctor report and the dry-run phase results, supplied by `cli.py`."""
+
+    doctor: Callable[[AppConfig], dict[str, Any]]
+    dry_run: Callable[[AppConfig], dict[str, dict[str, Any]]]
 
 
 # --------------------------------------------------------------------------- helpers
@@ -386,6 +427,28 @@ def _answer_bool(answers: Mapping[str, Any], key: str) -> bool:
     return value
 
 
+def _plugin_folder(text: str) -> Path | None:
+    """Return the existing folder named by an absolute or `~` path, else None."""
+    try:
+        path = Path(text).expanduser()
+        return path.resolve() if path.is_absolute() and path.is_dir() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _answer_plugin_folder(answers: Mapping[str, Any]) -> Path | None:
+    value = answers.get("swiftbar_plugin_dir")
+    if value is None:
+        return None
+    folder = _plugin_folder(value) if isinstance(value, str) else None
+    if folder is None:
+        raise ConfigError(
+            "swiftbar_plugin_dir in the answers file must be the absolute path of an "
+            "existing folder"
+        )
+    return folder
+
+
 def _api_key_from_environment(
     environ: Mapping[str, str], secrets_path: Path, *, replace: bool
 ) -> str | None:
@@ -418,6 +481,9 @@ def collect_from_answers(
     answers = _load_answers(answers_path)
     replace = _answer_bool(answers, "replace_existing")
     readonly = _answer_bool(answers, "immich_readonly_mount_confirmed")
+    install_agents = _answer_bool(answers, "install_launch_agents")
+    swiftbar_replace = _answer_bool(answers, "swiftbar_replace_existing")
+    swiftbar_dir = _answer_plugin_folder(answers)
     if os.path.lexists(config_path) and not replace:
         raise ConfigError(
             f"A configuration already exists at {config_path}. Set replace_existing: true "
@@ -433,7 +499,14 @@ def collect_from_answers(
     cfg = validate_settings(settings, config_path)
     if not readonly:
         io.output_fn(_readonly_warning(settings))
-    plan = SetupPlan(settings=settings, config_path=config_path, readonly_confirmed=readonly)
+    plan = SetupPlan(
+        settings=settings,
+        config_path=config_path,
+        readonly_confirmed=readonly,
+        install_agents=install_agents,
+        swiftbar_dir=swiftbar_dir,
+        swiftbar_replace=swiftbar_replace,
+    )
     if cfg.immich.mode == "immich_api":
         plan.api_key = _api_key_from_environment(environ, _secrets_path(cfg), replace=replace)
     return plan
@@ -548,14 +621,264 @@ def write_setup(plan: SetupPlan, io: SetupIO) -> AppConfig:
     return load_config(target)
 
 
+# --------------------------------------------------------------------------- final checks
+
+_RERUN_FIX = "Correct the problem, then run 'cas sync --dry-run' to test again."
+_DOCTOR_FIXES = {
+    "osxphotos_version": (
+        "Run 'pipx install osxphotos', or 'pipx upgrade osxphotos' if it is already installed."
+    ),
+    "photos_sqlite": (
+        "Check photos.library_path. If access was denied, open System Settings > Privacy & "
+        "Security > Full Disk Access, allow your terminal app, then reopen it."
+    ),
+}
+# The first matching class wins, so subclasses come before their base class.
+_DRY_RUN_FIXES: tuple[tuple[type[Exception], str], ...] = (
+    (
+        TCCPermissionError,
+        "Open System Settings > Privacy & Security, allow your terminal app under Full Disk "
+        "Access, and allow it to control Photos under Automation.",
+    ),
+    (
+        SystemLibraryMismatchError,
+        "Set photos.library_path to the System Photo Library, or set photos.writeback_enabled "
+        "to false.",
+    ),
+    (CanaryFailedError, "Run 'cas doctor --redact' and correct each ERROR."),
+    (TransferError, "Check the NAS settings, the SSH key login and the remote folder."),
+    (ImmichApiError, "Check that Immich is running, and check immich.url and the API key."),
+    (CredentialError, f"Store {ENV_API_KEY} in the secrets file (mode 0600)."),
+    (LockHeldError, "Wait for the other CloudAlbumSync run to finish."),
+)
+_EXPORT_FIXES = {
+    "paused_disk_guard": "Free some disk space, or change spool.free_min_gb or spool.max_gb.",
+    "paused_offline": "Check the internet connection; iCloud could not be reached.",
+    "capped_runtime": "Raise spool.max_runtime_seconds; the library needs more time.",
+    "exhausted_attempts": "Run 'cas problems list' to see the photos that stalled.",
+}
+
+
+def _safe(value: object) -> str:
+    return redact_sensitive_text(terminal_safe_text(value))
+
+
+def _doctor_warning(name: str, value: Mapping[str, Any]) -> list[str]:
+    """Lines for a structured doctor check that needs attention, else nothing."""
+    if value.get("status") != "WARN" and not value.get("error"):
+        return []
+    text = value.get("summary") or value.get("reason") or value.get("error")
+    return [
+        f"  WARN {name}: {terminal_safe_text(text)}",
+        *(f"    - {terminal_safe_text(step)}" for step in value.get("steps", ())),
+    ]
+
+
+def _show_doctor(report: Mapping[str, Any], io: SetupIO) -> bool:
+    """Show each problem in the redacted report; only an `ERROR` check returns False."""
+    errors: list[str] = []
+    warnings_shown: list[str] = []
+    count = 0
+    for name, value in report["checks"].items():
+        if isinstance(value, str) and value.startswith("ERROR"):
+            detail = terminal_safe_text(value.removeprefix("ERROR").removeprefix(":").strip())
+            fix = _DOCTOR_FIXES.get(name, "Run 'cas doctor --redact' for the full report.")
+            errors += [f"  ERROR {name}: {detail}", f"    Fix: {fix}"]
+        elif isinstance(value, Mapping) and (lines := _doctor_warning(name, value)):
+            warnings_shown += lines
+            count += 1
+    for layer in report["layers"]:
+        if layer["status"] != "ok":
+            warnings_shown.append(
+                f"  WARN {layer['layer']}: {terminal_safe_text(layer['summary'])}"
+            )
+            count += 1
+    result = "FAILED" if errors else "ok"
+    io.output_fn(f"Doctor: {result}" + (f" with {count} warning(s)" if count else ""))
+    for line in (*errors, *warnings_shown):
+        io.output_fn(line)
+    return not errors
+
+
+def _doctor_failed(io: SetupIO, reason: object) -> bool:
+    io.output_fn(f"Doctor: FAILED: {_safe(reason)}")
+    io.output_fn("    Fix: Run 'cas doctor --redact' for the full report.")
+    return False
+
+
+def _dry_run_failed(io: SetupIO, reason: object, fix: str) -> bool:
+    io.output_fn(f"Dry run: FAILED: {_safe(reason)}")
+    io.output_fn(f"    Fix: {fix}")
+    return False
+
+
+def _run_dry_run(cfg: AppConfig, checks: FinalChecks, io: SetupIO) -> bool:
+    """Run the dry run and show a short result; an export that did not finish is a failure."""
+    io.output_fn("Starting a dry run. No photos are copied. A large library can take a while.")
+    if cfg.immich.mode != "disabled" and cfg.photos.writeback_enabled:
+        io.output_fn(
+            "macOS may ask whether your terminal app may control Photos. Choose Allow: metadata "
+            "write-back needs it."
+        )
+    try:
+        phases = checks.dry_run(cfg)
+    except (CloudAlbumSyncError, OSError, subprocess.SubprocessError, sqlite3.Error) as exc:
+        fix = next((text for kind, text in _DRY_RUN_FIXES if isinstance(exc, kind)), _RERUN_FIX)
+        return _dry_run_failed(io, exc, fix)
+    spool = phases.get("spool")
+    if not isinstance(spool, Mapping):
+        return _dry_run_failed(io, "the export check did not return a result", _RERUN_FIX)
+    status = str(spool.get("status", ""))
+    if status != "ok":
+        reason = f"the export check stopped ({status}): {spool.get('detail', '')}"
+        return _dry_run_failed(io, reason, _EXPORT_FIXES.get(status, _RERUN_FIX))
+    transfer, bridge = phases.get("transfer"), phases.get("bridge")
+    if not isinstance(transfer, Mapping) or not isinstance(bridge, Mapping):
+        return _dry_run_failed(io, "the dry run stopped before all phases finished", _RERUN_FIX)
+    io.output_fn(
+        f"Dry run: ok (export checked; {transfer['files_transferred']} file(s) waiting for the "
+        f"NAS; {bridge['ops_planned']} change(s) planned for Photos)"
+    )
+    for warning in bridge["warnings"]:
+        io.output_fn(f"  WARN: {_safe(warning)}")
+    return True
+
+
+# --------------------------------------------------------------------------- offers
+
+
+def _explain_scheduling(cfg: AppConfig, io: SetupIO) -> None:
+    current = check_identity(cfg.state_dir).current
+    binaries = current.binaries if current else (str(Path(sys.executable).resolve()),)
+    io.output_fn(
+        "The LaunchAgents sync every night and retry the NAS every 30 minutes. They replace any "
+        "CloudAlbumSync LaunchAgents that are already installed."
+    )
+    io.output_fn(
+        "This dry run used your terminal's permissions. It does not prove that the scheduled "
+        "runs have their own. They run with:"
+    )
+    for path in binaries:
+        io.output_fn(f"  {terminal_safe_text(path)}")
+    for step in REGRANT_STEPS:
+        io.output_fn(f"  - {step}")
+
+
+def _install_agents(cfg: AppConfig, io: SetupIO) -> bool:
+    try:
+        written, messages = install_and_record_identity(cfg.state_dir, config_path=cfg.config_path)
+    except (CloudAlbumSyncError, OSError, subprocess.SubprocessError) as exc:
+        io.output_fn(f"The LaunchAgents were not installed: {terminal_safe_text(exc)}")
+        io.output_fn("    Fix: correct the problem, then run 'cas launchd install'.")
+        return False
+    for line in (*(f"Installed {path}" for path in written), *messages):
+        io.output_fn(line)
+    io.output_fn(
+        "Setup did not check that macOS loaded them. To check, run "
+        f"'launchctl list {SYNC_LABEL}' and 'launchctl list {FLUSH_LABEL}'."
+    )
+    return True
+
+
+def _offer_agents(plan: SetupPlan, cfg: AppConfig, io: SetupIO, *, interactive: bool) -> bool:
+    if not interactive and not plan.install_agents:
+        return True
+    _explain_scheduling(cfg, io)
+    if interactive and not _ask_yes_no(io, "Install the LaunchAgents now?"):
+        io.output_fn("Not scheduled. Run 'cas launchd install' when you are ready.")
+        return True
+    return _install_agents(cfg, io)
+
+
+def _ask_plugin_folder(io: SetupIO) -> Path | None:
+    while True:
+        answer = io.input_fn("SwiftBar plugin folder (press Enter to skip): ").strip()
+        if not answer:
+            return None
+        folder = _plugin_folder(answer)
+        if folder is not None:
+            return folder
+        io.output_fn("  That is not an existing folder. Enter its full path.")
+
+
+def _may_replace(plan: SetupPlan, io: SetupIO, link: Path, *, interactive: bool) -> bool:
+    if interactive:
+        return _ask_yes_no(io, f"{terminal_safe_text(link)} already exists. Replace it?")
+    if not plan.swiftbar_replace:
+        io.output_fn(
+            f"{terminal_safe_text(link)} already exists and was not changed. Set "
+            "swiftbar_replace_existing: true in the answers file to replace it."
+        )
+    return plan.swiftbar_replace
+
+
+def _link_swiftbar(plan: SetupPlan, io: SetupIO, folder: Path, *, interactive: bool) -> bool:
+    """Link the plugin; False means the requested link was not made (a declined replace is fine)."""
+    link = folder / swiftbar_link.PLUGIN_NAME
+    try:
+        source = swiftbar_link.plugin_source()
+        if swiftbar_link.is_linked(source, folder):
+            io.output_fn(f"The SwiftBar plugin is already linked at {link}.")
+        else:
+            replace = os.path.lexists(link)
+            if replace and not _may_replace(plan, io, link, interactive=interactive):
+                return interactive
+            swiftbar_link.link_plugin(source, folder, replace=replace)
+            io.output_fn(f"Linked {link} to {source}.")
+    except (CloudAlbumSyncError, OSError) as exc:
+        io.output_fn(f"The SwiftBar plugin was not linked: {terminal_safe_text(exc)}")
+        return False
+    if not swiftbar_link.is_executable(source):
+        io.output_fn("  The plugin file is not executable, so SwiftBar may not run it. Run:")
+        io.output_fn(f"    chmod +x {shlex.quote(str(source))}")
+    return True
+
+
+def _offer_swiftbar(plan: SetupPlan, io: SetupIO, *, interactive: bool) -> bool:
+    folder = plan.swiftbar_dir
+    if interactive and _ask_yes_no(io, "Link the SwiftBar plugin into a folder you choose?"):
+        folder = _ask_plugin_folder(io)
+    return folder is None or _link_swiftbar(plan, io, folder, interactive=interactive)
+
+
+def finish_setup(
+    plan: SetupPlan, cfg: AppConfig, io: SetupIO, checks: FinalChecks, *, interactive: bool
+) -> int:
+    """Test the written setup, then make the optional offers; returns the exit code."""
+    io.output_fn("Running the doctor checks...")
+    try:
+        healthy = _show_doctor(checks.doctor(cfg), io)
+    except (CloudAlbumSyncError, OSError, subprocess.SubprocessError, sqlite3.Error) as exc:
+        healthy = _doctor_failed(io, exc)
+    dry_run_ok = _run_dry_run(cfg, checks, io)
+    if not (healthy and dry_run_ok):
+        io.output_fn(
+            "Setup is not finished, but the files it wrote were kept. After the fixes, run "
+            "'cas doctor --redact' and 'cas sync --dry-run', then 'cas launchd install' to "
+            "schedule syncs."
+        )
+        return 1
+    scheduled = _offer_agents(plan, cfg, io, interactive=interactive)
+    linked = _offer_swiftbar(plan, io, interactive=interactive)
+    if not (scheduled and linked):
+        io.output_fn("The configuration works, but not every requested step was done.")
+        return 1
+    io.output_fn("Setup complete. Run 'cas sync' to start the first sync.")
+    return 0
+
+
 def run_setup(
     config_path: Path | None = None,
     *,
     answers_path: Path | None = None,
     io: SetupIO | None = None,
     environ: Mapping[str, str] | None = None,
+    checks: FinalChecks | None = None,
 ) -> int:
-    """Run `cas setup` (interactive or `--answers`); returns the process exit code."""
+    """Run `cas setup` (interactive or `--answers`); returns the process exit code.
+
+    Without `checks`, setup stops after it writes the files.
+    """
     io = io or SetupIO()
     env = os.environ if environ is None else environ
     target = _normalize_path(config_path or DEFAULT_CONFIG_PATH)
@@ -574,6 +897,12 @@ def run_setup(
         plan = collect_from_answers(target, answers_path, io, env)
         plan.environ = env
         run_live_checks(plan, io, interactive=False)
-    write_setup(plan, io)
-    io.output_fn("Setup complete. Next: run 'cas doctor' to check the connection.")
-    return 0
+    cfg = write_setup(plan, io)
+    if checks is None:
+        io.output_fn("Setup complete. Next: run 'cas doctor' to check the connection.")
+        return 0
+    interactive = answers_path is None
+    return _cancellable(
+        lambda: finish_setup(plan, cfg, io, checks, interactive=interactive),
+        message=CANCELLED_AFTER_WRITE,
+    )
