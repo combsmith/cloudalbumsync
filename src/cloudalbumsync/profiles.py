@@ -221,7 +221,7 @@ def check_isolation(config: AppConfig, load: Callable[[Path], AppConfig]) -> Iso
         return IsolationReport(applies=False)
     try:
         entries = list_profiles()
-    except (CloudAlbumSyncError, OSError):
+    except (CloudAlbumSyncError, OSError, RuntimeError):
         return IsolationReport(applies=True, unchecked=("the profiles folder",))
     others = [
         entry

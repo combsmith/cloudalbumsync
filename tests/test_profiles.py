@@ -622,6 +622,8 @@ def test_unreadable_profiles_folder_is_reported(home: Path) -> None:
     report = _check(None)
     assert report.conflicts == ()
     assert report.unchecked == ("the profiles folder",)
+    with patch("cloudalbumsync.profiles.list_profiles", side_effect=RuntimeError("symlink loop")):
+        assert _check(None).unchecked == ("the profiles folder",)
 
 
 @pytest.mark.parametrize("command", WRITING_COMMANDS)
