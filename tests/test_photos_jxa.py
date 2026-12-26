@@ -17,13 +17,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from cloudalbumsync.exceptions import MetadataBridgeError, TCCPermissionError
-from cloudalbumsync.ledger import MISSING_STATE_FILE, ProvenanceLedger
+from cloudalbumsync.ledger import ADD_INTENTS_FILE, MISSING_STATE_FILE, ProvenanceLedger
 from cloudalbumsync.models import (
     AppConfig,
     ImmichConfig,
     LedgerEntry,
     NasConfig,
     PhotosConfig,
+    PhotoSnapshotItem,
     SpoolConfig,
     WritebackOperation,
 )
@@ -272,6 +273,290 @@ def test_run_photokit_removals_timeout_retains_intents(tmp_path: Path) -> None:
     with pytest.raises(MetadataBridgeError, match="retained"):
         run_photokit_removals(ops, config=cfg, ledger=ledger, runner=runner, helper_path=helper)
     assert ledger._load_bridge_removals()[(U1, "Immich/Trips")]["status"] == "intent"
+
+
+# --- Intents for interrupted writes (#59) --------------------------------------------------------
+
+TRIPS = "Immich/Trips"
+FOOD = "Immich/Food"
+TWO_ALBUMS = WritebackOperation(uuid=U1, op_hash="h1", albums_to_add=(FOOD, TRIPS))
+NOTE = WritebackOperation(uuid=U2, op_hash="h2", keywords_to_add=("immich:note",))
+
+
+def _proc(stdout: str = "", returncode: int = 0, stderr: str = "") -> MagicMock:
+    return MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=[], returncode=returncode, stdout=stdout, stderr=stderr
+        )
+    )
+
+
+def _apply(
+    cfg: AppConfig, ops: list[WritebackOperation], runner: MagicMock, watermark: float = 1.0
+) -> tuple[int, int]:
+    with patch("cloudalbumsync.photos_jxa.resolve_trusted_binary", return_value="osascript"):
+        return apply_jxa_batches(
+            ops,
+            config=cfg,
+            ledger=ProvenanceLedger(cfg.state_dir),
+            watermark=watermark,
+            now_ts=10.0,
+            runner=runner,
+        )
+
+
+def _seen(uid: str, *albums: str) -> dict[str, PhotoSnapshotItem]:
+    return {
+        uid: PhotoSnapshotItem(
+            uuid=uid, original_filename="a.heic", date="2026-12-23", albums=albums
+        )
+    }
+
+
+def _intent_keys(cfg: AppConfig) -> set[tuple[str, str]]:
+    return set(ProvenanceLedger(cfg.state_dir).load_add_intents())
+
+
+def test_jxa_intents_are_on_disk_before_osascript_and_cleared_after(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    seen: list[dict[str, Any]] = []
+
+    def _runner(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        path = cfg.state_dir / ADD_INTENTS_FILE
+        assert path.stat().st_mode & 0o777 == 0o600
+        seen.extend(json.loads(path.read_text(encoding="utf-8")))
+        rows = [{"uuid": U1, "status": "ok"}, {"uuid": U2, "status": "missing"}]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+
+    assert _apply(cfg, [TWO_ALBUMS, NOTE], MagicMock(side_effect=_runner), 7.0) == (1, 1)
+    assert [(i["uuid"], i["op_hash"], i["watermark"]) for i in seen] == [
+        (U1, "h1", 7.0),
+        (U2, "h2", 7.0),
+    ]
+    assert seen[0]["albums_added"] == [FOOD, TRIPS]
+    assert seen[1]["keywords_added"] == ["immich:note"]
+    assert _intent_keys(cfg) == set()
+
+
+@pytest.mark.parametrize(
+    ("runner", "error", "match"),
+    [
+        (
+            MagicMock(side_effect=subprocess.TimeoutExpired(cmd="osascript", timeout=300)),
+            MetadataBridgeError,
+            "did not finish",
+        ),
+        (_proc(returncode=1, stderr="boom"), MetadataBridgeError, "exit=1"),
+        (_proc(returncode=-9), MetadataBridgeError, "exit=-9"),
+        (_proc("not json"), MetadataBridgeError, "Invalid JSON"),
+        (_proc(""), MetadataBridgeError, "Invalid JSON"),
+        (_proc("{}"), MetadataBridgeError, "Unexpected JSON"),
+        (_proc("[1]"), MetadataBridgeError, "Unexpected JSON"),
+        (MagicMock(side_effect=KeyboardInterrupt), KeyboardInterrupt, None),
+    ],
+    ids=["timeout", "exit-1", "signal", "bad-json", "empty", "object", "non-row", "killed"],
+)
+def test_jxa_intents_kept_when_outcome_is_unknown(
+    tmp_path: Path, runner: MagicMock, error: type[BaseException], match: str | None
+) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    with pytest.raises(error, match=match):
+        _apply(cfg, [TWO_ALBUMS], runner)
+    assert _intent_keys(cfg) == {(U1, "h1")}
+    ledger = ProvenanceLedger(cfg.state_dir)
+    assert ledger.read_entries() == []
+    # An intent alone is not provenance.
+    assert not ledger.can_remove_album(U1, TRIPS)
+
+
+@pytest.mark.parametrize(
+    ("runner", "error"),
+    [
+        (_proc(returncode=1, stderr="not authorized (-1743)"), TCCPermissionError),
+        (MagicMock(side_effect=FileNotFoundError("osascript")), MetadataBridgeError),
+    ],
+    ids=["automation-denied", "launch-failure"],
+)
+def test_jxa_intents_cleared_when_nothing_ran(
+    tmp_path: Path, runner: MagicMock, error: type[Exception]
+) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    with pytest.raises(error):
+        _apply(cfg, [TWO_ALBUMS], runner)
+    assert _intent_keys(cfg) == set()
+
+
+def test_jxa_timeout_keeps_earlier_batches_and_never_starts_later_ones(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())  # batch_size=2
+    ops = [
+        WritebackOperation(uuid=f"{n}" * 8 + U1[8:], op_hash=f"h{n}", favorite=True)
+        for n in range(1, 7)
+    ]
+    first = json.dumps([{"uuid": op.uuid, "status": "ok"} for op in ops[:2]])
+    runner = MagicMock(
+        side_effect=[
+            subprocess.CompletedProcess([], 0, first, ""),
+            subprocess.TimeoutExpired(cmd="osascript", timeout=300),
+        ]
+    )
+    with pytest.raises(MetadataBridgeError, match="did not finish"):
+        _apply(cfg, ops, runner)
+    assert runner.call_count == 2
+    assert [e.op_hash for e in ProvenanceLedger(cfg.state_dir).read_entries()] == ["h1", "h2"]
+    assert {op_hash for _, op_hash in _intent_keys(cfg)} == {"h3", "h4"}
+
+
+def test_jxa_operation_without_a_result_row_keeps_its_intent(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    # A stale `applied_state` value for the same operation is not a result of this batch.
+    ProvenanceLedger(cfg.state_dir).save_json_state("applied_state.json", {U2: "h2"})
+    out = json.dumps([{"uuid": U1, "status": "ok"}])
+    assert _apply(cfg, [TWO_ALBUMS, NOTE], _proc(out)) == (1, 0)
+    assert _intent_keys(cfg) == {(U2, "h2")}
+
+
+def test_jxa_partial_album_add_is_removable_after_next_snapshot(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    rows = [
+        {"uuid": U1, "status": "error", "error": "album B failed", "album_ids": {TRIPS: "ID-1"}},
+        {"uuid": U2, "status": "ok"},
+    ]
+    with pytest.raises(MetadataBridgeError, match="album B failed"):
+        _apply(cfg, [TWO_ALBUMS, NOTE], _proc(json.dumps(rows)))
+    assert _intent_keys(cfg) == {(U1, "h1")}
+
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ledger.reconcile_snapshot_confirmation(_seen(U1, TRIPS), watermark=2.0, now_ts=20.0)
+    assert ledger.can_remove_album(U1, TRIPS)
+    assert not ledger.can_remove_album(U1, FOOD)
+    # Nested albums can only be removed by their recorded id.
+    assert ledger.bridge_written_albums()[U1] == {TRIPS: "ID-1"}
+
+
+def test_jxa_kept_intent_blocks_resend_until_newer_snapshot(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    timeout = MagicMock(side_effect=subprocess.TimeoutExpired(cmd="osascript", timeout=300))
+    with pytest.raises(MetadataBridgeError):
+        _apply(cfg, [TWO_ALBUMS], timeout)
+
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ledger.reconcile_snapshot_confirmation(_seen(U1), watermark=1.0, now_ts=11.0)
+    blocked = _proc("[]")
+    assert _apply(cfg, [TWO_ALBUMS], blocked) == (0, 0)
+    blocked.assert_not_called()
+
+    ledger.reconcile_snapshot_confirmation(_seen(U1), watermark=2.0, now_ts=12.0)
+    out = json.dumps([{"uuid": U1, "status": "ok"}])
+    assert _apply(cfg, [TWO_ALBUMS], _proc(out), 2.0) == (1, 0)
+    assert _intent_keys(cfg) == set()
+
+
+def _removal_setup(root: Path) -> tuple[AppConfig, ProvenanceLedger, WritebackOperation]:
+    cfg = _cfg(root)
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ledger.append_entries(
+        [
+            LedgerEntry(
+                uuid=U1,
+                op_hash="h1",
+                status="confirmed_in_sqlite",
+                timestamp=1.0,
+                albums_added=(FOOD, TRIPS),
+            )
+        ]
+    )
+    ledger.reconcile_snapshot_confirmation(_seen(U1, FOOD, TRIPS), watermark=1.0, now_ts=1.0)
+    op = WritebackOperation(uuid=U1, op_hash="rem1", albums_to_remove=(FOOD, TRIPS))
+    return cfg, ledger, op
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        _proc(returncode=-11),
+        _proc(returncode=1),
+        _proc(returncode=133),
+        _proc(""),
+        _proc('{"removed_count": 1, "rem'),
+        _proc("[]"),
+        _proc("{}"),
+        _proc('{"removed_count": "x"}'),
+        _proc('{"removed_count": 1}'),
+        _proc('{"removed_count": 0, "skipped_count": 0, "removed": [], "failures": []}'),
+    ],
+    ids=[
+        "signal",
+        "exit-1",
+        "exit-133",
+        "empty",
+        "truncated",
+        "array",
+        "no-fields",
+        "bad-count",
+        "count-mismatch",
+        "unreported",
+    ],
+)
+def test_removal_helper_crash_keeps_intents_and_creates_no_tombstone(
+    tmp_path: Path, runner: MagicMock
+) -> None:
+    cfg, ledger, op = _removal_setup(tmp_path.resolve())
+    with pytest.raises(MetadataBridgeError):
+        run_photokit_removals(
+            [op], config=cfg, ledger=ledger, runner=runner, helper_path=tmp_path / "helper"
+        )
+    removals = ledger._load_bridge_removals()
+    assert {pair: meta["status"] for pair, meta in removals.items()} == {
+        (U1, FOOD): "intent",
+        (U1, TRIPS): "intent",
+    }
+    # The helper had already removed one album before it stopped.
+    added, _ = ledger.reconcile_snapshot_confirmation(_seen(U1, FOOD), watermark=2.0, now_ts=2.0)
+    assert added == 0
+    assert ledger.load_tombstones() == set()
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        _proc(returncode=2),
+        _proc(returncode=3),
+        _proc('{"removed_count": 0, "skipped_count": 2}'),
+        MagicMock(side_effect=PermissionError("helper")),
+    ],
+    ids=["bad-request", "no-permission", "all-skipped", "launch-failure"],
+)
+def test_removal_intents_cleared_when_nothing_changed(tmp_path: Path, runner: MagicMock) -> None:
+    cfg, ledger, op = _removal_setup(tmp_path.resolve())
+    with pytest.raises(MetadataBridgeError):
+        run_photokit_removals(
+            [op], config=cfg, ledger=ledger, runner=runner, helper_path=tmp_path / "helper"
+        )
+    assert ledger._load_bridge_removals() == {}
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        _proc(returncode=3),
+        _proc('{"removed_count": 0, "skipped_count": 2}'),
+        MagicMock(side_effect=PermissionError("helper")),
+    ],
+    ids=["no-permission", "all-skipped", "launch-failure"],
+)
+def test_harmless_failure_does_not_clear_intents_of_an_earlier_crash(
+    tmp_path: Path, second: MagicMock
+) -> None:
+    cfg, ledger, op = _removal_setup(tmp_path.resolve())
+    # Both runs use the same cached snapshot, so the second plans the same removals again.
+    for runner in (_proc(returncode=-11), second):
+        with pytest.raises(MetadataBridgeError):
+            run_photokit_removals(
+                [op], config=cfg, ledger=ledger, runner=runner, helper_path=tmp_path / "helper"
+            )
+    added, _ = ledger.reconcile_snapshot_confirmation(_seen(U1, FOOD), watermark=2.0, now_ts=2.0)
+    assert added == 0
+    assert ledger.load_tombstones() == set()
 
 
 class _StubAlbumInfo:

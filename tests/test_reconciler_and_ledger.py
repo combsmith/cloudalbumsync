@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
 from cloudalbumsync.immich import ExportDbPathIndex, ImmichClient
-from cloudalbumsync.ledger import ProvenanceLedger
+from cloudalbumsync.ledger import ADD_INTENTS_FILE, ProvenanceLedger
 from cloudalbumsync.models import LedgerEntry, PhotoSnapshotItem
 from cloudalbumsync.reconciler import reconcile_operations
 
@@ -331,3 +333,105 @@ def test_bridge_removal_marker_cleared_when_other_spelling_absent(tmp_path: Path
     assert added == 0
     assert ledger.load_tombstones() == set()
     assert ledger._load_bridge_removals() == {}
+
+
+# --- Kept add intents (#59) ----------------------------------------------------------------------
+
+
+def _intent(albums: tuple[str, ...], **kw: Any) -> LedgerEntry:
+    return LedgerEntry(
+        uuid=U1,
+        op_hash="h_int",
+        status="intent",
+        timestamp=1.0,
+        albums_added=albums,
+        watermark=1.0,
+        **kw,
+    )
+
+
+def test_kept_intent_records_only_the_visible_parts(tmp_path: Path) -> None:
+    nfc_name = unicodedata.normalize("NFC", "Immich/Caf\u00e9")
+    ledger = ProvenanceLedger(tmp_path / "state")
+    ledger.record_add_intents(
+        [
+            _intent(
+                (nfc_name, "Immich/Trips"),
+                album_ids={nfc_name: "ID-1"},
+                keywords_added=("immich:a", "immich:b"),
+                favorite=True,
+            )
+        ]
+    )
+    snap = {
+        U1: replace(_snap(U1, (unicodedata.normalize("NFD", nfc_name),)), keywords=("immich:b",))
+    }
+    # The snapshot the intent was planned from proves nothing.
+    assert ledger.reconcile_snapshot_confirmation(snap, watermark=1.0, now_ts=2.0) == (0, set())
+    assert ledger.read_entries() == []
+    assert set(ledger.load_add_intents()) == {(U1, "h_int")}
+
+    assert ledger.reconcile_snapshot_confirmation(snap, watermark=2.0, now_ts=3.0) == (0, set())
+    assert ledger.read_entries() == [
+        LedgerEntry(
+            uuid=U1,
+            op_hash="h_int",
+            status="confirmed_in_sqlite",
+            timestamp=3.0,
+            albums_added=(nfc_name,),
+            album_ids={nfc_name: "ID-1"},
+            keywords_added=("immich:b",),
+            favorite=None,
+            watermark=2.0,
+        )
+    ]
+    assert ledger.load_add_intents() == {}
+
+
+def test_kept_intent_records_a_visible_favorite(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(tmp_path / "state")
+    ledger.record_add_intents([_intent((), favorite=True)])
+    snap = {U1: replace(_snap(U1, ()), favorite=True)}
+    ledger.reconcile_snapshot_confirmation(snap, watermark=2.0, now_ts=2.0)
+    assert [(e.status, e.favorite) for e in ledger.read_entries()] == [
+        ("confirmed_in_sqlite", True)
+    ]
+
+
+@pytest.mark.parametrize("asset_present", [True, False])
+def test_invisible_intent_is_dropped_and_never_quarantined(
+    tmp_path: Path, asset_present: bool
+) -> None:
+    ledger = ProvenanceLedger(tmp_path / "state")
+    snap = {U1: _snap(U1, ())} if asset_present else {}
+    record = {"uuid": U1, "albums": ["Immich/Trips"]}
+    for watermark in (2.0, 3.0, 4.0, 5.0):
+        ledger.record_add_intents([replace(_intent(("Immich/Trips",)), watermark=watermark - 1)])
+        result = ledger.reconcile_snapshot_confirmation(snap, watermark=watermark, now_ts=2.0)
+        assert result == (0, set())
+        assert ledger.load_add_intents() == {}
+        assert ledger.read_entries() == []
+        # The rest can be planned again.
+        assert len(reconcile_operations([record], ledger=ledger, snapshot=snap)) == 1
+
+
+def test_intent_left_behind_by_a_recorded_success_is_dropped(tmp_path: Path) -> None:
+    # `cas` was killed after the ledger row was written but before the intent was cleared.
+    ledger = ProvenanceLedger(tmp_path / "state")
+    intent = _intent(("Immich/Food", "Immich/Trips"))
+    ledger.record_add_intents([intent])
+    ledger.append_entries([replace(intent, status="pending_sqlite_visibility")])
+    snap = {U1: _snap(U1, ("Immich/Trips",))}
+    ledger.reconcile_snapshot_confirmation(snap, watermark=2.0, now_ts=2.0)
+    assert ledger.load_add_intents() == {}
+    latest = ledger.read_entries()[-1]
+    assert (latest.status, latest.missed_cycles) == ("pending_sqlite_visibility", 1)
+    assert latest.albums_added == ("Immich/Food", "Immich/Trips")
+
+
+def test_state_without_intents_file_loads_and_stays_without_one(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(tmp_path / "state")
+    assert ledger.load_add_intents() == {}
+    ledger.clear_add_intents({(U1, "h_int")})
+    ledger.reconcile_snapshot_confirmation({U1: _snap(U1, ())}, watermark=2.0, now_ts=2.0)
+    assert not (tmp_path / "state" / ADD_INTENTS_FILE).exists()
