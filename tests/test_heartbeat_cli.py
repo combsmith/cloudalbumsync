@@ -1,4 +1,4 @@
-"""`cas sync` and `cas flush` ping the monitor, and a ping never changes the run (#139)."""
+"""`cas sync` and `cas flush` ping the monitor, and a ping never changes the run (#139, #141)."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from cloudalbumsync.models import (
     BridgeRunResult,
     HealthLayerStatus,
     HealthReport,
+    MonitoringProvider,
     SpoolRunResult,
     TransferRunResult,
 )
@@ -87,7 +88,8 @@ class Cas:
         assert old in text
         self.cfg_path.write_text(text.replace(old, new), encoding="utf-8")
 
-    def send(self, url: str, heartbeat: Heartbeat) -> PingResult:
+    def send(self, url: str, heartbeat: Heartbeat, *, provider: MonitoringProvider) -> PingResult:
+        assert provider == self.cfg.monitoring.provider
         if self.lock_is_ours:
             assert inspect_lock(self.cfg.state_dir)["held"] is (heartbeat.status == "start")
         self.pings.append((url, heartbeat))
@@ -492,6 +494,19 @@ def test_ping_outcome_never_changes_the_run(
     assert all(PROBLEMS[str(problem)].detail in line for line in warnings)
     assert TOKEN not in "".join(err)
     assert HOST not in "".join(err)
+
+
+@pytest.mark.parametrize("name", RUNS)
+@pytest.mark.parametrize("provider", ["uptime_kuma", "ntfy"])
+def test_skipped_ping_prints_nothing(
+    cas: Cas, capsys: pytest.CaptureFixture[str], name: str, provider: str
+) -> None:
+    cas.configure("provider: healthchecks", "provider: disabled")
+    expected = _observe(cas, capsys, name)
+    cas.configure("provider: disabled", f"provider: {provider}")
+    cas.answers = [PingResult("skipped")] * 2
+    assert _observe(cas, capsys, name) == expected
+    assert cas.pings
 
 
 @pytest.mark.parametrize(

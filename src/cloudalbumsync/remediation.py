@@ -74,8 +74,9 @@ HINTS: Mapping[str, str] = MappingProxyType(
             "mode 0600 and that the URL is one http or https line without spaces."
         ),
         "heartbeat.rejected": (
-            "The monitoring service refused the last ping. Copy the ping URL of the check again, "
-            "store it, and check that the check still exists. The next run updates this result."
+            "The monitoring service refused the last ping. Copy the ping URL again, store it, "
+            "and make sure that its check, monitor or topic still exists and is active. The next "
+            "run updates this result."
         ),
     }
 )

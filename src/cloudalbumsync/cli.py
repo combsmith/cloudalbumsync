@@ -1180,8 +1180,8 @@ class _RunHeartbeats:
         self._save(self._command, HeartbeatRecord.create(result, heartbeat, now_ts=time.time()))
 
     def _ping(self, url: str, heartbeat: Heartbeat) -> PingResult:
-        result = send_heartbeat(url, heartbeat)
-        if result.outcome != "sent":
+        result = send_heartbeat(url, heartbeat, provider=self._cfg.monitoring.provider)
+        if result.outcome not in ("sent", "skipped"):
             print(
                 f"WARN: heartbeat '{heartbeat.status}' was not sent: {result.detail}",
                 file=sys.stderr,
