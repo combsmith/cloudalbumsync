@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from .models import HealthLayerStatus, HealthReport, LedgerEntry, ProblemAssetRecord
 
 SANDBOX_PROBLEMS: tuple[dict[str, object], ...] = (
@@ -45,6 +47,45 @@ SANDBOX_LEDGER: tuple[dict[str, object], ...] = (
 SANDBOX_PROFILE_STATES: tuple[dict[str, str], ...] = (
     {"name": "default", "overall": "ok"},
     {"name": "archive", "overall": "ok"},
+)
+
+
+def _stack_record(photo: int, suffix: str, **fields: Any) -> dict[str, Any]:
+    """Return one synthetic bridge record of the photo with number `photo`."""
+    return {
+        "uuid": f"00000000-0000-4000-8000-{photo:012d}",
+        "asset_id": f"asset-{photo}{suffix}",
+        "originalPath": f"/ext/2026/IMG_{photo:04d}{suffix}",
+        "updatedAt": "2026-12-23T00:00:00.000Z",
+        "favorite": False,
+        "isEdited": False,
+        "visibility": "timeline",
+        "ownerId": "owner-1",
+    } | fields
+
+
+# One photo of each stack kind, then one for each reason to skip a photo.
+SANDBOX_STACK_RECORDS: tuple[dict[str, Any], ...] = (
+    _stack_record(201, ".heic"),
+    _stack_record(201, "_edited.jpeg"),
+    _stack_record(202, ".jpeg"),
+    _stack_record(202, ".dng"),
+    _stack_record(203, ".jpeg"),
+    _stack_record(203, ".dng"),
+    _stack_record(203, "_edited.jpeg"),
+    _stack_record(204, ".heic"),
+    _stack_record(204, ".jpeg"),
+    _stack_record(205, ".heic"),  # already stacked
+    _stack_record(205, "_edited.jpeg"),
+    _stack_record(206, ".heic"),
+    _stack_record(206, "_edited.jpeg", ownerId="owner-2"),
+    _stack_record(207, ".heic"),
+    _stack_record(207, "_edited.jpeg", favorite=True),
+)
+SANDBOX_UNSTACKED_IDS: frozenset[str] = frozenset(
+    rec["asset_id"]
+    for rec in SANDBOX_STACK_RECORDS
+    if rec["asset_id"] not in ("asset-205.heic", "asset-205_edited.jpeg")
 )
 
 

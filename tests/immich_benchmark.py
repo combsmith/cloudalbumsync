@@ -120,6 +120,7 @@ class SyntheticImmichServer:
     Without `version` the version request is answered 404. From 3.2.0 on, searches also accept
     the structured `filter` + `cursor` body, which may not be combined with flat fields.
     `edited` gives assets, by timeline index, a newer `updatedAt` than the library has.
+    `stacked` holds the timeline indexes that a search with `withStacked: false` leaves out.
     """
 
     spec: LibrarySpec
@@ -127,6 +128,7 @@ class SyntheticImmichServer:
     version: tuple[int, int, int] | None = None
     requests: Counter[str] = field(default_factory=Counter)
     edited: dict[int, str] = field(default_factory=dict)
+    stacked: set[int] = field(default_factory=set)
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -180,14 +182,23 @@ class SyntheticImmichServer:
         page, size = body.get("page", 1), body.get("size", 250)
         # An ignored filter would make a later request pattern look valid when it is not.
         if (
-            body.keys() - {"page", "size", "albumIds", "originalPath", "updatedAfter"}
+            body.keys()
+            - {"page", "size", "albumIds", "originalPath", "updatedAfter", "withStacked"}
+            or body.get("withStacked", False) is not False
             or page < 1
             or not 1 <= size <= MAX_SEARCH_SIZE
         ):
             return httpx.Response(400)
         first = (page - 1) * size
         since = body.get("updatedAfter")
-        found = self._select(body.get("albumIds"), body.get("originalPath"), since, first, size)
+        found = self._select(
+            body.get("albumIds"),
+            body.get("originalPath"),
+            since,
+            first,
+            size,
+            unstacked_only="withStacked" in body,
+        )
         if found is None:
             return httpx.Response(400)
         indexes, more = found
@@ -198,7 +209,8 @@ class SyntheticImmichServer:
         if (
             self.version is None
             or self.version < (3, 2, 0)
-            or body.keys() - {"filter", "cursor", "size"}
+            or body.keys() - {"filter", "cursor", "size", "withStacked"}
+            or body.get("withStacked", False) is not False
             or not 1 <= size <= MAX_SEARCH_SIZE
             or not isinstance(tree, dict)
             or tree.keys() - {"originalPath", "albumIds", "trashedAt", "updatedAt"}
@@ -210,7 +222,14 @@ class SyntheticImmichServer:
         first = int(cursor.removeprefix("at-"))
         path = tree.get("originalPath", {}).get("startsWith")
         since = tree.get("updatedAt", {}).get("gte")
-        found = self._select(tree.get("albumIds", {}).get("any"), path, since, first, size)
+        found = self._select(
+            tree.get("albumIds", {}).get("any"),
+            path,
+            since,
+            first,
+            size,
+            unstacked_only="withStacked" in body,
+        )
         if found is None:
             return httpx.Response(400)
         indexes, more = found
@@ -223,8 +242,12 @@ class SyntheticImmichServer:
         since: str | None,
         first: int,
         size: int,
+        *,
+        unstacked_only: bool = False,
     ) -> tuple[list[int], bool] | None:
         """Return one page of timeline indexes and whether more follow, or None if unmodelled."""
+        if unstacked_only and (album_ids or path is None):
+            return None
         if album_ids:
             number = self._album_number(album_ids[0])
             if number is None or len(album_ids) != 1 or path is not None or since is not None:
@@ -249,6 +272,8 @@ class SyntheticImmichServer:
             # Inclusive like Immich; both sides are UTC with milliseconds, so text order is time.
             unedited = self.spec.asset(0)["updatedAt"]  # the same for the whole library
             matches = [i for i in matches if self.edited.get(i, unedited) >= since]
+        if unstacked_only and self.stacked:
+            matches = [i for i in matches if i not in self.stacked]
         return matches[first : first + size], first + size < len(matches)
 
     def _page(
