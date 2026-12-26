@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
-from .models import HealthLayerStatus, HealthReport, LedgerEntry, ProblemAssetRecord
+from .album_paths import AlbumPath
+from .archive_manifest import ArchiveManifest, AssetMetadata, ManifestAsset
+from .models import (
+    HealthLayerStatus,
+    HealthReport,
+    LedgerEntry,
+    PhotoSnapshotItem,
+    ProblemAssetRecord,
+)
+from .restore_check import FileCheck, RestoreReport, compare_archive
 
 SANDBOX_PROBLEMS: tuple[dict[str, object], ...] = (
     ProblemAssetRecord(
@@ -48,6 +58,114 @@ SANDBOX_PROFILE_STATES: tuple[dict[str, str], ...] = (
     {"name": "default", "overall": "ok"},
     {"name": "archive", "overall": "ok"},
 )
+
+_RESTORE_UUIDS = tuple(f"00000000-0000-4000-8000-{number:012d}" for number in range(201, 207))
+_ALPS = AlbumPath(("Immich", "Travel"), "2026-Alps")
+_PETS = AlbumPath((), "Pets")
+
+
+def _archived(
+    index: int, *relpaths: str, metadata: AssetMetadata | None, in_library: bool = True
+) -> ManifestAsset:
+    return ManifestAsset(
+        uuid=_RESTORE_UUIDS[index],
+        relpaths=relpaths,
+        apple_mod_ts=1_700_000_000.0,
+        metadata_sig="0123456789abcdef0123456789abcdef",
+        metadata=metadata,
+        in_library=in_library,
+    )
+
+
+SANDBOX_MANIFEST = ArchiveManifest(
+    library_uuid="00000000-0000-4000-8000-000000000200",
+    generated_at=1_700_000_000.0,
+    assets=(
+        _archived(  # complete
+            0,
+            "2026/12/20/IMG_0001_00000000.HEIC",
+            "2026/12/20/IMG_0001_00000000.HEIC.xmp",
+            metadata=AssetMetadata((_ALPS,), ("mountain", "snow"), True),
+        ),
+        _archived(  # video file missing, album in another folder
+            1,
+            "2026/12/20/IMG_0002_00000000.HEIC",
+            "2026/12/20/IMG_0002_00000000.HEIC.xmp",
+            "2026/12/20/IMG_0002_00000000.MOV",
+            metadata=AssetMetadata((AlbumPath((), "2026-Alps"),), ("snow",), False),
+        ),
+        _archived(  # albums, keywords and favorite unknown, but the sidecar was read
+            2,
+            "2026/12/21/IMG_0003_00000000.JPG",
+            "2026/12/21/IMG_0003_00000000.JPG.xmp",
+            metadata=None,
+        ),
+        _archived(  # the NAS gave no answer about the sidecar
+            3,
+            "2026/12/21/IMG_0004_00000000.JPG",
+            "2026/12/21/IMG_0004_00000000.JPG.xmp",
+            metadata=AssetMetadata((_PETS,), ("dog",), False),
+        ),
+        _archived(  # no longer in the library
+            4,
+            "2026/12/22/IMG_0005_00000000.JPG",
+            metadata=AssetMetadata((_PETS,), (), True),
+            in_library=False,
+        ),
+    ),
+)
+
+_SANDBOX_FILES = FileCheck(
+    present=frozenset(
+        {
+            "2026/12/20/IMG_0001_00000000.HEIC",
+            "2026/12/20/IMG_0001_00000000.HEIC.xmp",
+            "2026/12/20/IMG_0002_00000000.HEIC",
+            "2026/12/20/IMG_0002_00000000.HEIC.xmp",
+            "2026/12/21/IMG_0003_00000000.JPG",
+            "2026/12/21/IMG_0003_00000000.JPG.xmp",
+            "2026/12/21/IMG_0004_00000000.JPG",
+            "2026/12/22/IMG_0005_00000000.JPG",
+        }
+    ),
+    missing=frozenset({"2026/12/20/IMG_0002_00000000.MOV"}),
+)
+
+_SANDBOX_SIDECARS: dict[str, tuple[str, ...]] = {
+    "2026/12/20/IMG_0001_00000000.HEIC.xmp": ("mountain", "snow"),
+    "2026/12/20/IMG_0002_00000000.HEIC.xmp": ("snow",),
+    "2026/12/21/IMG_0003_00000000.JPG.xmp": ("dog",),
+}
+
+
+def _live(
+    index: int, filename: str, *albums: AlbumPath, keywords: tuple[str, ...], favorite: bool
+) -> PhotoSnapshotItem:
+    return PhotoSnapshotItem(
+        uuid=_RESTORE_UUIDS[index],
+        original_filename=filename,
+        date="2026-12-20T12:00:00+00:00",
+        albums=tuple(album.title for album in albums),
+        keywords=keywords,
+        favorite=favorite,
+        album_paths=tuple((*album.folders, album.title) for album in albums),
+    )
+
+
+_SANDBOX_PHOTOS = (
+    _live(0, "IMG_0001.HEIC", _ALPS, keywords=("mountain", "snow"), favorite=True),
+    _live(1, "IMG_0002.HEIC", _ALPS, keywords=("snow",), favorite=False),
+    _live(2, "IMG_0003.JPG", _PETS, keywords=("beach", "dog"), favorite=True),
+    _live(3, "IMG_0004.JPG", _PETS, keywords=("dog", "garden"), favorite=False),
+    _live(5, "IMG_0006.JPG", _PETS, keywords=("dog",), favorite=False),  # not archived yet
+)
+
+
+def sandbox_restore_report() -> RestoreReport:
+    """Compare the made-up archive with the made-up library; the result is always the same."""
+    live = {photo.uuid: photo for photo in _SANDBOX_PHOTOS}
+    report = compare_archive(SANDBOX_MANIFEST, _SANDBOX_FILES, _SANDBOX_SIDECARS, live)
+    return replace(report, sandbox=True)
 
 
 def _stack_record(photo: int, suffix: str, **fields: Any) -> dict[str, Any]:

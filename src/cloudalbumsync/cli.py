@@ -91,6 +91,7 @@ from .profiles import (
 )
 from .reconciler import reconcile_operations
 from .remote_probe import load_saved_probe, probe_remote, save_probe
+from .restore_check import render_report
 from .run_gate import (
     AUTOMATIC_HOLD_STATUSES,
     EXPORT_HOLD_FILE,
@@ -100,7 +101,7 @@ from .run_gate import (
     evaluate_run_gate,
     save_export_hold,
 )
-from .sandbox import SANDBOX_STACK_RECORDS, SANDBOX_UNSTACKED_IDS
+from .sandbox import SANDBOX_STACK_RECORDS, SANDBOX_UNSTACKED_IDS, sandbox_restore_report
 from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .schema_fingerprint import render_schema_fingerprint
 from .setup_wizard import FinalChecks, run_setup
@@ -235,6 +236,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print only the Photos database layout, without personal data, and run no checks.",
     )
+
+    restore_p = sub.add_parser(
+        "restore", help="Show what the archive could restore (sandbox data only in this version)."
+    )
+    restore_p.add_argument(
+        "--verify", action="store_true", required=True, help="Compare only; nothing is restored."
+    )
+    restore_p.add_argument("--sandbox", action="store_true", help="Use made-up data.")
+    restore_p.add_argument("--json", action="store_true", help="List every missing item as JSON.")
 
     ld = sub.add_parser(
         "launchd", help="Render, install, uninstall, or inspect LaunchAgents, or start a flush."
@@ -842,6 +852,18 @@ def _handle_doctor(args: argparse.Namespace) -> None:
         print(f"Note: {problem}", file=sys.stderr)
 
 
+def _handle_restore(args: argparse.Namespace) -> None:
+    if not args.sandbox:
+        raise ConfigError(
+            "This version only supports the sandbox. Run 'cas restore --verify --sandbox'."
+        )
+    report = sandbox_restore_report()
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    else:
+        sys.stdout.write(render_report(report))
+
+
 _BENIGN_CHECK_STATES = frozenset({"ok", "not_available", "not_applicable"})
 
 
@@ -1179,6 +1201,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(render_schema_fingerprint(args.config))
                 return 0
             _handle_doctor(args)
+            return 0
+        if args.command == "restore":
+            _handle_restore(args)
             return 0
         if args.command == "launchd":
             if args.launchd_cmd == "run-flush":
