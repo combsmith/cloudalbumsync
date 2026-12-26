@@ -170,6 +170,15 @@ class AssetPage:
     next_token: str | None
 
 
+@dataclass(frozen=True)
+class ImmichUser:
+    """The account an API key belongs to, exactly as the server sent it."""
+
+    id: str
+    name: str
+    email: str
+
+
 @dataclass
 class ImmichRequestStats:
     """Running totals of HTTP traffic; `seconds` excludes waits between retries."""
@@ -199,11 +208,15 @@ def _parse_retry_after(raw: str | None) -> float | None:
 
 def _decode_response(resp: httpx.Response, target: str) -> Any:
     if resp.status_code >= 400:
-        raise ImmichApiError(f"Immich returned HTTP {resp.status_code} for {target}")
+        raise ImmichApiError(
+            f"Immich returned HTTP {resp.status_code} for {target}", status_code=resp.status_code
+        )
     try:
         return resp.json()
     except ValueError as exc:
-        raise ImmichApiError(f"Immich returned invalid JSON for {target}") from exc
+        raise ImmichApiError(
+            f"Immich returned invalid JSON for {target}", status_code=resp.status_code
+        ) from exc
 
 
 class ImmichClient:
@@ -249,6 +262,7 @@ class ImmichClient:
         attempt = 1
         while True:
             retry_after = 0.0
+            status_code: int | None = None
             try:
                 resp = self._send(method, path, json_body)
             except httpx.HTTPError as exc:
@@ -259,12 +273,14 @@ class ImmichClient:
                 if attempt >= max_attempts or resp.status_code not in _RETRYABLE_STATUS:
                     return _decode_response(resp, target)
                 retry_after = _parse_retry_after(resp.headers.get("Retry-After")) or 0.0
-                reason = f"HTTP {resp.status_code}"
+                status_code = resp.status_code
+                reason = f"HTTP {status_code}"
             delay = max(attempt * _BACKOFF_STEP_SECONDS, retry_after)
             if waited + delay > MAX_RETRY_WAIT_SECONDS:
                 raise ImmichApiError(
                     f"Immich request {target} not retried after {reason}: the wait would exceed "
-                    f"the {MAX_RETRY_WAIT_SECONDS:g}s limit"
+                    f"the {MAX_RETRY_WAIT_SECONDS:g}s limit",
+                    status_code=status_code,
                 )
             time.sleep(delay)
             waited += delay
@@ -278,6 +294,18 @@ class ImmichClient:
             return self._client.request(method, path, json=json_body)
         finally:
             self.stats.seconds += time.perf_counter() - started
+
+    def get_current_user(self) -> ImmichUser:
+        """Return the account that owns the API key; the key needs the `user.read` permission."""
+        path = "/api/users/me"
+        data = self._request_json("GET", path)
+        user = data if isinstance(data, dict) else {}
+        user_id, name, email = user.get("id"), user.get("name"), user.get("email")
+        if not (isinstance(user_id, str) and isinstance(name, str) and isinstance(email, str)):
+            raise ImmichApiError(f"Immich returned a malformed user for GET {path}")
+        if not user_id or not email:
+            raise ImmichApiError(f"Immich returned an incomplete user for GET {path}")
+        return ImmichUser(id=user_id, name=name, email=email)
 
     def list_albums(self) -> list[dict[str, Any]]:
         data = self._request_json("GET", "/api/albums")

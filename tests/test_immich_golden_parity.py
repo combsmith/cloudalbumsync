@@ -184,7 +184,7 @@ def fetch(cfg: AppConfig, server: GoldenServer) -> Any:
         return ImmichClient(url, key, timeout_seconds=timeout_seconds, transport=transport)
 
     with (
-        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
+        patch("cloudalbumsync.cli.resolve_config_api_key", return_value="tok_ok"),
         patch("cloudalbumsync.cli.ImmichClient", side_effect=factory),
     ):
         return _fetch_bridge_records(cfg)

@@ -558,7 +558,7 @@ class Simulation:
                 return_value=(self.snapshot, True, True),
             ),
             patch("cloudalbumsync.cli.snapshot_watermark", return_value=self.snapshot_at),
-            patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="k"),
+            patch("cloudalbumsync.cli.resolve_config_api_key", return_value="k"),
             patch("cloudalbumsync.cli.ImmichClient", side_effect=client),
             patch("cloudalbumsync.cli.reconcile_operations", side_effect=plan),
             patch("cloudalbumsync.photos_jxa.resolve_trusted_binary", return_value="osascript"),

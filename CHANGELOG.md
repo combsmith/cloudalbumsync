@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Development-only benchmark in `scripts/photokit_bench/` that runs one versioned workload through the shipped JXA script and PhotoKit on a disposable `CAS-Bench…` library, compares the results with a 5x threshold, lists album differences, and tries writes that should fail. It is not part of the wheel (#67).
 - Added a macOS-only Homebrew formula (`packaging/homebrew/cloudalbumsync.rb`) with `sha256`-pinned resources, and a `homebrew.yml` workflow that audits it, installs it from the checkout, runs its test and checks the LaunchAgent paths. The tap is not published yet. The README now covers install methods, upgrades and clean uninstall (#29).
 
+- Added opt-in `cas doctor --probe-immich`, which asks Immich which account the configured API key belongs to, using the same key lookup as the bridge. The `immich_account` check reports `ok` with the account's name and email, or `no_key`, `rejected`, `not_permitted`, `unreachable`, `error` or `not_applicable` with a hint. `--redact` leaves out the name and email and keeps a short fingerprint of the account id. Without the flag, and from MCP, no request is sent (#66).
+
 ### Changed
 
 - Bridge runs between full sweeps now ask Immich only for assets updated since the last successful run, plus the members of changed albums, instead of scanning the whole library. A run is a full sweep when the Immich version cannot be read. The first run after upgrading, and the run after changing `conflict_policy` or `nested_album_folders`, is also a full sweep. Photos already in an album that is renamed in Immich get the new name at the next full sweep. Album searches now use `immich.page_size` too (#18).

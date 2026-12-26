@@ -28,7 +28,7 @@ from .config import (
     render_default_config,
     render_profile_config,
 )
-from .credentials import resolve_immich_api_key
+from .credentials import resolve_config_api_key
 from .exceptions import CloudAlbumSyncError, ConfigError, ImmichApiError, UnsafePathError
 from .health import evaluate_health, render_dashboard_html, render_swiftbar, run_doctor
 from .immich import (
@@ -180,6 +180,11 @@ def _build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument("--redact", action="store_true")
     doc_p.add_argument("--json", action="store_true")
     doc_p.add_argument("--probe-remote", action="store_true", help=_PROBE_HELP)
+    doc_p.add_argument(
+        "--probe-immich",
+        action="store_true",
+        help="Also ask Immich which account the configured API key belongs to.",
+    )
     doc_p.add_argument(
         "--schema-fingerprint",
         action="store_true",
@@ -345,12 +350,7 @@ def _fetch_bridge_records(
     if config.immich.mode == "jsonl_queue":
         queue = config.immich.queue_path
         return (list(read_jsonl_queue(queue)) if queue else []), frozenset()
-    api_key = resolve_immich_api_key(
-        secrets_file=config.secrets_file,
-        credential_helper=config.immich.credential_helper,
-        keychain_account=config.immich.keychain_account,
-        profile=config.profile,
-    )
+    api_key = resolve_config_api_key(config)
     if not api_key:
         raise CloudAlbumSyncError("Immich API key not configured.")
     export_db = config.state_dir / "export.db"
@@ -606,7 +606,13 @@ def _handle_doctor(args: argparse.Namespace) -> None:
     """
     cfg = load_config(args.config)
     identity = check_identity(cfg.state_dir)
-    report = run_doctor(cfg, redact=args.redact, probe_remote=args.probe_remote, identity=identity)
+    report = run_doctor(
+        cfg,
+        redact=args.redact,
+        probe_remote=args.probe_remote,
+        probe_immich=args.probe_immich,
+        identity=identity,
+    )
     print(json.dumps(report, indent=2, sort_keys=True))
     if identity.current is None or _has_error_check(report.get("checks", {})):
         return
@@ -617,7 +623,7 @@ def _handle_doctor(args: argparse.Namespace) -> None:
         print(f"Note: {problem}", file=sys.stderr)
 
 
-_BENIGN_CHECK_STATES = frozenset({"ok", "not_available"})
+_BENIGN_CHECK_STATES = frozenset({"ok", "not_available", "not_applicable"})
 
 
 def _check_failed(value: Any) -> bool:

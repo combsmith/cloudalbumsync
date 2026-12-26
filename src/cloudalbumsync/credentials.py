@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ._safe_io import PinnedDir, resolve_trusted_binary, verify_owner_only_file
 from .exceptions import CredentialError, UnsafePathError
+from .models import AppConfig
 
 ENV_API_KEY = "CLOUDALBUMSYNC_IMMICH_API_KEY"
 DEFAULT_KEYCHAIN_SERVICE = "cloudalbumsync"
@@ -250,3 +251,13 @@ def resolve_immich_api_key(
     if profile is not None:
         _refuse_environment_key(profile, hint, keychain_account)
     return None
+
+
+def resolve_config_api_key(config: AppConfig) -> str | None:
+    """Resolve the Immich API key of a loaded configuration, following its profile's rules."""
+    return resolve_immich_api_key(
+        secrets_file=config.secrets_file,
+        credential_helper=config.immich.credential_helper,
+        keychain_account=config.immich.keychain_account,
+        profile=config.profile,
+    )

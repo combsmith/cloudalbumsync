@@ -230,7 +230,7 @@ def bridge_env() -> Iterator[SyntheticImmichServer]:
         patch(cli + "run_transfer", return_value=TransferRunResult(status="ok")),
         patch(cli + "apply_jxa_batches", return_value=(0, 0)),
         patch(cli + "run_photokit_removals", return_value=0),
-        patch(cli + "resolve_immich_api_key", return_value="tok_ok"),
+        patch(cli + "resolve_config_api_key", return_value="tok_ok"),
         patch(cli + "ImmichClient", side_effect=factory),
     ):
         yield server

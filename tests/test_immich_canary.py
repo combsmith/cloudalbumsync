@@ -127,7 +127,7 @@ def _tick(
         patch("cloudalbumsync.cli.verify_system_photo_library"),
         patch("cloudalbumsync.cli.check_photos_automation_tcc"),
         patch("cloudalbumsync.cli.refresh_photos_snapshot", return_value=({}, True, True)),
-        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="k"),
+        patch("cloudalbumsync.cli.resolve_config_api_key", return_value="k"),
         patch("cloudalbumsync.cli.ImmichClient", side_effect=factory),
         patch("cloudalbumsync.cli.apply_jxa_batches", return_value=(0, 0)),
         patch("cloudalbumsync.cli.run_photokit_removals", return_value=0),
