@@ -34,6 +34,7 @@ from cloudalbumsync.models import (
     SpoolConfig,
     SyncedAssetRecord,
 )
+from cloudalbumsync.remediation import canary_hints
 from cloudalbumsync.sync_db import SyncStateStore
 
 BASE_URL = "https://immich.example.invalid"
@@ -363,6 +364,7 @@ def test_status_and_doctor_read_the_record_without_http(tmp_path: Path) -> None:
         report = run_doctor(cfg, redact=True)
     canary = report["checks"]["immich_canary"]
     assert canary["warnings"] == ["offline_spike"]
+    assert canary["hints"] == canary_hints(["offline_spike"])
     assert canary["age_seconds"] >= 0
 
 
@@ -415,3 +417,27 @@ def test_canary_storage_errors_do_not_abort_bridge_tick(tmp_path: Path) -> None:
     assert loaded is not None and loaded.live_count == 1
     with patch("cloudalbumsync.cli.record_immich_canary", side_effect=OSError("disk full")):
         _tick(cfg, _assets(1), httpx.Response(200))
+
+
+def test_delta_tick_shows_the_age_of_the_last_full_sweep(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    counts: dict[str, Any] = {"live_count": 9, "matched_count": 0, "synced_count": 9}
+    with patch("cloudalbumsync.immich.time.time", return_value=1000.0):
+        record_immich_canary(cfg.state_dir, offline=(0, False), **counts)
+    assert "full sweep" not in _bridge(cfg, now_ts=4600.0).summary
+    with patch("cloudalbumsync.immich.time.time", return_value=4600.0):
+        record_immich_canary(cfg.state_dir, offline=(0, False), full_sweep=False, **counts)
+    layer = _bridge(cfg, now_ts=8200.0)
+    assert "(checked 1.0h ago, full sweep 2.0h ago)" in layer.summary
+    details = layer.details["immich_canary"]
+    assert (details["age_seconds"], details["full_sweep_age_seconds"]) == (3600, 7200)
+
+
+def test_record_without_a_full_sweep_time_uses_the_check_time(tmp_path: Path) -> None:
+    """Records from before `full_sweep_at` existed were all written by full sweeps."""
+    path = tmp_path.resolve() / IMMICH_CANARY_FILE
+    path.write_text(json.dumps(_VALID), encoding="utf-8")
+    loaded = load_immich_canary(path.parent)
+    assert loaded is not None and loaded.full_sweep_at == 1.0
+    path.write_text(json.dumps({**_VALID, "full_sweep_at": "then"}), encoding="utf-8")
+    assert load_immich_canary(path.parent) is None

@@ -8,16 +8,25 @@ raw stderr never leave this module.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
 
-from ._safe_io import validate_remote_posix_path
-from .exceptions import CloudAlbumSyncError, RemoteCommandNotAllowedError
-from .models import AppConfig, FileExpectation, RemoteDriftResult, RemoteProbeResult
+from ._safe_io import PinnedDir, is_count, is_timestamp, validate_remote_posix_path
+from .exceptions import CloudAlbumSyncError, RemoteCommandNotAllowedError, UnsafePathError
+from .models import (
+    AppConfig,
+    FileExpectation,
+    RemoteDriftResult,
+    RemoteProbeResult,
+    SidecarCheckResult,
+)
 from .remote_sample import (
     HASH_TEMPLATES,
     STAT_TEMPLATES,
@@ -56,6 +65,11 @@ PROBE_STATES: tuple[str, ...] = (
     "marker_corrupt",
     "unknown",
 )
+REMOTE_PROBE_FILE = "remote_probe.json"
+MAX_SAVED_PROBE_BYTES = 64 * 1024
+# Tuples, not sets: membership tests must not raise on unhashable values in a corrupt record.
+_DRIFT_STATES = ("ok", "drift", "unknown")
+_SIDECAR_STATES = ("ok", "changed", "unknown", "not_available")
 _AUTH_FAILURE_MARKERS: tuple[str, ...] = (
     "permission denied",
     "authentication failed",
@@ -388,3 +402,96 @@ def probe_remote(
         day = datetime.fromtimestamp(time.time() if now_ts is None else now_ts, UTC).date()
         drift = _check_sample(probe, remote_dir, expected_library_uuid, day)
     return replace(probe.result(state, reachable=True, free_bytes=free), drift=drift)
+
+
+# --- saved result ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SavedProbe:
+    """The last probe result: history with a check time, never a statement about the NAS now."""
+
+    result: RemoteProbeResult
+    checked_at: float
+
+    def age_seconds(self, now_ts: float) -> float:
+        return max(0.0, now_ts - self.checked_at)
+
+    def to_dict(self) -> dict[str, Any]:
+        """States, counts and check time; the example paths are left out."""
+        payload = {**self.result.to_dict(), "checked_at": self.checked_at}
+        if "drift" in payload:
+            del payload["drift"]["examples"]
+        return payload
+
+
+def save_probe(state_dir: Path, result: RemoteProbeResult, *, now_ts: float | None = None) -> str:
+    """Save the result (mode 0600); return a path-free failure reason, or "" on success."""
+    saved = SavedProbe(result, time.time() if now_ts is None else now_ts)
+    try:
+        with PinnedDir(state_dir, create=True) as pinned:
+            content = json.dumps(saved.to_dict(), indent=2, sort_keys=True)
+            pinned.write_atomic(REMOTE_PROBE_FILE, content, mode=0o600)
+    except (OSError, UnsafePathError) as exc:
+        return f"could not save {REMOTE_PROBE_FILE}: {type(exc).__name__}"
+    return ""
+
+
+def load_saved_probe(state_dir: Path) -> SavedProbe | None:
+    """Read the saved result, or None when it is missing, unreadable, or malformed."""
+    try:
+        with PinnedDir(state_dir) as pinned:
+            raw = json.loads(pinned.read_text(REMOTE_PROBE_FILE, max_bytes=MAX_SAVED_PROBE_BYTES))
+        return _parse_saved(raw)
+    except (OSError, ValueError, RecursionError, UnsafePathError):
+        return None
+
+
+def _parse_saved(raw: object) -> SavedProbe:
+    fields = _checked_fields(raw, PROBE_STATES, ("commands_run",))
+    free_bytes, checked_at = fields.get("free_bytes"), fields.get("checked_at")
+    flags = (fields.get("reachable"), fields.get("partial"))
+    if (
+        not all(isinstance(flag, bool) for flag in flags)
+        or not (free_bytes is None or is_count(free_bytes))
+        or not is_timestamp(checked_at)
+    ):
+        raise ValueError("malformed probe record")
+    result = RemoteProbeResult(
+        state=fields["state"],
+        reachable=fields["reachable"],
+        partial=fields["partial"],
+        free_bytes=free_bytes,
+        commands_run=fields["commands_run"],
+        drift=_parse_drift(fields["drift"]) if "drift" in fields else None,
+    )
+    return SavedProbe(result, float(fields["checked_at"]))
+
+
+def _parse_drift(raw: object) -> RemoteDriftResult:
+    names = ("checked", "missing", "size_mismatch", "no_baseline", "not_verified")
+    fields = _checked_fields(raw, _DRIFT_STATES, names)
+    sidecar_names = ("checked", "changed", "not_verified")
+    sidecars = _checked_fields(fields.get("sidecars"), _SIDECAR_STATES, sidecar_names)
+    if sidecars["changed"] > sidecars["checked"]:
+        raise ValueError("more sidecars changed than checked")
+    return RemoteDriftResult(
+        state=fields["state"],
+        **{name: fields[name] for name in names},
+        sidecars=SidecarCheckResult(
+            state=sidecars["state"], **{name: sidecars[name] for name in sidecar_names}
+        ),
+    )
+
+
+def _checked_fields(
+    raw: object, states: Sequence[str], count_names: Sequence[str]
+) -> dict[str, Any]:
+    """Return `raw` if it is an object with a known `state` and valid counts, else raise."""
+    if (
+        not isinstance(raw, dict)
+        or raw.get("state") not in states
+        or not all(is_count(raw.get(name)) for name in count_names)
+    ):
+        raise ValueError("malformed probe record")
+    return raw

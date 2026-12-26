@@ -12,8 +12,20 @@ import pytest
 
 from cloudalbumsync import mcp_server
 from cloudalbumsync.health import run_doctor
-from cloudalbumsync.models import AppConfig, ImmichConfig, NasConfig, PhotosConfig, SpoolConfig
+from cloudalbumsync.models import (
+    AppConfig,
+    DriftExample,
+    ImmichConfig,
+    NasConfig,
+    PhotosConfig,
+    RemoteDriftResult,
+    RemoteProbeResult,
+    SidecarCheckResult,
+    SpoolConfig,
+)
 from cloudalbumsync.pause import PAUSE_STATE_FILE, save_pause
+from cloudalbumsync.remediation import HINTS
+from cloudalbumsync.remote_probe import REMOTE_PROBE_FILE, save_probe
 from cloudalbumsync.tcc_identity import (
     BASELINE_FILE,
     CaptureStatus,
@@ -147,3 +159,53 @@ def test_health_status_shows_active_pause(monkeypatch: pytest.MonkeyPatch, tmp_p
     freshness = next(row for row in health["layers"] if row["layer"] == "freshness")
     assert freshness["summary"].startswith(f"paused_until={until}; ")
     assert (cfg.state_dir / PAUSE_STATE_FILE).read_bytes() == saved
+
+
+def test_doctor_report_shows_the_saved_probe_without_ssh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("CLOUDALBUMSYNC_SANDBOX", raising=False)
+    root = tmp_path.resolve()
+    cfg = AppConfig(
+        state_dir=root / "state",
+        spool=SpoolConfig(dir=root / "spool"),
+        nas=NasConfig(host="mount", user="Immich", remote_path="/volume1/photos"),
+        immich=ImmichConfig(mode="disabled"),
+        photos=PhotosConfig(library_path=root / "Photos.photoslibrary"),
+    )
+    monkeypatch.setattr(mcp_server, "load_config", lambda: cfg)
+    drift = RemoteDriftResult(
+        state="drift",
+        checked=3,
+        examples=(DriftExample("sidecar_changed", "2024/07/05/Anna.heic.xmp"),),
+        sidecars=SidecarCheckResult("changed", checked=3, changed=1),
+    )
+    result = RemoteProbeResult(state="ok", reachable=True, drift=drift)
+    with (
+        patch("cloudalbumsync.health.check_osxphotos_cli", return_value="0.70.0"),
+        patch(
+            "cloudalbumsync.health.verify_photos_library_schema",
+            return_value={"asset_count": 3, "library_uuid": "LIB"},
+        ),
+        patch(
+            "cloudalbumsync.remote_probe.run_remote_readonly",
+            side_effect=AssertionError("no SSH allowed"),
+        ),
+    ):
+        missing = mcp_server.get_doctor_report()["checks"]["last_nas_probe"]
+        assert missing == {"state": "not_available"}
+        save_probe(cfg.state_dir, result, now_ts=time.time() - 3600)
+        saved = (cfg.state_dir / REMOTE_PROBE_FILE).read_bytes()
+        report = mcp_server.get_doctor_report()
+    last = report["checks"]["last_nas_probe"]
+    assert last["age_seconds"] == pytest.approx(3600, abs=60)
+    assert last["drift"]["sidecars"] == {
+        "state": "changed",
+        "checked": 3,
+        "changed": 1,
+        "not_verified": 0,
+    }
+    key = "drift.sidecar_changed"
+    assert last["hints"] == [{"finding": key, "hint": HINTS[key]}]
+    assert "Anna" not in str(report)
+    assert (cfg.state_dir / REMOTE_PROBE_FILE).read_bytes() == saved

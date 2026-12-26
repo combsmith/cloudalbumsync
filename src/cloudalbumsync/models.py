@@ -329,14 +329,14 @@ class RemoteMarker:
     returncode: int = 0
 
 
+DriftIssue = Literal["missing", "size_mismatch", "sidecar_changed"]
+
+
 @dataclass(frozen=True)
 class DriftExample:
-    """One sampled file that differs on the NAS.
+    """One sampled file that differs on the NAS."""
 
-    `issue` is `missing`, `size_mismatch`, or `sidecar_changed`.
-    """
-
-    issue: str
+    issue: DriftIssue
     relpath: str
 
 

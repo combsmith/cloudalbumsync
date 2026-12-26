@@ -14,6 +14,7 @@ Walk the user through each gate in order without asking them to paste API keys o
    - Set up SSH key login to the NAS (`BatchMode=yes`; `StrictHostKeyChecking=yes` is mandatory). `cas setup` shows the fingerprint of an unknown host key and adds it to `~/.ssh/known_hosts` only after the user types `yes`.
    - Mount the NAS folder read-only (`:ro`) in Immich as an External Library and note the container mount path (`immich.external_root`).
     - Use one NAS folder per library, side by side (`<remote_root>/<name>/YYYY/MM/`, for example `/volume1/photos/archive/2026/12/`), and one Immich External Library per folder. Never nest one library's folder inside another's; `cas transfer` refuses to copy when it finds that.
+   - Explain both mount outcomes before the user decides. With `:rw`, Immich can rewrite the `.xmp` sidecars on the NAS. With `:ro`, edits to tags, ratings and descriptions in Immich may not be saved, with no error shown, so those tags never reach Photos ([Immich documentation](https://docs.immich.app/features/xmp-sidecars)). If the user chooses `:rw` on purpose, set `immich.expect_readonly_mount: false`.
    - System Settings → Privacy & Security → Full Disk Access: allow the terminal app.
 3. **Run the guided setup:**
    - Ask the user to run `cas setup` in their own terminal. It asks for each setting, checks the NAS and Immich, and writes `config.yaml` and `secrets.env` (both mode `0600`).
@@ -30,6 +31,8 @@ Walk the user through each gate in order without asking them to paste API keys o
 5. **Verify before scheduling (manual path, or after fixing a setup problem):**
    - Run `cas doctor --redact` and confirm zero errors.
    - Run `cas sync --dry-run` and review planned counts.
+   - Run `cas doctor --redact --probe-remote` to check the NAS over read-only SSH. Before the first transfer, `marker_missing` is expected. Follow the `hints` listed for any other finding.
+   - Later, `cas doctor` and the MCP tool `cas_doctor_report` show the last saved probe as `last_nas_probe` without connecting to the NAS. Check its age, and ask the user to run the probe again if it is old.
 6. **Schedule LaunchAgents & SwiftBar:**
    - Run `cas launchd install` (`LimitLoadToSessionType=Aqua`) if setup did not install them.
    - For a second profile, run `cas --profile archive launchd install` as well. Its agents are separate, and its daily sync runs at a fixed time between 02:30 and 05:59. Check all of them with `cas launchd status --all`.

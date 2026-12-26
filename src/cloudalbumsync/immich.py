@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import re
 import sqlite3
 import time
@@ -17,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from ._safe_io import PinnedDir, bounded_iter_jsonl, sqlite_ro_uri
+from ._safe_io import PinnedDir, bounded_iter_jsonl, is_count, is_timestamp, sqlite_ro_uri
 from .exceptions import ImmichApiError, UnsafePathError
 from .sync_db import is_valid_uuid
 
@@ -41,7 +40,7 @@ PATH_MISMATCH = "path_mismatch"
 NO_LIVE_ASSETS = "no_live_assets"
 # Tuples, not sets: membership tests must not raise on unhashable values in a corrupt record.
 _CANARY_STATES = ("ok", "warn", "unknown")
-_CANARY_WARNINGS = (OFFLINE_SPIKE, PATH_MISMATCH, NO_LIVE_ASSETS)
+CANARY_WARNINGS = (OFFLINE_SPIKE, PATH_MISMATCH, NO_LIVE_ASSETS)
 
 
 def normalize_nfc_relpath(raw_path: str) -> str:
@@ -325,7 +324,7 @@ class ImmichClient:
         if not isinstance(data, dict):
             return None
         parts = [data.get(key) for key in ("major", "minor", "patch")]
-        version = tuple(part for part in parts if isinstance(part, int) and _is_count(part))
+        version = tuple(part for part in parts if isinstance(part, int) and is_count(part))
         return version if len(version) == len(parts) else None
 
     @property
@@ -491,6 +490,7 @@ class ImmichCanary:
     live_count: int
     matched_count: int
     checked_at: float
+    full_sweep_at: float  # when live_count and matched_count were counted
     warnings: tuple[str, ...] = ()
 
     @property
@@ -533,13 +533,15 @@ def record_immich_canary(
 
     `offline` is `(count under external_root, page was full)`, or None when the request failed.
     A tick that did not page every asset must pass `full_sweep=False`: the live and matched
-    counts of the last full sweep are kept, and nothing is written if there was none.
+    counts and time of the last full sweep are kept, and nothing is written if there was none.
     """
+    now = full_sweep_at = time.time()
     if not full_sweep:
         baseline = load_immich_canary(state_dir)
         if baseline is None:
             return None
         live_count, matched_count = baseline.live_count, baseline.matched_count
+        full_sweep_at = baseline.full_sweep_at
     warnings = _canary_warnings(offline, live_count, matched_count, synced_count)
     # A full page with no match under the root cannot be judged: unknown, not a spike.
     unknown = offline is None or (offline[0] == 0 and offline[1])
@@ -550,7 +552,8 @@ def record_immich_canary(
         offline_truncated=offline is not None and offline[1],
         live_count=live_count,
         matched_count=matched_count,
-        checked_at=time.time(),
+        checked_at=now,
+        full_sweep_at=full_sweep_at,
         warnings=warnings,
     )
     with PinnedDir(state_dir, create=True) as pinned:
@@ -558,10 +561,6 @@ def record_immich_canary(
             IMMICH_CANARY_FILE, json.dumps(asdict(record), indent=2, sort_keys=True), mode=0o600
         )
     return record
-
-
-def _is_count(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def load_immich_canary(state_dir: Path) -> ImmichCanary | None:
@@ -579,17 +578,18 @@ def load_immich_canary(state_dir: Path) -> ImmichCanary | None:
     offline, checked_at, warnings = (
         raw.get(key) for key in ("offline_count", "checked_at", "warnings")
     )
+    # Records without this field predate it and were all written by full sweeps.
+    raw = {"full_sweep_at": checked_at, **raw}
     if (
         raw.get("state") not in _CANARY_STATES
-        or not (offline is None or _is_count(offline))
-        or not _is_count(raw.get("live_count"))
-        or not _is_count(raw.get("matched_count"))
+        or not (offline is None or is_count(offline))
+        or not is_count(raw.get("live_count"))
+        or not is_count(raw.get("matched_count"))
         or raw["matched_count"] > raw["live_count"]
-        or not isinstance(checked_at, (int, float))
-        or isinstance(checked_at, bool)
-        or not math.isfinite(checked_at)
+        or not is_timestamp(checked_at)
+        or not is_timestamp(raw["full_sweep_at"])
         or not isinstance(warnings, list)
-        or not all(code in _CANARY_WARNINGS for code in warnings)
+        or not all(code in CANARY_WARNINGS for code in warnings)
     ):
         return None
     return ImmichCanary(
@@ -598,7 +598,8 @@ def load_immich_canary(state_dir: Path) -> ImmichCanary | None:
         offline_truncated=raw.get("offline_truncated") is True,
         live_count=raw["live_count"],
         matched_count=raw["matched_count"],
-        checked_at=float(checked_at),
+        checked_at=float(raw["checked_at"]),
+        full_sweep_at=float(raw["full_sweep_at"]),
         warnings=tuple(warnings),
     )
 
