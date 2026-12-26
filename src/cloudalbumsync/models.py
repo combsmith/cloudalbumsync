@@ -92,6 +92,13 @@ class NetworkConfig:
 
 
 @dataclass(frozen=True)
+class ForwardMirrorConfig:
+    """Immich album namespace reserved for the Photos-to-Immich mirror (ADR-0007)."""
+
+    album_prefix: str = "Photos/"
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Validated top-level application configuration."""
 
@@ -106,6 +113,8 @@ class AppConfig:
     profile: str | None = None
     power: PowerConfig = PowerConfig()
     network: NetworkConfig = NetworkConfig()
+    # None when the config has no `forward_mirror` section, which differs from its defaults.
+    forward_mirror: ForwardMirrorConfig | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to plain JSON-safe primitives."""
