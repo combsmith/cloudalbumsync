@@ -513,7 +513,7 @@ Use the **Simple** schedule for both checks:
 | Sync | 1 day | 8 hours |
 
 - **Flush** runs every 30 minutes, so you get an alert after about an hour of silence. A long sync does not disturb it: a flush that finds a sync running reports `held`, which counts as alive.
-- **Sync** runs once a day. Its grace must be longer than your longest sync. By default, the export may take 4 hours (`spool.max_runtime_seconds: 14400`), and each `rsync` command — the main transfer, the manifest upload and each database backup — may take up to 2 hours (`nas.transfer_timeout_seconds: 7200`). With 2 hours of headroom for the metadata bridge, manifest upload and weekly database backup (assuming those stay quick), 8 hours fits a typical busy run; raise the grace further if you raise a limit or want headroom for slow backup or manifest operations.
+- **Sync** runs once a day. Its grace must be longer than your longest sync. By default: the export may take 4 hours (`spool.max_runtime_seconds: 14400`), the main `rsync` transfer up to 2 hours (`nas.transfer_timeout_seconds: 7200`), then the manifest upload and database backup each have up to 2 hours for their own `rsync` operations (run sequentially after the transfer completes), and finally the metadata bridge may need a few minutes. In a typical run where these operations finish quickly, 8 hours is sufficient; but add extra grace if you raise the max runtime limits or expect slow manifest or backup uploads — either way, the grace should exceed: export time + 2×transfer_timeout_seconds + bridge time.
 
 ### Healthchecks: a laptop
 
