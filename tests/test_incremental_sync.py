@@ -678,10 +678,8 @@ def test_final_full_sweep_gives_the_same_photos_as_only_full_sweeps(
         return
     for uid in UUIDS:
         ours, theirs = mixed.photos[uid], full.photos[uid]
-        if uid not in mixed.lost_an_asset:
+        if uid not in mixed.lost_an_asset or mixed.server.desired_favorite(uid) is not None:
             assert ours == theirs, f"seed {seed}: {uid}"
-        elif mixed.server.desired_favorite(uid) is not None:
-            assert ours.albums == theirs.albums, f"seed {seed}: {uid}"
         else:
             removed = {album for owner, album in mixed.removed | full.removed if owner == uid}
             assert ours.albums ^ theirs.albums <= removed, f"seed {seed}: {uid}"
