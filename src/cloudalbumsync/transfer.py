@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -811,6 +812,43 @@ def remote_manifest_path(config: AppConfig) -> str:
     return validate_remote_posix_path(f"{config.nas.remote_path.rstrip('/')}/{MANIFEST_NAME}")
 
 
+def _run_bounded_cat(cmd: list[str], timeout: float) -> tuple[str, int, bytes, str]:
+    """Run `cat` with a hard stdout byte cap and wall-clock timeout, reaping on abort."""
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+    except OSError:
+        return ("unreachable", SSH_CONNECTION_FAILED_EXIT, b"", "")
+    timed_out = False
+
+    def _kill() -> None:
+        nonlocal timed_out
+        timed_out = True
+        proc.kill()
+
+    timer = threading.Timer(timeout, _kill)
+    timer.start()
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        data = proc.stdout.read(MAX_MANIFEST_BYTES + 1)
+        if len(data) > MAX_MANIFEST_BYTES:
+            proc.kill()
+            proc.wait()
+            return ("oversized", 0, b"", "")
+        stderr = proc.stderr.read(4096).decode("utf-8", "replace")
+        rc = proc.wait()
+        if timed_out:
+            return ("unreachable", SSH_CONNECTION_FAILED_EXIT, b"", "")
+        return ("ok", rc, data, stderr)
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+
 def read_remote_manifest(
     config: AppConfig,
     *,
@@ -818,31 +856,40 @@ def read_remote_manifest(
     timeout: float = MANIFEST_READ_TIMEOUT_SECONDS,
 ) -> RemoteManifest:
     """Read and check the manifest on the NAS over hardened SSH, without changing anything."""
-    try:
-        res = runner(
-            build_ssh_cmd(
-                config, ["head", "-c", str(MAX_MANIFEST_BYTES + 1), remote_manifest_path(config)]
-            ),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            # Keeps invalid bytes, so that the strict reader refuses them.
-            encoding="utf-8",
-            errors="surrogateescape",
-            timeout=timeout,
-            check=False,
-        )
-    except (subprocess.TimeoutExpired, OSError):
+    cmd = build_ssh_cmd(config, ["cat", remote_manifest_path(config)])
+    if runner is subprocess.run:
+        status, returncode, raw_bytes, stderr = _run_bounded_cat(cmd, timeout)
+        if status == "unreachable":
+            return RemoteManifest("unreachable")
+        if status == "oversized":
+            return RemoteManifest("damaged")
+    else:
+        try:
+            res = runner(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                # Keeps invalid bytes, so that the strict reader refuses them.
+                encoding="utf-8",
+                errors="surrogateescape",
+                timeout=timeout,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return RemoteManifest("unreachable")
+        returncode = res.returncode
+        stderr = res.stderr or ""
+        raw_bytes = res.stdout.encode("utf-8", "surrogateescape")
+    if returncode == SSH_CONNECTION_FAILED_EXIT:
         return RemoteManifest("unreachable")
-    if res.returncode == SSH_CONNECTION_FAILED_EXIT:
-        return RemoteManifest("unreachable")
-    if res.returncode != 0:
-        missing = "no such file" in (res.stderr or "").lower()
+    if returncode != 0:
+        missing = "no such file" in stderr.lower()
         return RemoteManifest("missing" if missing else "unreadable")
-    if not res.stdout:
+    if not raw_bytes:
         return RemoteManifest("missing")
     try:
-        manifest = decode_manifest(res.stdout.encode("utf-8", "surrogateescape"))
+        manifest = decode_manifest(raw_bytes)
     except ArchiveManifestVersionError:
         return RemoteManifest("unsupported_version")
     except ArchiveManifestError:
