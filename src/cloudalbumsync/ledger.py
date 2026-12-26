@@ -7,7 +7,7 @@ import stat
 import time
 from collections import deque
 from collections.abc import Collection
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,26 @@ BRIDGE_REMOVALS_FILE = "bridge_removals.json"
 ADD_INTENTS_FILE = "bridge_add_intents.json"
 NESTED_ALBUMS_FILE = "nested_albums.json"
 MAX_PENDING_MISSED_CYCLES = 2
+
+
+def _photos_album_id(album_id: str) -> str:
+    """Return the bare album id: JXA ids look like `<uuid>/L0/040`, osxphotos ids `<uuid>`."""
+    return album_id.partition("/")[0].upper()
+
+
+@dataclass(frozen=True)
+class RecordedAlbums:
+    """Every Photos album the bridge ever recorded, whatever the managed prefixes are now."""
+
+    album_ids: frozenset[str]
+    # NFC names recorded without any id, for example after an interrupted write.
+    names_without_id: frozenset[str]
+
+    def contains(self, album_id: str, full_path: str) -> bool:
+        return (
+            _photos_album_id(album_id) in self.album_ids
+            or normalize_album_name(full_path) in self.names_without_id
+        )
 
 
 class ProvenanceLedger:
@@ -116,6 +136,23 @@ class ProvenanceLedger:
                 if self.is_managed_album(album):
                     bucket[album] = entry.album_ids.get(album, bucket.get(album, ""))
         return result
+
+    def recorded_albums(self) -> RecordedAlbums:
+        """Return the albums of all ledger rows and unsettled writes, in any status.
+
+        Unlike `bridge_written_albums` this keeps albums under a managed prefix that has since
+        been changed, so the forward mirror never takes them for the user's own.
+        """
+        names: set[str] = set()
+        names_with_id: set[str] = set()
+        album_ids: set[str] = set()
+        for entry in (*self.read_entries(), *self.load_add_intents().values()):
+            names.update(normalize_album_name(name) for name in entry.albums_added)
+            for name, album_id in entry.album_ids.items():
+                if album_id:
+                    names_with_id.add(normalize_album_name(name))
+                    album_ids.add(_photos_album_id(album_id))
+        return RecordedAlbums(frozenset(album_ids), frozenset(names - names_with_id))
 
     def known_album_ids(self) -> dict[str, list[str]]:
         """Return recorded Photos album ids per NFC album name, latest-recorded asset first."""

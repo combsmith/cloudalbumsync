@@ -26,6 +26,7 @@ _EMBEDDED_UUID8_RE = re.compile(r"_([0-9A-Fa-f]{8})(?:\.[^./]+)?$")
 MAX_ALBUM_SEARCH_PAGES = 10_000
 _SEARCH_PATH = "/api/search/metadata"
 _STRUCTURED_SEARCH_VERSION = (3, 2, 0)  # first release with the `filter` + `cursor` body
+_SHARED_LIST_VERSION = (3, 0, 0)  # first release whose album list includes shared albums
 _RETRYABLE_STATUS = frozenset({429, *range(500, 600)})
 _MAX_ATTEMPTS = 3
 _BACKOFF_STEP_SECONDS = 0.5
@@ -100,6 +101,11 @@ class ExportDbPathIndex:
     @property
     def is_empty(self) -> bool:
         return not self._by_relpath
+
+    @property
+    def uuids(self) -> frozenset[str]:
+        """Apple UUIDs (upper case) of every exported photo."""
+        return frozenset(self._by_relpath.values())
 
     @classmethod
     def from_export_db(cls, export_db_path: Path, spool_dir: Path) -> ExportDbPathIndex:
@@ -346,6 +352,19 @@ class ImmichClient:
         data = self._request_json("GET", "/api/albums")
         return list(data) if isinstance(data, list) else []
 
+    def list_owned_albums(self) -> list[dict[str, Any]]:
+        """Return the user's own albums; with an unknown server version, possibly shared ones too.
+
+        Since 3.0 the list also has albums shared with the user unless `isOwned` is sent. Earlier
+        releases return only owned albums and do not know the parameter.
+        """
+        version = self.server_version
+        query = "?isOwned=true" if version is not None and version >= _SHARED_LIST_VERSION else ""
+        data = self._request_json("GET", f"/api/albums{query}")
+        if not isinstance(data, list) or not all(isinstance(album, dict) for album in data):
+            raise ImmichApiError("Immich returned a malformed album list for GET /api/albums")
+        return [dict(album) for album in data]
+
     def get_album(self, album_id: str) -> dict[str, Any]:
         data = self._request_json("GET", f"/api/albums/{album_id}")
         return dict(data) if isinstance(data, dict) else {}
@@ -530,6 +549,32 @@ class ImmichClient:
             1 for item in items if index.resolve(str(item.get("originalPath", "")), external_root)
         )
         return matched / len(items)
+
+
+def fetch_album_assets(
+    client: ImmichClient, album: dict[str, Any], *, use_search: bool, page_size: int
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Return (assets, membership is verified, whether to use search from now on)."""
+    album_id = str(album.get("id", ""))
+    assets: Any = None
+    if not use_search:
+        detail = client.get_album(album_id)
+        use_search = "assets" not in detail
+        assets = detail.get("assets")
+    if isinstance(assets, list):
+        return assets, True, use_search
+    assets = client.search_album_assets(album_id, size=page_size)
+    asset_count, has_valid_count = _asset_count(album)
+    found = len({asset["id"] for asset in assets})
+    return assets, has_valid_count and found >= asset_count, use_search
+
+
+def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
+    """Return (count, is_valid); is_valid means assetCount was present and an integer."""
+    count = album.get("assetCount")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        return count, True
+    return 0, False
 
 
 @dataclass(frozen=True)

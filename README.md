@@ -128,6 +128,7 @@
 | `cas flush [--dry-run] [--ignore-pause] [--full-reconcile]` | Run one reconnect drain tick and opportune bridge tick (scheduled every 30 minutes by the LaunchAgent) |
 | `cas bridge [--dry-run] [--full-reconcile]` | Run Phase 3 metadata reconciliation and Photos write-back |
 | `cas bridge --plan-stacks [--sandbox]` | Count the photos that Immich shows more than once, without changing anything (see [below](#counting-duplicates-in-immich)) |
+| `cas bridge --forward-albums --dry-run` | Show which Immich albums a mirror of your Photos albums would create and fill, without writing to Immich (see [below](#previewing-the-album-mirror)) |
 | `cas pause [--hours N \| --indefinite] [--reason TEXT]` | Hold `sync`, `export` and `flush`, including scheduled runs, for 4 hours, `N` hours, or until `cas resume` |
 | `cas resume` | Clear the saved pause |
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
@@ -215,6 +216,24 @@ The command only reads: it changes nothing in Immich, Photos or `state_dir`, doe
 | `mixed_favorite` | Only some of the files are favorites in Immich |
 
 Each skipped photo is counted under one reason, the first that applies in this order. `cas` does not create stacks. `--plan-stacks` cannot be combined with `--dry-run` or `--full-reconcile`.
+
+## Previewing the Album Mirror
+
+A planned mirror will copy your own Photos albums to Immich. Writing is not available yet, but you can see what it would do:
+
+```bash
+cas bridge --forward-albums --dry-run
+```
+
+This needs `immich.mode: immich_api` and a Photos snapshot, which `cas sync` and `cas export` save. It works even when `photos.writeback_enabled` is `false`. It sends only read requests to Immich and prints one JSON result:
+
+- `albums` lists each album to mirror: its Immich name (`Photos/`, then the folder names and title), whether it exists, and its `photos` counts. Every photo is counted once: `already_there`, `to_add`, `hidden`, `not_exported` (not exported yet) or `not_in_immich` (exported, but not found in Immich).
+- `membership_verified: false` means that Immich returned fewer photos than it counts for that album, so `to_add` may be too high.
+- `skipped_albums` counts albums that would not be mirrored: made by the bridge, in `photos.protected_albums`, iCloud Shared Albums, without a title, with an empty folder name or a `/` in a folder name or title, with the same resulting name as another album, or matching no single Immich album of your own (`ambiguous_in_immich`).
+- `state` is `blocked`, with a `reason` and a `hint` but no plan, when Immich has no assets under `immich.external_root` or fewer than 90% of them match your exported files.
+- `snapshot_age_seconds` is the age of the Photos snapshot. The preview does not refresh it.
+
+To use another prefix than `Photos/`, set `forward_mirror.album_prefix`. It must end in `/` and must not overlap `photos.managed_album_prefixes`. The counts of the last result, without album names, paths or ids, are saved to `forward_mirror.json` in `state_dir` (mode `0600`). [ADR-0007](docs/adr/0007-forward-album-mirror.md) explains the design.
 
 ## Several Photos Libraries (Profiles)
 

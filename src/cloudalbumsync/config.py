@@ -336,6 +336,15 @@ def _parse_monitoring(raw: dict[str, Any]) -> MonitoringConfig:
     return MonitoringConfig(provider=cast(MonitoringProvider, provider))
 
 
+def forward_mirror_settings(config: AppConfig) -> ForwardMirrorConfig:
+    """Return the mirror settings, or the defaults after the overlap check that a section gets."""
+    if config.forward_mirror is not None:
+        return config.forward_mirror
+    settings = ForwardMirrorConfig()
+    _check_prefixes_disjoint(settings.album_prefix, config.photos.managed_album_prefixes)
+    return settings
+
+
 def profile_init_command(profile: str | None) -> str:
     """Return the `cas init` command line that creates this profile's config."""
     return "cas init" if profile is None else f"cas --profile {profile} init"
