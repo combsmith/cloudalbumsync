@@ -235,7 +235,14 @@ class SyntheticImmichServer:
         if path is None and since is None:
             total = self.spec.timeline_assets
             return list(range(first, min(first + size, total))), first + size < total
-        if path is None or path.rstrip("/") != EXTERNAL_ROOT:
+        if path is None:
+            # Handle since-only search (path=None, since not None)
+            matches = _library_indexes(self.spec)
+            if since is not None:
+                unedited = self.spec.asset(0)["updatedAt"]
+                matches = [i for i in matches if self.edited.get(i, unedited) >= since]
+            return matches[first : first + size], first + size < len(matches)
+        if path.rstrip("/") != EXTERNAL_ROOT:
             return None
         matches = _library_indexes(self.spec)
         if since is not None:

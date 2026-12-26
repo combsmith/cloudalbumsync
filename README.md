@@ -122,7 +122,7 @@ In `immich_api` mode, each bridge run is one of two kinds, shown as `sweep` in i
 - A `full` sweep reads every Immich album and also removes photos from Photos albums when they left the Immich album.
 - An `incremental` tick asks Immich only for assets updated since the last successful run, plus the albums that changed. It adds photos to albums and sets favorites, but never removes photos from albums.
 
-**A removal made in Immich therefore reaches Photos at the next full sweep, by default up to about a day later.** The same goes for a renamed album: photos already in it get the new album name at the next full sweep. Anything you delete in Photos is still noticed on every run and is not added back.
+**A removal made in Immich therefore reaches Photos at the next full sweep, by default up to about a day later.** The same goes for a renamed album: photos already in it get the new album name at the next full sweep. Anything you delete in Photos is noticed on every run with a fresh snapshot and is not added back; if deleted during a snapshot reuse window, it is noticed when the snapshot is refreshed.
 
 ```yaml
 immich:
