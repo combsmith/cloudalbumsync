@@ -39,6 +39,15 @@ def normalize_album_name(name: str) -> str:
     return unicodedata.normalize("NFC", name)
 
 
+def _prefix_key(name: str) -> str:
+    return normalize_album_name(name).casefold()
+
+
+def has_album_prefix(name: str, prefix: str) -> bool:
+    """True when `name` starts with `prefix`, ignoring case and NFC/NFD spelling."""
+    return _prefix_key(name).startswith(_prefix_key(prefix))
+
+
 def split_album_path(name: str) -> AlbumPath:
     """Split `name` at each slash into folders and a leaf title, after NFC normalization.
 

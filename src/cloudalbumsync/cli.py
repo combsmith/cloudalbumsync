@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, get_args
 
 from ._safe_io import PinnedDir
+from .album_paths import has_album_prefix
 from .bridge_state import AlbumCache, CachedAlbum, Sweep, album_stamp, plan_sweep
 from .canary import (
     check_osxphotos_cli,
@@ -431,8 +432,12 @@ def _fetch_bridge_records(
             sweep = Sweep.full(time.time(), "")
         if not sweep.is_full and client.server_version is None:
             sweep.make_full()
+        mirror = config.forward_mirror
         membership, unverified = _album_membership(
-            client, sweep.cache, page_size=config.immich.page_size
+            client,
+            sweep.cache,
+            page_size=config.immich.page_size,
+            skip_prefix=None if mirror is None else mirror.album_prefix,
         )
         records: list[dict[str, object]] = []
         live_count = 0
@@ -533,7 +538,11 @@ MAX_SCAN_ASSETS = 10_000_000  # bounds a scan whose server never stops handing o
 
 
 def _album_membership(
-    client: ImmichClient, cache: AlbumCache | None = None, *, page_size: int = 100
+    client: ImmichClient,
+    cache: AlbumCache | None = None,
+    *,
+    page_size: int = 100,
+    skip_prefix: str | None = None,
 ) -> tuple[dict[str, set[str]], frozenset[str]]:
     """Map asset id -> album names, plus album names whose membership is unverified.
 
@@ -545,6 +554,8 @@ def _album_membership(
     Albums that `cache` knows with unchanged change fields are not requested. Verified albums are
     stored in `cache.current`; unverified ones never are. Members that the cache did not know are
     passed to `cache.note_added`.
+
+    Albums under `skip_prefix` belong to the forward mirror (ADR-0007) and are ignored entirely.
     """
     cache = AlbumCache() if cache is None else cache
     membership: dict[str, set[str]] = {}
@@ -554,6 +565,8 @@ def _album_membership(
         album_id = str(album.get("id", ""))
         album_name = str(album.get("albumName", ""))
         if not album_id or not album_name:
+            continue
+        if skip_prefix is not None and has_album_prefix(album_name, skip_prefix):
             continue
         stamp = album_stamp(album)
         entry = cache.lookup(album_id, stamp)

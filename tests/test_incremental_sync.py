@@ -6,6 +6,7 @@ import json
 import random
 import sqlite3
 import subprocess
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -21,7 +22,14 @@ from cloudalbumsync.cli import _run_bridge_phase
 from cloudalbumsync.exceptions import CloudAlbumSyncError, ImmichApiError, MetadataBridgeError
 from cloudalbumsync.immich import ImmichClient, load_immich_canary
 from cloudalbumsync.ledger import ProvenanceLedger
-from cloudalbumsync.models import AppConfig, BridgeRunResult, PhotoSnapshotItem, WritebackOperation
+from cloudalbumsync.models import (
+    AppConfig,
+    BridgeRunResult,
+    ForwardMirrorConfig,
+    LedgerEntry,
+    PhotoSnapshotItem,
+    WritebackOperation,
+)
 from cloudalbumsync.photos_jxa import apply_jxa_batches, run_photokit_removals
 from cloudalbumsync.reconciler import reconcile_operations
 from tests.immich_benchmark import (
@@ -370,6 +378,93 @@ def test_tick_keeps_the_canary_counts_of_the_full_sweep(
     assert before is not None and after is not None
     assert (after.live_count, after.matched_count) == (before.live_count, before.matched_count)
     assert (after.live_count, after.state) == (2, "ok")
+
+
+# --------------------------------------------------------------------------- forward mirror
+
+
+def _with_mirror(bridge: Bridge) -> list[str]:
+    """Turn the section on, and return the list that collects every album whose members are read."""
+    bridge.cfg = replace(bridge.cfg, forward_mirror=ForwardMirrorConfig())
+    fetched: list[str] = []
+    healthy = bridge.handle
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith("/api/albums/"):
+            fetched.append(path.rpartition("/")[2])
+        elif path == "/api/search/metadata":
+            body = json.loads(request.content)
+            tree = body.get("filter", body)
+            ids = tree.get("albumIds") or []
+            fetched.extend(ids["any"] if isinstance(ids, dict) else ids)
+        response = healthy(request)
+        if path != "/api/albums":
+            return response
+        # An album without a count can never be verified.
+        albums = [
+            album | {"assetCount": None} if album["id"].startswith("mirror") else album
+            for album in response.json()
+        ]
+        return httpx.Response(200, json=albums)
+
+    bridge.handle = handle
+    return fetched
+
+
+def test_mirror_albums_are_never_read_or_reported(bridge: Bridge, server: EditableImmich) -> None:
+    server.put_album("mirror1", "Photos/Trips", "as1", "as2")
+    server.put_album("mirror2", "PHOTOS/Pets", "as2")
+    server.put_album("near", "Photos of us", "as2")
+    fetched = _with_mirror(bridge)
+    result = bridge.run()
+    assert set(fetched) == {"alb1", "near"}
+    assert bridge.additions == {U1: (TRIPS,)}
+    assert not any("unverified" in text for text in result.warnings)
+    assert set(bridge.saved()["albums"]) == {"alb1", "near"}
+
+    fetched.clear()
+    server.add("mirror2", "as1")
+    server.add("alb1", "as2")
+    result = bridge.run(NOW + HOUR)
+    assert (result.sweep, set(fetched)) == ("incremental", {"alb1"})
+    assert bridge.additions == {U2: (TRIPS,)}
+
+
+def test_mirror_albums_are_read_without_the_section(bridge: Bridge, server: EditableImmich) -> None:
+    server.put_album("mirror1", "Photos/Trips", "as1")
+    fetched = _with_mirror(bridge)
+    bridge.cfg = replace(bridge.cfg, forward_mirror=None)
+    result = bridge.run()
+    assert "mirror1" in fetched
+    assert any("unverified" in text and "Photos/Trips" in text for text in result.warnings)
+    assert not bridge.state_path.exists()
+
+
+def test_forward_prefix_matches_nfd_album_names(bridge: Bridge, server: EditableImmich) -> None:
+    server.put_album("mirror1", unicodedata.normalize("NFD", "Fotoalbén/Trips"), "as1")
+    fetched = _with_mirror(bridge)
+    prefix = unicodedata.normalize("NFC", "Fotoalbén/")
+    bridge.cfg = replace(bridge.cfg, forward_mirror=ForwardMirrorConfig(prefix))
+    bridge.run()
+    assert set(fetched) == {"alb1"}
+
+
+def test_skipping_mirror_albums_keeps_the_planned_operations(
+    bridge: Bridge, server: EditableImmich
+) -> None:
+    server.put_album("alb2", PETS, "as2")
+    server.put_album("mirror1", "Photos/Trips", "as1", "as2")
+    ProvenanceLedger(bridge.cfg.state_dir).append_entries(
+        [LedgerEntry(U2, "h", "confirmed_in_sqlite", 1.0, albums_added=(TRIPS,))]
+    )
+    bridge.snapshot[U2] = PhotoSnapshotItem(U2, "x.heic", "2026-12-23", albums=(TRIPS,))
+    bridge.run(full_reconcile=True)
+    before = bridge.ops
+    assert (bridge.additions, bridge.removals) == ({U1: (TRIPS,), U2: (PETS,)}, {U2: (TRIPS,)})
+    bridge.cfg = replace(bridge.cfg, forward_mirror=ForwardMirrorConfig())
+    bridge.run(full_reconcile=True)
+    assert bridge.ops == before
 
 
 # --------------------------------------------------------------------------- randomized

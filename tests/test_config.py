@@ -3,18 +3,31 @@ from __future__ import annotations
 import json
 import os
 import stat
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
 from cloudalbumsync.cli import _run_bridge_phase, main
-from cloudalbumsync.config import load_config, render_default_config, starter_settings
+from cloudalbumsync.config import (
+    load_config,
+    render_default_config,
+    render_profile_config,
+    starter_settings,
+)
 from cloudalbumsync.exceptions import ConfigError, SystemLibraryMismatchError, UnsafePathError
-from cloudalbumsync.models import NetworkConfig, PowerConfig, SpoolRunResult, TransferRunResult
+from cloudalbumsync.models import (
+    ForwardMirrorConfig,
+    NetworkConfig,
+    PowerConfig,
+    SpoolRunResult,
+    TransferRunResult,
+)
 
 DETECT = "cloudalbumsync.config.detect_system_photo_library"
 
@@ -456,3 +469,97 @@ def test_immich_page_size_is_an_integer_from_1_to_1000(tmp_path: Path) -> None:
         body = starter.replace(line, f"  page_size: {bad}\n")
         with pytest.raises(ConfigError, match=r"immich\.page_size"):
             load_config(_write_cfg(root / "d.yaml", body))
+
+
+# --------------------------------------------------------------------------- forward mirror
+
+
+def _mirror_cfg(root: Path, section: object, managed: list[str] | None = None) -> Path:
+    settings: dict[str, Any] = starter_settings() | {"forward_mirror": section}
+    if managed is not None:
+        settings["photos"]["managed_album_prefixes"] = managed
+    return _write_cfg(root / "mirror.yaml", yaml.safe_dump(settings, allow_unicode=True))
+
+
+def test_absent_forward_mirror_is_none_even_with_a_managed_photos_prefix(tmp_path: Path) -> None:
+    settings = starter_settings()
+    settings["photos"]["managed_album_prefixes"] = ["Photos/", "Immich/"]
+    cfg = load_config(_write_cfg(tmp_path.resolve() / "c.yaml", yaml.safe_dump(settings)))
+    assert cfg.forward_mirror is None
+    assert cfg.photos.managed_album_prefixes == ("Photos/", "Immich/")
+
+
+def test_forward_mirror_prefix_defaults_to_photos_and_can_be_set(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    assert load_config(_mirror_cfg(root, {})).forward_mirror == ForwardMirrorConfig("Photos/")
+    custom = load_config(_mirror_cfg(root, {"album_prefix": "Mac/Albums/"}))
+    assert custom.forward_mirror == ForwardMirrorConfig("Mac/Albums/")
+
+
+@pytest.mark.parametrize("bad", ["", "Photos", "Photos/ ", None, 5, True, ["Photos/"]])
+def test_invalid_forward_prefix_is_rejected(tmp_path: Path, bad: object) -> None:
+    with pytest.raises(ConfigError, match=r"forward_mirror\.album_prefix must be"):
+        load_config(_mirror_cfg(tmp_path.resolve(), {"album_prefix": bad}))
+
+
+@pytest.mark.parametrize("section", [None, "Photos/", ["Photos/"]])
+def test_forward_mirror_must_be_a_mapping(tmp_path: Path, section: object) -> None:
+    with pytest.raises(ConfigError, match="'forward_mirror' must be a mapping"):
+        load_config(_mirror_cfg(tmp_path.resolve(), section))
+
+
+@pytest.mark.parametrize("key", ["album_prefixes", "Album_Prefix", 7])
+def test_unknown_forward_mirror_key_is_rejected(tmp_path: Path, key: object) -> None:
+    section = {"album_prefix": "Photos/", key: "x"}
+    with pytest.raises(ConfigError, match=f"Unknown .*forward_mirror.*{key}"):
+        load_config(_mirror_cfg(tmp_path.resolve(), section))
+
+
+NFC_PREFIX = unicodedata.normalize("NFC", "Fotoalbén/")
+NFD_PREFIX = unicodedata.normalize("NFD", NFC_PREFIX)
+
+
+@pytest.mark.parametrize(
+    ("forward", "managed"),
+    [
+        ("Photos/", "Photos/"),
+        ("Photos/", "Photos/Immich/"),
+        ("Photos/Mac/", "Photos/"),
+        ("Photos/", "Pho"),
+        ("Photos/", "PHOTOS/"),
+        ("photos/mac/", "Photos/"),
+        ("Straße/", "STRASSE/"),
+        (NFC_PREFIX, NFD_PREFIX),
+        (NFD_PREFIX, NFC_PREFIX.upper() + "Immich/"),
+    ],
+)
+def test_overlapping_prefixes_are_rejected(tmp_path: Path, forward: str, managed: str) -> None:
+    path = _mirror_cfg(tmp_path.resolve(), {"album_prefix": forward}, ["Immich/", managed])
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(path)
+    assert "forward_mirror.album_prefix" in str(excinfo.value)
+    assert "photos.managed_album_prefixes" in str(excinfo.value)
+
+
+def test_default_forward_prefix_is_checked_for_overlap_too(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError, match=r"photos\.managed_album_prefixes"):
+        load_config(_mirror_cfg(tmp_path.resolve(), {}, ["Photos/"]))
+
+
+@pytest.mark.parametrize("managed", [[], ["Immich/"], ["Photos-Immich/", "Photo/"]])
+def test_separate_prefixes_are_accepted(tmp_path: Path, managed: list[str]) -> None:
+    cfg = load_config(_mirror_cfg(tmp_path.resolve(), {}, managed))
+    assert cfg.forward_mirror == ForwardMirrorConfig()
+    assert cfg.photos.managed_album_prefixes == tuple(managed)
+
+
+@pytest.mark.parametrize("starter", [render_default_config(), render_profile_config("archive")])
+def test_starter_config_shows_forward_mirror_only_as_a_comment(
+    tmp_path: Path, starter: str
+) -> None:
+    assert "forward_mirror" not in yaml.safe_load(starter)
+    commented = '# forward_mirror:\n#   album_prefix: "Photos/"\n'
+    assert starter.count(commented) == 1
+    enabled = starter.replace(commented, 'forward_mirror:\n  album_prefix: "Photos/"\n')
+    cfg = load_config(_write_cfg(tmp_path.resolve() / "on.yaml", enabled))
+    assert cfg.forward_mirror == ForwardMirrorConfig()
