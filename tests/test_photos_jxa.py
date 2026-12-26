@@ -4,6 +4,7 @@ import ast
 import contextlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -30,10 +31,15 @@ from cloudalbumsync.models import (
 )
 from cloudalbumsync.photos_jxa import (
     JXA_APPLY_SCRIPT,
+    SNAPSHOT_FILE,
     SNAPSHOT_PY_SNIPPET,
+    SNAPSHOT_SHA_FILE,
+    _load_snapshot_file,
     apply_jxa_batches,
+    read_photos_snapshot,
     refresh_photos_snapshot,
     run_photokit_removals,
+    snapshot_watermark,
 )
 from cloudalbumsync.reconciler import compute_op_hash, reconcile_operations
 
@@ -243,6 +249,130 @@ def test_refresh_photos_snapshot_tracks_sha_change(tmp_path: Path) -> None:
     assert U1 in snap1 and ref1 is True and chg1 is True
     assert U1 in snap2 and ref2 is False and chg2 is False
     assert snap3[U1].favorite is True and ref3 is True and chg3 is True
+
+
+def _snapshot_runner(stdout: str = "", *, returncode: int = 0, stderr: str = "") -> MagicMock:
+    return MagicMock(
+        return_value=subprocess.CompletedProcess(
+            args=[], returncode=returncode, stdout=stdout, stderr=stderr
+        )
+    )
+
+
+@pytest.fixture
+def _stub_osxphotos_binary(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = "cloudalbumsync.photos_jxa."
+    monkeypatch.setattr(module + "resolve_trusted_binary", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(module + "resolve_osxphotos_python", lambda _bin: "/usr/bin/python3")
+
+
+@pytest.mark.usefixtures("_stub_osxphotos_binary")
+def test_read_photos_snapshot_leaves_the_saved_snapshot_alone(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    saved = json.dumps({U1: {"uuid": U1, "albums": ["Old"], "album_paths": [["Old"]]}})
+    live = json.dumps({U2: {"uuid": U2, "albums": ["New"], "album_paths": [["Folder", "New"]]}})
+    refresh_photos_snapshot(cfg, force=True, runner=_snapshot_runner(saved))
+    for name in (SNAPSHOT_FILE, SNAPSHOT_SHA_FILE):
+        os.utime(cfg.state_dir / name, (1234.0, 1234.0))
+    before = {
+        path.name: (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino)
+        for path in cfg.state_dir.iterdir()
+    }
+
+    snapshot = read_photos_snapshot(cfg, runner=_snapshot_runner(live))
+
+    assert list(snapshot) == [U2]
+    assert snapshot[U2].album_paths == (("Folder", "New"),)
+    after = {
+        path.name: (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino)
+        for path in cfg.state_dir.iterdir()
+    }
+    assert after == before
+    assert {SNAPSHOT_FILE, SNAPSHOT_SHA_FILE} <= set(before)
+    assert snapshot_watermark(cfg.state_dir) == 1234.0
+
+
+@pytest.mark.usefixtures("_stub_osxphotos_binary")
+def test_read_photos_snapshot_does_not_create_the_state_dir(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    assert read_photos_snapshot(cfg, runner=_snapshot_runner("{}")) == {}
+    assert not cfg.state_dir.exists()
+
+
+@pytest.mark.usefixtures("_stub_osxphotos_binary")
+def test_read_and_refresh_run_the_same_command_and_return_the_same_items(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    payload = json.dumps({U1: {"uuid": U1, "album_paths": [["A", "B"]], "favorite": True}})
+    read_runner, refresh_runner = _snapshot_runner(payload), _snapshot_runner(payload)
+    snapshot = read_photos_snapshot(cfg, runner=read_runner)
+    refreshed = refresh_photos_snapshot(cfg, force=True, runner=refresh_runner)
+    assert refreshed == (snapshot, True, True)
+    assert read_runner.call_args == refresh_runner.call_args
+    assert (cfg.state_dir / SNAPSHOT_FILE).read_text(encoding="utf-8") == payload
+
+
+@pytest.mark.usefixtures("_stub_osxphotos_binary")
+def test_read_and_refresh_report_the_same_osxphotos_failure(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    runner = _snapshot_runner(returncode=1, stderr="no access\n")
+    message = r"^PhotosDB snapshot failed \(exit=1\): no access$"
+    with pytest.raises(MetadataBridgeError, match=message):
+        read_photos_snapshot(cfg, runner=runner)
+    with pytest.raises(MetadataBridgeError, match=message):
+        refresh_photos_snapshot(cfg, force=True, runner=runner)
+    assert not cfg.state_dir.exists()
+
+
+def test_snapshot_saved_by_an_earlier_version_has_unknown_album_paths(tmp_path: Path) -> None:
+    rows = {
+        U1: {"uuid": U1, "albums": ["Trips"]},
+        U2: {"uuid": U2, "albums": [], "album_paths": []},
+    }
+    (tmp_path / SNAPSHOT_FILE).write_text(json.dumps(rows), encoding="utf-8")
+    items = _load_snapshot_file(tmp_path.resolve())
+    assert items[U1].albums == ("Trips",)
+    assert items[U1].album_paths is None
+    assert items[U2].album_paths == ()
+    assert items[U1].to_dict()["album_paths"] is None
+    assert items[U2].to_dict()["album_paths"] == []
+
+
+def test_album_paths_do_not_affect_confirmation_or_tombstones(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(tmp_path.resolve() / "state")
+    ledger.append_entries(
+        [
+            LedgerEntry(
+                uuid=U1,
+                op_hash="h1",
+                status="pending_sqlite_visibility",
+                timestamp=1.0,
+                albums_added=("Immich/Trips",),
+            )
+        ]
+    )
+    all_paths: list[tuple[tuple[str, ...], ...] | None] = [
+        None,
+        (("Immich/Trips",),),
+        (("Immich", "Trips"), ("Trips",)),
+        (),
+    ]
+    for watermark, paths in enumerate(all_paths, start=1):
+        item = PhotoSnapshotItem(
+            uuid=U1,
+            original_filename="a.heic",
+            date="2026-12-23",
+            albums=("Immich/Trips",),
+            album_paths=paths,
+        )
+        result = ledger.reconcile_snapshot_confirmation(
+            {U1: item}, watermark=float(watermark), now_ts=float(watermark)
+        )
+        assert result == (0, set())
+    assert ledger.load_tombstones() == set()
+    assert [e.status for e in ledger.read_entries()] == [
+        "pending_sqlite_visibility",
+        "confirmed_in_sqlite",
+    ]
 
 
 def test_run_photokit_removals_timeout_retains_intents(tmp_path: Path) -> None:
@@ -650,12 +780,41 @@ def test_snapshot_snippet_adds_joined_folder_paths_and_keeps_plain_titles(
     assert items[U2]["mod_ts"] == 0.0
 
 
+def test_snapshot_snippet_lists_exact_album_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    photos = [
+        _StubPhoto(
+            U1,
+            [
+                _StubAlbumInfo("Trips", ["Work"]),
+                _StubAlbumInfo("Trips", ["Family", "2026"]),
+                _StubAlbumInfo("Trips", ["Work"]),
+                _StubAlbumInfo("Flat", []),
+                _StubAlbumInfo("Work/Trips", []),
+                _StubAlbumInfo("Leaf", ["Bad/Folder"]),
+            ],
+        ),
+        _StubPhoto(U2, []),
+    ]
+    items = _run_snapshot_snippet(monkeypatch, photos)
+    # Albums with the same folders and title count as one.
+    assert items[U1]["album_paths"] == [
+        ["Bad/Folder", "Leaf"],
+        ["Family", "2026", "Trips"],
+        ["Flat"],
+        ["Work", "Trips"],
+        ["Work/Trips"],
+    ]
+    assert items[U1]["albums"] == ["Family/2026/Trips", "Flat", "Leaf", "Trips", "Work/Trips"]
+    assert items[U2]["album_paths"] == []
+
+
 def test_snapshot_snippet_tolerates_missing_album_info(monkeypatch: pytest.MonkeyPatch) -> None:
     photo = _StubPhoto(U1, [])
     photo.albums = ["Immich/Trips"]
     photo.album_info = None  # type: ignore[assignment]
     items = _run_snapshot_snippet(monkeypatch, [photo])
     assert items[U1]["albums"] == ["Immich/Trips"]
+    assert items[U1]["album_paths"] is None  # unknown, not "in no album"
 
 
 def test_snapshot_snippet_keeps_nfd_folder_spelling(monkeypatch: pytest.MonkeyPatch) -> None:

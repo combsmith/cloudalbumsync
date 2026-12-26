@@ -171,7 +171,7 @@ class ProblemAssetRecord:
 
 @dataclass(frozen=True)
 class PhotoSnapshotItem:
-    """Six-field fast PhotosDB snapshot record."""
+    """Fast PhotosDB snapshot record."""
 
     uuid: str
     original_filename: str
@@ -180,6 +180,9 @@ class PhotoSnapshotItem:
     keywords: tuple[str, ...] = ()
     favorite: bool = False
     mod_ts: float = 0.0
+    # One `(*folders, title)` per album. None means not recorded (snapshot from an earlier version),
+    # while an empty tuple means the photo is in no album.
+    album_paths: tuple[tuple[str, ...], ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonify_dict(asdict(self))
