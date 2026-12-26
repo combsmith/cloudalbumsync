@@ -12,8 +12,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -25,7 +27,20 @@ from ._safe_io import (
     validate_ssh_host,
     validate_ssh_user,
 )
+from .archive_manifest import (
+    MANIFEST_NAME,
+    MAX_MANIFEST_BYTES,
+    ArchiveManifest,
+    build_manifest,
+    content_digest,
+    decode_manifest,
+    merge_manifests,
+    read_manifest,
+    write_manifest,
+)
 from .exceptions import (
+    ArchiveManifestError,
+    ArchiveManifestVersionError,
     RemoteLibraryMismatchError,
     SkipListAbortError,
     TransferError,
@@ -39,6 +54,7 @@ from .models import (
     SyncedAssetRecord,
     TransferRunResult,
 )
+from .photos_jxa import load_saved_snapshot, snapshot_watermark
 from .sync_db import (
     SyncStateStore,
     is_valid_uuid,
@@ -52,6 +68,8 @@ LAST_BACKUP_STAMP = ".last_db_backup"
 _HASH_CHUNK_BYTES = 1 << 20
 SSH_CONNECTION_FAILED_EXIT = 255
 MARKER_CHECK_TIMEOUT_SECONDS = 20
+MANIFEST_UPLOAD_FILE = "cas-manifest.upload.json"
+MANIFEST_READ_TIMEOUT_SECONDS = 600  # tens of MB for a large library, maybe over a slow link
 RSYNC_EXCLUDES: tuple[str, ...] = (
     "--exclude=.DS_Store",
     "--exclude=._*",
@@ -101,6 +119,7 @@ def build_rsync_cmd(
     remote_dest: str,
     *,
     whole_file: bool = False,
+    ignore_times: bool = False,
 ) -> list[str]:
     """Build an openrsync-compatible command (no GNU `--info` or `--no-perms` flags)."""
     rsync_bin = resolve_trusted_binary("rsync")
@@ -112,6 +131,8 @@ def build_rsync_cmd(
     flags = (
         ["-a", "--whole-file"] if whole_file else ["-a", "--stats", "--partial", *RSYNC_EXCLUDES]
     )
+    if ignore_times:
+        flags.append("--ignore-times")
     src = f"{src_dir}/" if src_dir.is_dir() else str(src_dir)
     cmd = [rsync_bin, *flags, "-e", rsh, "--", src, f"{user}@{host}:{dest_path}"]
     if whole_file and sys.platform == "darwin":
@@ -774,6 +795,303 @@ def maybe_backup_export_db(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+@dataclass(frozen=True, slots=True)
+class RemoteManifest:
+    """Result of reading `cas-manifest.json` on the NAS.
+
+    `state` is `present`, `missing` (or empty), `damaged`, `unsupported_version`, `unreadable`, or
+    `unreachable`. Only `present` has a `manifest`, which can still belong to another library.
+    """
+
+    state: str
+    manifest: ArchiveManifest | None = None
+
+
+def remote_manifest_path(config: AppConfig) -> str:
+    """Return the validated path of `cas-manifest.json` on the NAS."""
+    return validate_remote_posix_path(f"{config.nas.remote_path.rstrip('/')}/{MANIFEST_NAME}")
+
+
+def _run_bounded_cat(cmd: list[str], timeout: float) -> tuple[str, int, bytes, str]:
+    """Run `cat` with a hard stdout byte cap and wall-clock timeout, reaping on abort."""
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+    except OSError:
+        return ("unreachable", SSH_CONNECTION_FAILED_EXIT, b"", "")
+    timed_out = False
+
+    def _kill() -> None:
+        nonlocal timed_out
+        timed_out = True
+        proc.kill()
+
+    timer = threading.Timer(timeout, _kill)
+    timer.start()
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        data = proc.stdout.read(MAX_MANIFEST_BYTES + 1)
+        if len(data) > MAX_MANIFEST_BYTES:
+            proc.kill()
+            proc.wait()
+            return ("oversized", 0, b"", "")
+        stderr = proc.stderr.read(4096).decode("utf-8", "replace")
+        rc = proc.wait()
+        if timed_out:
+            return ("unreachable", SSH_CONNECTION_FAILED_EXIT, b"", "")
+        return ("ok", rc, data, stderr)
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+
+def read_remote_manifest(
+    config: AppConfig,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout: float = MANIFEST_READ_TIMEOUT_SECONDS,
+) -> RemoteManifest:
+    """Read and check the manifest on the NAS over hardened SSH, without changing anything."""
+    cmd = build_ssh_cmd(config, ["cat", remote_manifest_path(config)])
+    if runner is subprocess.run:
+        status, returncode, raw_bytes, stderr = _run_bounded_cat(cmd, timeout)
+        if status == "unreachable":
+            return RemoteManifest("unreachable")
+        if status == "oversized":
+            return RemoteManifest("damaged")
+    else:
+        try:
+            res = runner(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                # Keeps invalid bytes, so that the strict reader refuses them.
+                encoding="utf-8",
+                errors="surrogateescape",
+                timeout=timeout,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return RemoteManifest("unreachable")
+        returncode = res.returncode
+        stderr = res.stderr or ""
+        raw_bytes = res.stdout.encode("utf-8", "surrogateescape")
+    if returncode == SSH_CONNECTION_FAILED_EXIT:
+        return RemoteManifest("unreachable")
+    if returncode != 0:
+        missing = "no such file" in stderr.lower()
+        return RemoteManifest("missing" if missing else "unreadable")
+    if not raw_bytes:
+        return RemoteManifest("missing")
+    try:
+        manifest = decode_manifest(raw_bytes)
+    except ArchiveManifestVersionError:
+        return RemoteManifest("unsupported_version")
+    except ArchiveManifestError:
+        return RemoteManifest("damaged")
+    return RemoteManifest("present", manifest)
+
+
+class _ManifestSkipped(Exception):
+    """Ends the manifest step with a status and a warning free of private names."""
+
+    def __init__(self, status: str, warning: str) -> None:
+        super().__init__(warning)
+        self.status = status
+        self.warning = warning
+
+
+_UNTRUSTED_REASONS = {
+    "missing": "changed while it was being read",
+    "damaged": "is damaged",
+    "unreadable": "cannot be read",
+}
+
+
+_REPLACE_HINT = "check it, or delete it on the NAS and sync again to create a new one"
+
+
+def _untrusted(reason: str, fix: str = _REPLACE_HINT) -> _ManifestSkipped:
+    return _ManifestSkipped(
+        "skipped_untrusted_remote",
+        f"{MANIFEST_NAME} on the NAS {reason} and was not replaced; {fix}",
+    )
+
+
+def _manifest_failed(reason: str) -> _ManifestSkipped:
+    return _ManifestSkipped(
+        "failed", f"{MANIFEST_NAME} was not updated on the NAS ({reason}); the next run tries again"
+    )
+
+
+def _remote_manifest_exists(
+    config: AppConfig, runner: Callable[..., subprocess.CompletedProcess[str]]
+) -> bool:
+    """True when the NAS has a manifest that is not empty."""
+    res = runner(
+        build_ssh_cmd(config, ["test", "-s", remote_manifest_path(config)]),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=MARKER_CHECK_TIMEOUT_SECONDS,
+        check=False,
+    )
+    if res.returncode not in (0, 1):
+        raise _manifest_failed(f"SSH check, exit={res.returncode}")
+    return res.returncode == 0
+
+
+def _fetch_trusted_manifest(
+    config: AppConfig,
+    library_uuid: str,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> ArchiveManifest:
+    """Read the manifest on the NAS, or stop the step because it must not be overwritten."""
+    remote = read_remote_manifest(config, runner=runner)
+    if remote.state == "unreachable":
+        raise _manifest_failed("connection lost while reading it")
+    if remote.state == "unsupported_version":
+        raise _untrusted(
+            "was written by a newer version of CloudAlbumSync", "update CloudAlbumSync"
+        )
+    if remote.manifest is None:
+        raise _untrusted(_UNTRUSTED_REASONS[remote.state])
+    if remote.manifest.library_uuid.upper() != library_uuid.upper():
+        raise _untrusted("belongs to another Photos library")
+    return remote.manifest
+
+
+def _read_local_manifest(state: PinnedDir, library_uuid: str) -> ArchiveManifest | None:
+    try:
+        manifest = read_manifest(state)
+    except (OSError, ArchiveManifestError, UnsafePathError):
+        return None
+    return manifest if manifest.library_uuid.upper() == library_uuid.upper() else None
+
+
+def _manifest_destination(config: AppConfig) -> str:
+    """Identify the NAS folder without storing its host or path in readable form."""
+    raw = json.dumps([config.nas.host, config.nas.port, remote_manifest_path(config)])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _read_uploaded_digest(state: PinnedDir, destination: str) -> str | None:
+    """Digest of the last upload to `destination`.
+
+    Empty after an upload that did not finish, None if nothing was uploaded there.
+    """
+    try:
+        raw = json.loads(state.read_text(MANIFEST_UPLOAD_FILE))
+    except (OSError, ValueError, UnsafePathError):
+        return None
+    if not isinstance(raw, dict) or raw.get("destination") != destination:
+        return None
+    digest = raw.get("digest")
+    return digest if isinstance(digest, str) else None
+
+
+def _save_uploaded_digest(state: PinnedDir, destination: str, digest: str) -> None:
+    record = {"destination": destination, "digest": digest}
+    state.write_atomic(MANIFEST_UPLOAD_FILE, json.dumps(record, sort_keys=True) + "\n")
+
+
+def _upload_manifest(
+    config: AppConfig, runner: Callable[..., subprocess.CompletedProcess[str]]
+) -> None:
+    """Send the local copy; rsync writes a temporary file and renames it over the old one."""
+    source = config.state_dir / MANIFEST_NAME
+    try:
+        res = runner(
+            build_rsync_cmd(
+                config, source, remote_manifest_path(config), whole_file=True, ignore_times=True
+            ),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=config.nas.transfer_timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise _manifest_failed("upload timed out") from None
+    if res.returncode != 0:
+        raise _manifest_failed(f"rsync, exit={res.returncode}")
+
+
+def _sync_manifest(
+    config: AppConfig,
+    store: SyncStateStore,
+    library_uuid: str,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> str:
+    snapshot = load_saved_snapshot(config.state_dir)
+    if not snapshot:
+        return "skipped_no_snapshot"
+    if any(item.album_paths is None for item in snapshot.values()):
+        return "skipped_outdated_snapshot"
+
+    destination = _manifest_destination(config)
+    with PinnedDir(config.state_dir) as state:
+        local = _read_local_manifest(state, library_uuid)
+        uploaded = None if local is None else _read_uploaded_digest(state, destination)
+        on_nas = _remote_manifest_exists(config, runner)
+        previous = local
+        if on_nas and uploaded is None:
+            # Not known to be our last upload: it may hold entries that exist nowhere else.
+            remote = _fetch_trusted_manifest(config, library_uuid, runner)
+            uploaded = content_digest(remote)
+            previous = remote if local is None else merge_manifests(local, remote)
+
+        manifest = build_manifest(
+            library_uuid=library_uuid,
+            generated_at=time.time(),
+            synced=store.list_synced().values(),
+            snapshot=snapshot,
+            snapshot_ts=snapshot_watermark(config.state_dir),
+            previous=previous,
+        )
+        digest = content_digest(manifest)
+        if previous is not None and content_digest(previous) == digest:
+            manifest = replace(manifest, generated_at=previous.generated_at)
+        if on_nas and uploaded == digest:
+            if previous is not local:
+                write_manifest(state, manifest)
+                _save_uploaded_digest(state, destination, digest)
+            return "unchanged"
+
+        write_manifest(state, manifest)
+        # An upload that fails may still have arrived, so the old digest no longer counts.
+        _save_uploaded_digest(state, destination, "")
+        _upload_manifest(config, runner)
+        _save_uploaded_digest(state, destination, digest)
+    return "ok"
+
+
+def update_archive_manifest(
+    config: AppConfig,
+    store: SyncStateStore,
+    library_uuid: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> tuple[str, tuple[str, ...]]:
+    """Upload `cas-manifest.json` when its content changed or the NAS has none (ADR-0006).
+
+    Returns the status and warnings, and never raises: the photos are already on the NAS.
+    """
+    try:
+        return _sync_manifest(config, store, library_uuid, runner), ()
+    except _ManifestSkipped as exc:
+        return exc.status, (exc.warning,)
+    except Exception as exc:  # any problem here must not fail a finished transfer
+        # Only the type: the message can contain private names or paths.
+        failed = _manifest_failed(type(exc).__name__)
+        return failed.status, (failed.warning,)
+
+
 def run_transfer(
     config: AppConfig,
     store: SyncStateStore,
@@ -787,18 +1105,29 @@ def run_transfer(
     warnings = verify_remote_library_marker(config, library_uuid, dry_run=dry_run, runner=runner)
     pre_manifest = capture_spool_manifest(config.spool.dir)
     if not pre_manifest:
+        manifest_status, manifest_warnings = (
+            ("dry_run", ())
+            if dry_run
+            else update_archive_manifest(config, store, library_uuid, runner=runner)
+        )
         bak_status = (
             "dry_run"
             if dry_run
             else maybe_backup_export_db(config, library_uuid, runner=runner, sleeper=sleeper)
         )
         return TransferRunResult(
-            status="empty_spool", db_backup_status=bak_status, warnings=warnings
+            status="empty_spool",
+            db_backup_status=bak_status,
+            manifest_status=manifest_status,
+            warnings=warnings + manifest_warnings,
         )
 
     if dry_run:
         return TransferRunResult(
-            status="dry_run", files_transferred=len(pre_manifest), warnings=warnings
+            status="dry_run",
+            files_transferred=len(pre_manifest),
+            manifest_status="dry_run",
+            warnings=warnings,
         )
 
     rsync_cmd = build_rsync_cmd(config, config.spool.dir, config.nas.remote_path.rstrip("/") + "/")
@@ -844,6 +1173,9 @@ def run_transfer(
     if pruned_rels and export_sigs:
         remaining = {rel: ent for rel, ent in export_sigs.items() if rel not in pruned_rels}
         save_export_signatures(config.state_dir, remaining)
+    manifest_status, manifest_warnings = update_archive_manifest(
+        config, store, library_uuid, runner=runner
+    )
     bak_status = maybe_backup_export_db(config, library_uuid, runner=runner, sleeper=sleeper)
     return TransferRunResult(
         status="ok",
@@ -852,5 +1184,6 @@ def run_transfer(
         files_kept_changed=pre_prune_changed + kept_changed,
         synced_uuids_updated=updated,
         db_backup_status=bak_status,
-        warnings=warnings,
+        manifest_status=manifest_status,
+        warnings=warnings + manifest_warnings,
     )

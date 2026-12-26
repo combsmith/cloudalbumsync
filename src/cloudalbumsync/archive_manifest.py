@@ -1,4 +1,4 @@
-"""Records, writer and strict reader of the archive manifest `cas-manifest.json` (ADR-0006).
+"""Records, builder, writer and strict reader of `cas-manifest.json` (ADR-0006).
 
 The manifest lists every archived photo with its files, albums, keywords and favorite flag. This
 module has no network, SSH or Photos access. Error messages name the damaged field by position
@@ -9,13 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NoReturn
 
 from ._safe_io import PinnedDir, is_timestamp
 from .album_paths import AlbumPath
 from .exceptions import ArchiveManifestFormatError, ArchiveManifestVersionError
+from .models import PhotoSnapshotItem, SyncedAssetRecord
 from .sync_db import is_valid_uuid
 
 MANIFEST_NAME = "cas-manifest.json"
@@ -65,6 +67,72 @@ class ArchiveManifest:
     generated_at: float
     assets: tuple[ManifestAsset, ...]
     schema_version: int = SCHEMA_VERSION
+
+
+def build_manifest(
+    *,
+    library_uuid: str,
+    generated_at: float,
+    synced: Iterable[SyncedAssetRecord],
+    snapshot: Mapping[str, PhotoSnapshotItem],
+    snapshot_ts: float,
+    previous: ArchiveManifest | None,
+) -> ArchiveManifest:
+    """List every synced photo and every photo of `previous`, whose files stay on the NAS.
+
+    `snapshot_ts` is the time at which `snapshot` was saved. Every snapshot item must have
+    `album_paths`.
+    """
+    known = {} if previous is None else {asset.uuid: asset for asset in previous.assets}
+    records = {record.uuid.upper(): record for record in synced}
+    assets = [
+        _with_snapshot(_from_record(record, known.get(uuid), snapshot_ts), snapshot.get(uuid))
+        for uuid, record in records.items()
+    ]
+    assets += [
+        _with_snapshot(replace(asset, in_library=False), snapshot.get(uuid))
+        for uuid, asset in known.items()
+        if uuid not in records
+    ]
+    return ArchiveManifest(library_uuid, generated_at, tuple(assets))
+
+
+def merge_manifests(first: ArchiveManifest, second: ArchiveManifest) -> ArchiveManifest:
+    """Return `first` plus the photos and metadata that only `second` has."""
+    merged = {asset.uuid: asset for asset in second.assets}
+    for asset in first.assets:
+        other = merged.get(asset.uuid)
+        if asset.metadata is None and other is not None:
+            asset = replace(asset, metadata=other.metadata)
+        merged[asset.uuid] = asset
+    return replace(first, assets=tuple(merged.values()))
+
+
+def _from_record(
+    record: SyncedAssetRecord, known: ManifestAsset | None, snapshot_ts: float
+) -> ManifestAsset:
+    """Describe a synced photo as if it is not in the snapshot."""
+    metadata = None if known is None else known.metadata
+    return ManifestAsset(
+        uuid=record.uuid.upper(),
+        relpaths=record.exported_relpaths,
+        apple_mod_ts=record.apple_mod_ts,
+        metadata_sig=record.metadata_sig,
+        metadata=metadata,
+        # A photo no snapshot has shown yet, archived after this one, was added in between.
+        in_library=metadata is None and record.synced_at >= snapshot_ts,
+    )
+
+
+def _with_snapshot(asset: ManifestAsset, item: PhotoSnapshotItem | None) -> ManifestAsset:
+    if item is None:
+        return asset
+    metadata = AssetMetadata(
+        albums=tuple(AlbumPath(path[:-1], path[-1]) for path in item.album_paths or ()),
+        keywords=item.keywords,
+        favorite=item.favorite,
+    )
+    return replace(asset, metadata=metadata, in_library=True)
 
 
 def encode_manifest(manifest: ArchiveManifest) -> bytes:

@@ -409,6 +409,14 @@ def _load_snapshot_file(state_dir: Path) -> dict[str, PhotoSnapshotItem]:
         return _parse_snapshot(pinned.read_text(SNAPSHOT_FILE))
 
 
+def load_saved_snapshot(state_dir: Path) -> dict[str, PhotoSnapshotItem]:
+    """Return the saved snapshot without refreshing it; empty if it is missing or damaged."""
+    try:
+        return _load_snapshot_file(state_dir)
+    except (OSError, ValueError, TypeError, AttributeError, UnsafePathError):
+        return {}
+
+
 def _parse_album_paths(value: list[list[str]] | None) -> tuple[tuple[str, ...], ...] | None:
     """Keep a missing field (snapshot from an earlier version) distinct from "in no album"."""
     if value is None:
