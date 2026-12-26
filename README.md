@@ -138,7 +138,7 @@
 | `cas doctor [--redact] [--json] [--probe-remote]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity, profiles that share paths) and show a fix for each NAS or Immich finding |
 | `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only |
 | `cas doctor --schema-fingerprint` | Print only the layout of your Photos database as JSON, safe to post in public (see [below](#sharing-your-photos-database-layout)) |
-| `cas restore --verify [--json]` | Check how much of your files, albums and favorites the archive on the NAS could restore, without changing anything (see [below](#checking-what-the-archive-can-restore)) |
+| `cas restore --verify [--json]` | Check how much of your files, keywords, albums and favorites the archive on the NAS could restore, without changing anything (see [below](#checking-what-the-archive-can-restore)) |
 | `cas restore --verify --sandbox [--json]` | Show an example of this check with made-up data |
 | `cas launchd {render,install,uninstall,status}` | Manage the `Aqua` LaunchAgents of the default configuration, or of one profile with `--profile`; `install` also records the Python binary that holds your privacy grants |
 | `cas launchd {uninstall,status} --all` | Do this for the default configuration and every named profile, including profiles whose file was deleted |
@@ -349,13 +349,30 @@ After each successful `cas sync`, `cas transfer` or `cas flush`, CloudAlbumSync 
 
 - **Files:** every file listed in `cas-manifest.json` is looked up on the NAS. It counts as recovered if it exists and is not empty. Its content is not compared.
 - **Albums and favorites:** what Photos has now is compared with `cas-manifest.json`. Changes made since the last sync show as missing, so run `cas sync` first.
-- **Keywords:** shown as not checked.
+- **Keywords:** the check reads every `.xmp` sidecar on the NAS, so you know that other photo software can find your keywords without CloudAlbumSync. A keyword counts as recovered if a sidecar or `cas-manifest.json` has it. The report also shows how many were found only in the manifest. Changes made since the last sync show as missing here too.
+- **Sidecars:** a sidecar is counted as unreadable if it is missing, empty, damaged or larger than 1 MiB, if its permissions prevent reading, or if it contains a document type or entity declaration. This never stops the check. Photos exported without a sidecar (`spool.sidecar_xmp: false`) are counted separately and are not an error.
 - **Not verified:** the NAS gave no clear answer, or the check reached its limit of 30 minutes. An album is also not verified if Photos does not report its folders.
 - **Shown separately:** photos that are not archived yet, and archived photos that are no longer in your library. Neither changes a percentage or the exit code.
 
 The report shows when `cas-manifest.json` last changed. An old date is normal if nothing changed since. `--json` lists every missing item; the text report shows up to five per field.
 
-The exit code is 0 only if files, albums and favorites were fully recovered and verified, and 1 otherwise. It is also 1, with a message, if the check cannot run: for example, the NAS cannot be reached, the folder belongs to another library, or the manifest is missing, damaged or from a newer version. With `--sandbox`, it is always 0.
+The exit code is 0 only if files, keywords, albums and favorites were fully recovered and verified, and 1 otherwise. It is also 1, with a message, if the check cannot run: for example, the NAS cannot be reached, the folder belongs to another library, or the manifest is missing, damaged or from a newer version. With `--sandbox`, it is always 0.
+
+### What Is Not Checked
+
+- Whether a photo or video opens, or still has the content that was sent. `cas doctor --probe-remote` compares the size of a sample of files.
+- Titles, descriptions, people, places, album order and smart albums.
+- An actual restore. To test one, copy a few photos and their `.xmp` files from the NAS to another folder and open them in the photo software you would use.
+
+### What to Do About Gaps
+
+| Gap | What to do |
+| --- | --- |
+| Album, keyword or favorite missing | Run `cas sync`, then check again. |
+| File or sidecar missing | Look for moved or deleted files, or restore them from a NAS snapshot or backup. Unchanged photos are not sent again. |
+| Sidecar unreadable, but its file exists | Restore the `.xmp` file from a NAS snapshot or backup. Until then, its keywords are only in the manifest. |
+| Many keywords found only in the manifest | Immich or other software may have rewritten the sidecars; see [Read-Only or Read-Write Mount](#read-only-or-read-write-mount). It is also normal for photos exported without a sidecar. |
+| Not verified | Run `cas doctor --probe-remote` to check the connection, then try again when the NAS is less busy. |
 
 ## Read-Only or Read-Write Mount
 

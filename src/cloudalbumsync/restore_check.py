@@ -62,9 +62,10 @@ class FieldResult:
     missing: tuple[MissingItem, ...]
     not_verified: int
     manifest_only: int | None = None
-    """Keywords only: recovered ones found in the manifest but not in a sidecar read.
+    """Keywords only: recovered ones found in the manifest, but in no sidecar of the photo.
 
-    Supplementary; already part of `recovered`. None for fields without this count."""
+    Leaves out photos with a sidecar that is not verified. Supplementary; already part of
+    `recovered`. None for fields without this count."""
     checked: bool = True
     """False if the field was left out of the check; every count is then 0."""
 
@@ -94,10 +95,33 @@ NOT_CHECKED = FieldResult(0, (), 0, checked=False)
 
 
 @dataclass(frozen=True, slots=True)
+class SidecarCounts:
+    """Sidecars listed in the manifest, including those of photos that left the library.
+
+    `unreadable` ones are missing, damaged or refused. The NAS gave no clear answer about those
+    that are `not_verified`. `photos_without` counts photos that were archived without a sidecar.
+    """
+
+    read: int
+    unreadable: int
+    not_verified: int
+    photos_without: int
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "read": self.read,
+            "unreadable": self.unreadable,
+            "not_verified": self.not_verified,
+            "photos_without_sidecar": self.photos_without,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class RestoreReport:
     """Result per field for archived photos, and the number of live photos not archived yet.
 
-    `archive_only` is the result of `check_archive_only`, or None if that was not run.
+    `archive_only` and `sidecars` are the results of `check_archive_only` and `count_sidecars`, or
+    None if that was not run.
     """
 
     files: FieldResult
@@ -107,6 +131,7 @@ class RestoreReport:
     not_archived: int
     manifest_changed_at: float
     archive_only: FieldResult | None = None
+    sidecars: SidecarCounts | None = None
     sandbox: bool = False
 
     @property
@@ -129,6 +154,7 @@ class RestoreReport:
             "manifest_changed_at": self.manifest_changed_at,
             "fields": {name: result.to_dict() for name, result in self.fields.items()},
             "archive_only": self.archive_only.to_dict() if self.archive_only else None,
+            "sidecars": self.sidecars.to_dict() if self.sidecars else None,
             "not_archived": self.not_archived,
         }
 
@@ -156,12 +182,15 @@ def compare_archive(
     files: FileCheck,
     sidecar_keywords: Mapping[str, Collection[str]] | None,
     live: Mapping[str, PhotoSnapshotItem],
+    *,
+    unreadable: Collection[str] = (),
 ) -> RestoreReport:
     """Compare the archive with the live library.
 
     `sidecar_keywords` holds the keywords of each sidecar that was read, by manifest path. Leave
     out a sidecar that could not be read; an empty collection means that it has no keywords. Pass
-    None to leave keywords out of the check.
+    None to leave keywords out of the check. `unreadable` names the sidecars that exist but are
+    damaged or refused, as opposed to those without a clear answer.
     """
     assets = {asset.uuid.upper(): asset for asset in manifest.assets}
     photos = {photo.uuid.upper(): photo for photo in live.values()}
@@ -171,7 +200,7 @@ def compare_archive(
         photo, asset = photos[uuid], assets[uuid]
         _check_files(by_file, photo, asset, files)
         if sidecar_keywords is not None:
-            _check_keywords(by_keyword, photo, asset, files, sidecar_keywords)
+            _check_keywords(by_keyword, photo, asset, files, sidecar_keywords, unreadable)
         _check_favorite(by_favorite, photo, asset)
         _check_albums(by_album, photo, asset)
     return RestoreReport(
@@ -181,6 +210,31 @@ def compare_archive(
         albums=by_album.result(),
         not_archived=len(photos.keys() - assets.keys()),
         manifest_changed_at=manifest.generated_at,
+    )
+
+
+def count_sidecars(
+    manifest: ArchiveManifest,
+    files: FileCheck,
+    sidecar_keywords: Mapping[str, Collection[str]],
+    unreadable: Collection[str] = (),
+) -> SidecarCounts:
+    """Count every listed sidecar, also those of photos that are no longer in the library.
+
+    The arguments are the same as for `compare_archive`.
+    """
+    listed = {rel for asset in manifest.assets for rel in asset.relpaths if is_sidecar(rel)}
+    read = listed & sidecar_keywords.keys()
+    failed = (listed - read) & files.missing.union(unreadable)
+    return SidecarCounts(
+        read=len(read),
+        unreadable=len(failed),
+        not_verified=len(listed) - len(read) - len(failed),
+        # A photo without any recorded file is already reported as missing.
+        photos_without=sum(
+            bool(asset.relpaths) and not any(map(is_sidecar, asset.relpaths))
+            for asset in manifest.assets
+        ),
     )
 
 
@@ -220,21 +274,23 @@ def _check_keywords(
     asset: ManifestAsset,
     files: FileCheck,
     sidecar_keywords: Mapping[str, Collection[str]],
+    unreadable: Collection[str],
 ) -> None:
     from_manifest = _nfc_set(asset.metadata.keywords if asset.metadata else ())
-    found = set(from_manifest)
     from_sidecar: set[str] = set()
-    unread = False
+    unread = unanswered = False
     for relpath in filter(is_sidecar, asset.relpaths):
         if relpath in sidecar_keywords:
             from_sidecar |= _nfc_set(sidecar_keywords[relpath])
         elif relpath not in files.missing:
             unread = True
-    found |= from_sidecar
+            unanswered |= relpath not in unreadable
     for keyword in sorted(_nfc_set(photo.keywords)):
-        if keyword in found:
+        if keyword in from_sidecar:
             tally.recovered += 1
-            if keyword not in from_sidecar and tally.manifest_only is not None and not unread:
+        elif keyword in from_manifest:
+            tally.recovered += 1
+            if tally.manifest_only is not None and not unanswered:
                 tally.manifest_only += 1
         elif unread:
             tally.not_verified += 1
@@ -284,12 +340,15 @@ def render_report(report: RestoreReport) -> str:
     ]
     for name, result in report.fields.items():
         lines += _render_field(name, result)
+    if report.sidecars is not None:
+        lines += _render_sidecars(report.sidecars)
     lines.append(
         f"Not archived yet: {report.not_archived} photo(s), not included in the percentages"
     )
     if report.archive_only is not None:
         lines += _render_archive_only(report.archive_only)
-    if report.files.not_verified or (report.archive_only and report.archive_only.not_verified):
+    unanswered = (report.files, report.archive_only, report.sidecars)
+    if any(result and result.not_verified for result in unanswered):
         lines.append(
             "Files are not verified if the NAS gave no clear answer or the time limit was reached."
         )
@@ -298,6 +357,19 @@ def render_report(report: RestoreReport) -> str:
         "run 'cas sync' first to include them."
     )
     return "\n".join(lines) + "\n"
+
+
+def _render_sidecars(sidecars: SidecarCounts) -> list[str]:
+    lines = [
+        f"Sidecars (.xmp): {sidecars.read} read, {sidecars.unreadable} unreadable (missing, "
+        f"damaged or refused), {sidecars.not_verified} not verified"
+    ]
+    if sidecars.photos_without:
+        lines.append(
+            f"Archived without a sidecar: {sidecars.photos_without} photo(s); their keywords are "
+            "only in the manifest"
+        )
+    return lines
 
 
 def _render_archive_only(result: FieldResult) -> list[str]:

@@ -14,7 +14,7 @@ from .models import (
     PhotoSnapshotItem,
     ProblemAssetRecord,
 )
-from .restore_check import FileCheck, RestoreReport, compare_archive
+from .restore_check import FileCheck, RestoreReport, compare_archive, count_sidecars
 
 SANDBOX_PROBLEMS: tuple[dict[str, object], ...] = (
     ProblemAssetRecord(
@@ -59,7 +59,7 @@ SANDBOX_PROFILE_STATES: tuple[dict[str, str], ...] = (
     {"name": "archive", "overall": "ok"},
 )
 
-_RESTORE_UUIDS = tuple(f"00000000-0000-4000-8000-{number:012d}" for number in range(201, 207))
+_RESTORE_UUIDS = tuple(f"00000000-0000-4000-8000-{number:012d}" for number in range(201, 209))
 _ALPS = AlbumPath(("Immich", "Travel"), "2026-Alps")
 _PETS = AlbumPath((), "Pets")
 
@@ -112,6 +112,17 @@ SANDBOX_MANIFEST = ArchiveManifest(
             metadata=AssetMetadata((_PETS,), (), True),
             in_library=False,
         ),
+        _archived(  # exported without a sidecar
+            6,
+            "2026/12/23/IMG_0007_00000000.JPG",
+            metadata=AssetMetadata((_PETS,), ("dog",), False),
+        ),
+        _archived(  # the sidecar is damaged
+            7,
+            "2026/12/23/IMG_0008_00000000.JPG",
+            "2026/12/23/IMG_0008_00000000.JPG.xmp",
+            metadata=AssetMetadata((_PETS,), ("garden",), False),
+        ),
     ),
 )
 
@@ -126,6 +137,9 @@ _SANDBOX_FILES = FileCheck(
             "2026/12/21/IMG_0003_00000000.JPG.xmp",
             "2026/12/21/IMG_0004_00000000.JPG",
             "2026/12/22/IMG_0005_00000000.JPG",
+            "2026/12/23/IMG_0007_00000000.JPG",
+            "2026/12/23/IMG_0008_00000000.JPG",
+            "2026/12/23/IMG_0008_00000000.JPG.xmp",
         }
     ),
     missing=frozenset({"2026/12/20/IMG_0002_00000000.MOV"}),
@@ -136,6 +150,7 @@ _SANDBOX_SIDECARS: dict[str, tuple[str, ...]] = {
     "2026/12/20/IMG_0002_00000000.HEIC.xmp": ("snow",),
     "2026/12/21/IMG_0003_00000000.JPG.xmp": ("dog",),
 }
+_SANDBOX_UNREADABLE = frozenset({"2026/12/23/IMG_0008_00000000.JPG.xmp"})
 
 
 def _live(
@@ -158,14 +173,17 @@ _SANDBOX_PHOTOS = (
     _live(2, "IMG_0003.JPG", _PETS, keywords=("beach", "dog"), favorite=True),
     _live(3, "IMG_0004.JPG", _PETS, keywords=("dog", "garden"), favorite=False),
     _live(5, "IMG_0006.JPG", _PETS, keywords=("dog",), favorite=False),  # not archived yet
+    _live(6, "IMG_0007.JPG", _PETS, keywords=("dog",), favorite=False),
+    _live(7, "IMG_0008.JPG", _PETS, keywords=("garden",), favorite=False),
 )
 
 
 def sandbox_restore_report() -> RestoreReport:
     """Compare the made-up archive with the made-up library; the result is always the same."""
     live = {photo.uuid: photo for photo in _SANDBOX_PHOTOS}
-    report = compare_archive(SANDBOX_MANIFEST, _SANDBOX_FILES, _SANDBOX_SIDECARS, live)
-    return replace(report, sandbox=True)
+    data = (SANDBOX_MANIFEST, _SANDBOX_FILES, _SANDBOX_SIDECARS)
+    report = compare_archive(*data, live, unreadable=_SANDBOX_UNREADABLE)
+    return replace(report, sidecars=count_sidecars(*data, _SANDBOX_UNREADABLE), sandbox=True)
 
 
 def _stack_record(photo: int, suffix: str, **fields: Any) -> dict[str, Any]:
