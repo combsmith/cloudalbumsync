@@ -496,7 +496,7 @@ Use the **Simple** schedule for both checks:
 | Sync | 1 day | 8 hours |
 
 - **Flush** runs every 30 minutes, so you get an alert after about an hour of silence. A long sync does not disturb it: a flush that finds a sync running reports `held`, which counts as alive.
-- **Sync** runs once a day. Its grace must be longer than your longest sync. By default, the export may take 4 hours (`spool.max_runtime_seconds: 14400`) and the transfer 2 hours (`nas.transfer_timeout_seconds: 7200`). The other 2 hours are for the metadata bridge and the weekly database backup. If you raise a limit, raise the grace by the same amount.
+- **Sync** runs once a day. Its grace must be longer than your longest sync. By default, the export may take 4 hours (`spool.max_runtime_seconds: 14400`), and each `rsync` command — the main transfer, the manifest upload and each database backup — may take up to 2 hours (`nas.transfer_timeout_seconds: 7200`). With 2 hours of headroom for the metadata bridge, manifest upload and weekly database backup (assuming those stay quick), 8 hours fits a typical busy run; raise the grace further if you raise a limit or want headroom for slow backup or manifest operations.
 
 ### Healthchecks: a laptop
 
@@ -514,7 +514,7 @@ A sleeping Mac runs nothing, so a closed laptop looks the same as a broken one. 
 
 In Healthchecks, grace also limits the time between the `start` ping of a run and its final ping. A run that takes longer is reported as down **while it is still working**, and the check recovers when the run ends well. This can happen when you first upload a large library:
 
-- A sync can exceed its grace if you raised the limits above or the bridge has a lot to do.
+- A sync can exceed its grace if you raised the limits above, or if the bridge, manifest upload or database backup runs slowly after a long export and transfer.
 - A flush that sends many waiting photos can take up to the 2-hour transfer limit, which is longer than the 30-minute grace.
 
 Ignore such an alert if `cas status` shows a run in progress, or raise the grace of both checks until the first upload is done.
