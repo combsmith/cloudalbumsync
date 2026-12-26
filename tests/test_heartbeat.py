@@ -17,9 +17,12 @@ import httpx
 import pytest
 
 from cloudalbumsync import __version__, exceptions
+from cloudalbumsync.health import evaluate_health
 from cloudalbumsync.heartbeat import (
     EXPORT_ATTEMPTS_EXHAUSTED,
     FAILURES,
+    HEALTH_UNAVAILABLE,
+    HELD_REASONS,
     MAX_ANSWER_BYTES,
     UNEXPECTED_ERROR,
     Heartbeat,
@@ -137,6 +140,17 @@ def test_payload_sends_only_fixed_codes() -> None:
     payload = heartbeat.payload()
     assert payload["reason"] == "unknown"
     assert payload["warn_layers"] == ["unknown", "spool"]
+
+
+@pytest.mark.parametrize("reason", sorted(HELD_REASONS | {HEALTH_UNAVAILABLE}))
+def test_reasons_of_runs_that_did_not_fail_are_sent(reason: str) -> None:
+    assert Heartbeat("held", "flush", reason=reason).payload()["reason"] == reason
+
+
+def test_every_health_layer_name_is_sent() -> None:
+    names = tuple(layer.layer for layer in evaluate_health(sandbox=True).layers)
+    assert "freshness" in names
+    assert Heartbeat("warn", "sync", warn_layers=names).payload()["warn_layers"] == list(names)
 
 
 # --- failure table ---------------------------------------------------------------------------

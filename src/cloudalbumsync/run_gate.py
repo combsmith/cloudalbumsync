@@ -26,6 +26,8 @@ GateMode = Literal["full", "flush_only", "pause"]
 HELD_STATUSES = frozenset({"paused_user", "paused_power", "paused_network"})
 # Holds the user did not ask for, so they are recorded and shown by `cas status`.
 AUTOMATIC_HOLD_STATUSES = HELD_STATUSES - {"paused_user"}
+# A flush that found another profile running; not a gate rule, so not in `HELD_STATUSES`.
+SKIPPED_BUSY = "skipped_busy"
 
 EXPORT_HOLD_FILE = "export_hold.json"
 EXPORT_HOLD_WARN_SECONDS = INDEFINITE_PAUSE_WARN_SECONDS
