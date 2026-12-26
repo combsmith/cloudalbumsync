@@ -131,7 +131,9 @@ def test_drift_message_asks_for_the_schema_fingerprint(tmp_path: Path) -> None:
     with pytest.raises(CanaryFailedError) as excinfo:
         verify_photos_library_schema(lib)
     message = str(excinfo.value)
-    assert "run `cas doctor --schema-fingerprint` and share the result" in message
+    assert "run `cas doctor --schema-fingerprint`" in message
+    assert "with the same --profile or --config that failed" in message
+    assert "and share the result" in message
     assert "https://github.com/combsmith/cloudalbumsync/discussions" in message
     assert str(tmp_path) not in message
 
