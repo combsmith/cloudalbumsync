@@ -305,7 +305,7 @@ cas --config "$HOME/cas-canary-trip/config.yaml" sync --ignore-pause; echo "exit
 
 Expected:
 
-- This message, which names the missing column:
+- Two normal run-lock lines (`run lock acquired by custom config (cas sync)` and `run lock released by custom config (cas sync)`), followed by this message, which names the missing column:
 
 ```text
 ERROR: Photos.sqlite schema missing required columns: ZASSET.ZFAVORITE. A macOS update may have changed the Photos database; check for a newer cloudalbumsync release.

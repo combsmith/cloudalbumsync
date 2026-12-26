@@ -140,7 +140,11 @@ def test_simulated_canary_trip_does_what_the_checklist_says(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "missing required columns: ZASSET.ZFAVORITE. " in captured.err
-    assert captured.err.strip() in _section("Night 5")
+    err_lines = captured.err.strip().splitlines()
+    assert len(err_lines) == 3
+    assert "run lock acquired by custom config (cas sync)" in err_lines[0]
+    assert "run lock released by custom config (cas sync)" in err_lines[1]
+    assert err_lines[2] in _section("Night 5")
     notify.assert_called_once()
     assert "ZASSET.ZFAVORITE" in notify.call_args.args[1]
     assert database.read_bytes() == database_before
