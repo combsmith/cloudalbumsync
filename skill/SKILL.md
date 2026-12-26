@@ -60,3 +60,8 @@ Walk the user through each gate in order without asking them to paste API keys o
     - Keywords are read from the `.xmp` sidecars. If many are found only in the manifest, other software cannot see them: check whether Immich mounts the folder with `:rw`. Photos exported with `spool.sidecar_xmp: false` have no sidecar, which is not an error.
     - For missing albums, keywords or favorites, run `cas sync` and check again. For missing files or damaged sidecars, have the user restore them from a NAS snapshot or backup, because unchanged photos are not sent again.
     - The check does not open photos or compare their content.
+12. **Heartbeat monitoring (optional, off by default):**
+    - Offer this if the user wants an alert when the Mac stops syncing. Follow [Heartbeat Monitoring](https://github.com/combsmith/cloudalbumsync#heartbeat-monitoring) in the README for the period and grace times; a laptop needs a longer grace than a Mac that is always on.
+    - The user creates one check for the sync and one for the flush, and adds the ping URLs to `~/.config/cloudalbumsync/secrets.env` (mode `0600`) as `CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL` and `CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL`. The URLs are secrets: never ask for them in chat or put them in `config.yaml`.
+    - Set `monitoring.provider` to `healthchecks`, `uptime_kuma` or `ntfy`. ntfy reports only failed runs and cannot notice that the Mac is off.
+    - Test with `cas flush`, then check `heartbeat` in `cas doctor --redact`: `last_outcome` should be `sent` (`skipped` is normal for ntfy after a run that did not fail).
