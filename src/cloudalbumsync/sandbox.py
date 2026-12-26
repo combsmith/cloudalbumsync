@@ -42,6 +42,11 @@ SANDBOX_LEDGER: tuple[dict[str, object], ...] = (
     ).to_dict(),
 )
 
+SANDBOX_PROFILE_STATES: tuple[dict[str, str], ...] = (
+    {"name": "default", "overall": "ok"},
+    {"name": "archive", "overall": "ok"},
+)
+
 
 def sandbox_health_report(now_ts: float) -> HealthReport:
     """Return a deterministic four-layer sandbox health report anchored to `now_ts`."""

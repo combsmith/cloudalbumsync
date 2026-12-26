@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import time
 from collections.abc import Iterator
@@ -54,6 +55,9 @@ def test_mcp_server_sandbox_tools_and_sanitization(monkeypatch: pytest.MonkeyPat
     entries = mcp_server.get_recent_ledger_entries(limit=1)
     assert len(entries) == 1
 
+    states = mcp_server.list_profile_states()
+    assert states == [{"name": "default", "overall": "ok"}, {"name": "archive", "overall": "ok"}]
+
 
 def test_mcp_server_builds_stdio_fastmcp_with_zero_path_params() -> None:
     pytest.importorskip("mcp")
@@ -66,10 +70,17 @@ def test_mcp_server_builds_stdio_fastmcp_with_zero_path_params() -> None:
         mcp_server.get_spool_summary,
         mcp_server.get_problem_assets,
         mcp_server.get_recent_ledger_entries,
+        mcp_server.list_profile_states,
     ):
         params = list(inspect.signature(fn).parameters)
         expected = ["limit"] if fn is mcp_server.get_recent_ledger_entries else []
         assert params == expected
+
+
+def test_mcp_registers_the_profile_list_without_parameters() -> None:
+    pytest.importorskip("mcp")
+    tools = {tool.name: tool for tool in asyncio.run(mcp_server.build_mcp_server().list_tools())}
+    assert tools["cas_list_profiles"].inputSchema["properties"] == {}
 
 
 def _strings(value: Any) -> Iterator[str]:

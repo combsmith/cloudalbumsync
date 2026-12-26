@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import html
+import os
 import re
 import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from .credentials import resolve_config_api_key
 from .exceptions import (
     CanaryFailedError,
     CloudAlbumSyncError,
+    ConfigError,
     ImmichApiError,
     PauseStateError,
     UnsafePathError,
@@ -48,7 +50,7 @@ from .models import (
 )
 from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
-from .profiles import check_isolation
+from .profiles import RESERVED_PROFILE_NAME, ProfileEntry, check_isolation, list_profiles
 from .remediation import canary_hints, probe_hints
 from .remote_probe import Runner
 from .remote_sample import redact_drift
@@ -540,21 +542,117 @@ def _redact_obj(value: Any, literals: dict[str, str]) -> Any:
     return value
 
 
+@dataclass(frozen=True)
+class ProfileHealth:
+    """Redacted health of one configuration, or a short `error` when it has no report."""
+
+    name: str
+    report: HealthReport | None = None
+    error: str = ""
+
+    @property
+    def overall(self) -> str:
+        return "error" if self.report is None else self.report.overall
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.report is None:
+            return {"overall": self.overall, "error": self.error}
+        return self.report.to_dict()
+
+
+def existing_profiles() -> tuple[ProfileEntry, ...]:
+    """Return the default config, if there is one, and every named profile."""
+    try:
+        entries = list_profiles()
+    except (CloudAlbumSyncError, OSError) as exc:
+        raise ConfigError(
+            "The profiles folder could not be read; it must be a real folder, not a link, "
+            "that you have access to"
+        ) from exc
+    return tuple(e for e in entries if e.name is not None or os.path.lexists(e.config_path))
+
+
+def evaluate_profiles(entries: Sequence[ProfileEntry]) -> tuple[ProfileHealth, ...]:
+    """Evaluate each configuration on its own, so a broken one never hides the others."""
+    return tuple(_evaluate_profile(entry) for entry in entries)
+
+
+def combined_overall(profiles: Sequence[ProfileHealth]) -> str:
+    return "ok" if all(profile.overall == "ok" for profile in profiles) else "warn"
+
+
+def _evaluate_profile(entry: ProfileEntry) -> ProfileHealth:
+    name = entry.name or RESERVED_PROFILE_NAME
+    literals: dict[str, str] = {}
+    try:
+        config = load_config(entry.config_path)
+        folders = (config.state_dir, config.spool.dir, config.photos.library_path)
+        literals = {**_configured_literals(config), **{str(path): "<PATH>" for path in folders}}
+        return ProfileHealth(name, report=_redact_report(evaluate_health(config), literals))
+    except Exception as exc:  # damaged state files raise many types, e.g. sqlite3.DatabaseError
+        return ProfileHealth(name, error=_short_reason(exc, literals))
+
+
+def _redact_report(report: HealthReport, literals: dict[str, str]) -> HealthReport:
+    payload = _redact_obj(report.to_dict(), literals)
+    layers = tuple(HealthLayerStatus(**layer) for layer in payload["layers"])
+    return replace(report, layers=layers, checks=payload["checks"])
+
+
+# A path in an error message can contain spaces, so it runs up to the next punctuation.
+_ERROR_PATH_RE = re.compile(r"(?<!\S)/.*?(?=: |; |\. |$)")
+# Messages end with the rejected setting (`Invalid SSH host: '...'`, `got '...'`).
+_ERROR_VALUE_RE = re.compile(r"(: |, got )['\"\[{(].*$")
+
+
+def _short_reason(exc: Exception, literals: dict[str, str]) -> str:
+    """First line of an error without paths, rejected config values or NAS identifiers."""
+    if isinstance(exc, OSError):
+        return exc.strerror or type(exc).__name__  # the full text names the file
+    # Later lines of a YAML error quote the config file.
+    text = terminal_safe_text(next(iter(str(exc).splitlines()), ""))
+    text = _ERROR_VALUE_RE.sub(r"\1<VALUE>", _ERROR_PATH_RE.sub("<PATH>", text))
+    text = redact_sensitive_text(redact_literal_tokens(text, literals))
+    if isinstance(exc, CloudAlbumSyncError) and text:
+        return text
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def _swiftbar_badge(overall: str) -> str:
+    return "CAS OK" if overall == "ok" else "CAS !"
+
+
+def _swiftbar_layers(report: HealthReport) -> list[str]:
+    lines = []
+    for layer in report.layers:
+        icon = "OK" if layer.status == "ok" else "WARN"
+        summary = swiftbar_safe_text(layer.summary)
+        lines.append(f"[{icon}] {swiftbar_safe_text(layer.layer.title())}: {summary}")
+    return lines
+
+
 def render_swiftbar(report: HealthReport, *, action_prefix: Sequence[str] | None = None) -> str:
     """Render SwiftBar menu output with `|` and control characters neutralized.
 
     `action_prefix` is the argv start that runs `cas`; without it the menu has no actions.
     """
-    badge = "CAS OK" if report.overall == "ok" else "CAS !"
-    lines = [badge, "---"]
-    for layer in report.layers:
-        icon = "OK" if layer.status == "ok" else "WARN"
-        summary = swiftbar_safe_text(layer.summary)
-        lines.append(f"[{icon}] {swiftbar_safe_text(layer.layer.title())}: {summary}")
+    lines = [_swiftbar_badge(report.overall), "---", *_swiftbar_layers(report)]
     if action_prefix is not None:
         # An invalid pause file (`error`) holds nothing, so only a saved end time counts.
         paused = "paused_until" in report.checks.get("pause", {})
         lines += ["---", *_swiftbar_actions(action_prefix, paused=paused)]
+    return "\n".join(lines) + "\n"
+
+
+def render_swiftbar_profiles(profiles: Sequence[ProfileHealth]) -> str:
+    """Render one badge for all profiles and one menu section per profile."""
+    lines = [_swiftbar_badge(combined_overall(profiles))]
+    for profile in profiles:
+        lines += ["---", f"{swiftbar_safe_text(profile.name)}: {profile.overall.upper()}"]
+        if profile.report is None:
+            lines.append(f"[ERROR] {swiftbar_safe_text(profile.error)}")
+        else:
+            lines += _swiftbar_layers(profile.report)
     return "\n".join(lines) + "\n"
 
 

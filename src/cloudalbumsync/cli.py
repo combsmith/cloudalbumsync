@@ -32,10 +32,14 @@ from .credentials import resolve_config_api_key
 from .exceptions import CloudAlbumSyncError, ConfigError, ImmichApiError, UnsafePathError
 from .health import (
     LAST_PROBE_CHECK,
+    combined_overall,
     evaluate_health,
+    evaluate_profiles,
+    existing_profiles,
     open_dashboard,
     render_dashboard_html,
     render_swiftbar,
+    render_swiftbar_profiles,
     run_doctor,
     write_dashboard,
 )
@@ -63,6 +67,7 @@ from .lock import RunLock, RunSlot
 from .models import (
     AppConfig,
     BridgeRunResult,
+    HealthReport,
     ImmichConfig,
     SpoolRunResult,
     TransferRunResult,
@@ -188,6 +193,12 @@ def _build_parser() -> argparse.ArgumentParser:
     stat_p.add_argument("--html", type=Path, default=None)
     stat_p.add_argument("--sandbox", action="store_true")
     stat_p.add_argument("--probe-remote", action="store_true", help=_PROBE_HELP)
+    stat_p.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_profiles",
+        help="Show the default config and every named profile.",
+    )
 
     sub.add_parser("dashboard", help="Write the HTML dashboard to state_dir and open it.")
 
@@ -634,6 +645,41 @@ def _handle_status(args: argparse.Namespace) -> None:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
         return
     print(f"Overall: {report.overall.upper()}")
+    _print_layers(report)
+
+
+def _handle_status_all(args: argparse.Namespace) -> None:
+    """Show every configuration; one that cannot be read is an error row, not a failure."""
+    single = (args.config, args.html, args.sandbox or None, args.probe_remote or None)
+    if any(option is not None for option in single):
+        raise ConfigError(
+            "--all cannot be combined with --profile, --config, --html, --sandbox or --probe-remote"
+        )
+    entries = existing_profiles()
+    only_default = all(entry.name is None for entry in entries)
+    if not entries or (args.swiftbar and only_default):
+        # Same error without any config, and the same menu as before with only the default one.
+        _handle_status(args)
+        return
+    profiles = evaluate_profiles(entries)
+    overall = combined_overall(profiles)
+    if args.swiftbar:
+        sys.stdout.write(render_swiftbar_profiles(profiles))
+        return
+    if args.json:
+        payload = {"overall": overall, "profiles": {p.name: p.to_dict() for p in profiles}}
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+    print(f"Overall: {overall.upper()}")
+    for profile in profiles:
+        print(f"{profile.name}: {profile.overall.upper()}")
+        if profile.report is None:
+            print(f"  [ERROR] {profile.error}")
+        else:
+            _print_layers(profile.report)
+
+
+def _print_layers(report: HealthReport) -> None:
     for layer in report.layers:
         print(f"  [{layer.status.upper()}] {layer.layer}: {layer.summary}")
 
@@ -1005,7 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "setup":
             return _handle_setup(args)
         if args.command == "status":
-            _handle_status(args)
+            (_handle_status_all if args.all_profiles else _handle_status)(args)
             return 0
         if args.command == "dashboard":
             _handle_dashboard(args)

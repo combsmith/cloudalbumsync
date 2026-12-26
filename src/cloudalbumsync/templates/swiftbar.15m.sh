@@ -6,7 +6,7 @@ set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin${PATH:+:${PATH}}"
 if command -v cas >/dev/null 2>&1; then
-  exec cas status --swiftbar
+  exec cas status --all --swiftbar
 fi
 
 printf 'CAS ?\n---\nCLI not found in PATH\n'
