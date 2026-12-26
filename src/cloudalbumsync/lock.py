@@ -11,19 +11,31 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-from ._safe_io import PinnedDir, resolve_trusted_binary
-from .exceptions import LockHeldError
+from ._safe_io import PinnedDir, _validate_opened_regular_file, resolve_trusted_binary
+from .exceptions import CloudAlbumSyncError, LockHeldError, UnsafePathError
+from .profiles import CONFIG_DIR, CUSTOM_CONFIG_LABEL
+from .sanitizers import terminal_safe_text
 
 LONG_RUNNING_WARN_SECONDS = 6 * 3600
 LOCK_DIR_NAME = "run.lock"
 OWNER_FILE = "owner.json"
 GUARD_FILE_NAME = "run.lock.guard"
 GUARD_WAIT_SECONDS = 5.0
+# Shared by all configs of one macOS user. Not in ~/Library/Caches: if the file were deleted and
+# recreated there, two processes could lock different files.
+RUN_SLOT_PATH = CONFIG_DIR / "run-slot.lock"
+# The default export limit (4 hours) plus the default transfer limit (2 hours).
+RUN_SLOT_MAX_WAIT_SECONDS = 6 * 3600.0
+RUN_SLOT_POLL_SECONDS = 1.0
+_HOLDER_READ_ATTEMPTS = 10
+_HOLDER_READ_DELAY_SECONDS = 0.05
+_HOLDER_MAX_BYTES = 4096
+_UNKNOWN_HOLDER = "another run"
 
 
 def get_boot_time() -> str:
@@ -236,6 +248,12 @@ class RunLock:
         if self._held and self._still_ours():
             self._write_owner(time.time())
 
+    def restart_clock(self) -> None:
+        """Count the run's age from now, so that waiting for its turn is not a long run."""
+        if self._held and self._still_ours():
+            self._started_at = time.time()
+            self._write_owner(self._started_at)
+
     def release(self) -> None:
         if not self._held:
             return
@@ -262,6 +280,157 @@ class RunLock:
 
     def __exit__(self, *exc: object) -> None:
         self.release()
+
+
+def _describe_run(profile: str, command: str) -> str:
+    name = profile if profile == CUSTOM_CONFIG_LABEL else f"profile {profile}"
+    return f"{name} (cas {command})"
+
+
+def _try_flock(fd: int) -> bool:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            return False
+        raise
+    return True
+
+
+class RunSlot:
+    """The one lock shared by all configs of a macOS user; its holder is the only run at work.
+
+    Take it after `RunLock`: a process then waits only for this lock, so there is no deadlock.
+    The kernel frees the `flock` when the holder dies. The file content only names the holder in
+    messages, and is trusted only while the recorded process passes the lock identity checks.
+    """
+
+    def __init__(
+        self,
+        *,
+        profile: str,
+        command: str,
+        path: Path | None = None,
+        max_wait: float | None = None,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
+    ) -> None:
+        self.profile = profile
+        self.command = command
+        self.path = RUN_SLOT_PATH if path is None else path
+        self.max_wait = RUN_SLOT_MAX_WAIT_SECONDS if max_wait is None else max_wait
+        self.holder = _UNKNOWN_HOLDER  # description of the run that made `acquire` wait or skip
+        self.waited = False
+        self._clock = clock or time.monotonic
+        self._sleep = sleep or time.sleep
+        self._fd: int | None = None
+
+    def acquire(self, *, wait: bool) -> bool:
+        """Take the lock. While it is busy, wait up to `max_wait`, or return False at once."""
+        try:
+            fd = self._open()
+            try:
+                if not self._obtain(fd, wait=wait):
+                    os.close(fd)
+                    return False
+                self._record_holder(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+        except OSError as exc:
+            raise CloudAlbumSyncError(f"Cannot use the shared run lock {self.path}: {exc}") from exc
+        self._fd = fd
+        self._log("acquired")
+        return True
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd, self._fd = self._fd, None
+        try:
+            # Logged first, so the next run's start time is never before this end time.
+            self._log("released")
+            with suppress(OSError):
+                os.ftruncate(fd, 0)
+        finally:
+            os.close(fd)  # frees the flock: no child process inherits this descriptor
+
+    def _open(self) -> int:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = self.path.parent.resolve() / self.path.name
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise UnsafePathError(f"Refusing symlinked file: {path}") from exc
+            raise
+        try:
+            _validate_opened_regular_file(os.fstat(fd), path, check_owner=True, check_nlink=True)
+            os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _obtain(self, fd: int, *, wait: bool) -> bool:
+        deadline = self._clock() + self.max_wait
+        if self._try_or_identify(fd):
+            return True
+        if not wait:
+            return False
+        self.waited = True
+        print(f"Waiting for {self.holder} to finish.", file=sys.stderr)
+        while not _try_flock(fd):
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                self.holder = self._read_holder(fd) or _UNKNOWN_HOLDER
+                raise LockHeldError(
+                    f"Gave up after waiting {self.max_wait / 3600:g} h for {self.holder}"
+                )
+            self._sleep(min(RUN_SLOT_POLL_SECONDS, remaining))
+        return True
+
+    def _try_or_identify(self, fd: int) -> bool:
+        """Try the lock; if it is busy, give a holder that just took it time to write its name."""
+        for _ in range(_HOLDER_READ_ATTEMPTS):
+            if _try_flock(fd):
+                return True
+            holder = self._read_holder(fd)
+            if holder is not None:
+                self.holder = holder
+                return False
+            self.waited = True
+            self._sleep(_HOLDER_READ_DELAY_SECONDS)
+        return False
+
+    def _read_holder(self, fd: int) -> str | None:
+        """Describe the recorded holder, or None if the record is not from a live run."""
+        try:
+            raw = json.loads(os.pread(fd, _HOLDER_MAX_BYTES, 0))
+        except ValueError:
+            return None
+        if not isinstance(raw, dict) or owner_identity_stale(raw, get_boot_time())[0]:
+            return None
+        return terminal_safe_text(_describe_run(str(raw.get("profile")), str(raw.get("command"))))
+
+    def _record_holder(self, fd: int) -> None:
+        pid = os.getpid()
+        payload = {
+            "profile": self.profile,
+            "command": self.command,
+            "pid": pid,
+            "boot_time": get_boot_time(),
+            "proc_start": get_proc_start(pid),
+        }
+        with suppress(OSError):  # only messages need it; a full disk must not stop the run
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, json.dumps(payload, sort_keys=True).encode("utf-8"), 0)
+
+    def _log(self, event: str) -> None:
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()))
+        run = _describe_run(self.profile, self.command)
+        print(f"{now} run lock {event} by {run}", file=sys.stderr)
 
 
 def inspect_lock(state_dir: Path) -> dict[str, Any]:
