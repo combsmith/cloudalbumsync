@@ -671,6 +671,8 @@ def _asset_keywords(asset: dict[str, Any]) -> list[str]:
 
 
 def _check_plan_stacks_flags(args: argparse.Namespace) -> None:
+    if args.plan_stacks and args.forward_albums:
+        raise ConfigError("--plan-stacks cannot be combined with --forward-albums")
     if args.plan_stacks and (args.dry_run or args.full_reconcile):
         raise ConfigError("--plan-stacks cannot be combined with --dry-run or --full-reconcile")
     if args.sandbox and not args.plan_stacks:

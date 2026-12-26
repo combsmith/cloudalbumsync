@@ -213,7 +213,7 @@ def load_mirror_inputs(config: AppConfig, prefix: str, *, now_ts: float) -> Mirr
         ledger=ledger,
         recorded=recorded,
         # Without export.db nothing matches, which blocks the plan.
-        index=ExportDbPathIndex.from_export_db(export_db, config.spool.dir)
+        index=ExportDbPathIndex.from_export_db_copy(export_db, config.spool.dir)
         if export_db.exists()
         else ExportDbPathIndex({}),
         external_root=config.immich.external_root,

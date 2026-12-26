@@ -305,6 +305,10 @@ def test_full_reconcile_cannot_be_combined(mirror: Mirror) -> None:
     assert "--full-reconcile" in mirror.error([*COMMAND, "--full-reconcile"])
 
 
+def test_plan_stacks_cannot_be_combined_with_forward_albums(mirror: Mirror) -> None:
+    assert "--forward-albums" in mirror.error([*COMMAND, "--plan-stacks"])
+
+
 @pytest.mark.parametrize("mode", ["jsonl_queue", "disabled"])
 def test_other_immich_modes_are_an_error(mirror: Mirror, mode: str) -> None:
     mirror.cfg = replace(mirror.cfg, immich=replace(mirror.cfg.immich, mode=mode))
@@ -737,3 +741,25 @@ def test_control_characters_in_names_are_escaped(mirror: Mirror) -> None:
 def test_path_index_lists_its_uuids() -> None:
     index = ExportDbPathIndex({"a.heic": _uuid(1).lower(), "b.heic": _uuid(2)})
     assert index.uuids == {_uuid(1), _uuid(2)}
+
+
+def test_wal_export_db_is_read_without_touching_state_dir(mirror: Mirror) -> None:
+    mirror.album("A1", "Alps")
+    uid = mirror.photo(1, "A1", exported=False)
+    mirror.save()
+    db_path = mirror.cfg.state_dir / "export.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("INSERT INTO export_data VALUES (?, ?)", (uid, "2026/IMG_1.heic"))
+        conn.commit()
+        before = _files(mirror.cfg.state_dir)
+        assert any(name.endswith("export.db-wal") for name in before)
+        code, out, err = mirror.main()
+        assert (code, err) == (0, "")
+        after = _files(mirror.cfg.state_dir)
+        after.pop(str(mirror.cfg.state_dir / FORWARD_MIRROR_FILE))
+        assert after == before
+    finally:
+        conn.close()
+    assert json.loads(out)["forward_mirror"]["matched_assets"] == 1
