@@ -174,6 +174,22 @@ def test_launchd_refuses_link_into_another_keg_version(tmp_path: Path) -> None:
         render_launchd_plists(tmp_path / "state")
 
 
+def test_launchd_refuses_link_to_other_executable_in_same_keg(tmp_path: Path) -> None:
+    prefix = tmp_path.resolve() / "homebrew"
+    venv = _homebrew_install(prefix)
+    python = venv / "bin" / "python"
+    python.write_text("#!/bin/sh\n", encoding="utf-8")
+    python.chmod(0o700)
+    link = prefix / "bin" / "cas"
+    link.unlink()
+    link.symlink_to(python)
+    with (
+        patch("cloudalbumsync.launchd.sys.prefix", str(venv)),
+        pytest.raises(UnsafePathError, match="brew link cloudalbumsync"),
+    ):
+        render_launchd_plists(tmp_path / "state")
+
+
 def test_launchd_keeps_environment_bin_first_for_venv_and_pipx(tmp_path: Path) -> None:
     venv = tmp_path.resolve() / "venvs" / "cloudalbumsync"
     (venv / "bin").mkdir(parents=True, mode=0o700)
