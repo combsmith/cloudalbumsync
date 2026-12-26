@@ -28,7 +28,7 @@ from cloudalbumsync.models import (
 )
 from cloudalbumsync.pause import save_pause
 from cloudalbumsync.power import LowPowerMode, PowerSource, PowerState
-from cloudalbumsync.run_gate import GateMode, RunGate, evaluate_run_gate
+from cloudalbumsync.run_gate import EXPORT_HOLD_FILE, GateMode, RunGate, evaluate_run_gate
 from cloudalbumsync.sync_db import SyncStateStore
 
 NOW = 1_800_000_000.0
@@ -205,7 +205,7 @@ def test_flush_only_export_does_nothing(
     assert out["spool"]["status"] == "paused_power"
     assert run.started() == []
     run.assert_no_export_process()
-    assert not run.cfg.state_dir.exists()
+    assert [p.name for p in run.cfg.state_dir.iterdir()] == [EXPORT_HOLD_FILE]
 
 
 def test_flush_only_leaves_flush_alone(
@@ -229,7 +229,10 @@ def test_battery_pause_holds_every_phase(
     assert out[key]["status"] == "paused_power"
     assert run.started() == []
     run.assert_no_export_process()
-    assert not run.cfg.state_dir.exists()
+    if command == "flush":
+        assert not run.cfg.state_dir.exists()
+    else:
+        assert [p.name for p in run.cfg.state_dir.iterdir()] == [EXPORT_HOLD_FILE]
 
 
 @pytest.mark.parametrize("command", RUN_COMMANDS)

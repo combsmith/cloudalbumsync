@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New `immich.page_size` setting (1 to 1000, default 1000): assets fetched per Immich search request. A bridge run now also warns when the Immich scan matches no assets although `export.db` has entries (#16).
 - Added the optional `power` config section, which `cas init` writes with comments: `on_battery` (`flush_only`, `pause` or `full`) and `respect_low_power_mode`. A held phase reports the status `paused_power`, exits 0 and sends no notification; unplugging the Mac or turning on Low Power Mode during an export stops it within about 30 seconds and keeps finished assets. `--ignore-pause` overrides the policy, and an unknown power state never holds a run (#52).
 - Added `cas doctor --schema-fingerprint`, which prints the layout of the Photos database (`Z*` tables, columns and declared types, Photos model version, `user_version`, macOS version and build, SHA-256 digest) as one JSON document that is safe to post in public. It holds no row values, row counts, SQL defaults, library name or paths, and also works on a schema that `cas sync` refuses (#79).
+- `cas status` (all formats), `cas doctor` and MCP `cas_health_status` now show in the spool layer when battery power or Low Power Mode has held exports, and since when. The layer changes to `warn` once the first held export is 7 days old, and the notice clears when an export finishes or reaches its runtime limit. The times are saved in `export_hold.json` in `state_dir`, mode `0600` (#53).
 
 ### Changed
 
