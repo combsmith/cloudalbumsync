@@ -287,7 +287,14 @@ def _is_ping_url(value: str) -> bool:
         _ = parts.port  # raises ValueError if the port is not a valid number
     except ValueError:
         return False
-    return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+    # S1086: Both http and https are accepted intentionally for self-hosted monitors on home networks
+    # (issue #137 AC #5), matching immich.url behavior. The ping URL is a secret; never store it in
+    # configs or logs, only in protected files or keychain.
+    return (
+        parts.scheme in ("http", "https")  # noqa: S1086 — intentional for self-hosted monitors
+        and bool(parts.hostname)
+        and "@" not in parts.netloc
+    )
 
 
 def _check_ping_url(value: str, variable: str) -> str:
