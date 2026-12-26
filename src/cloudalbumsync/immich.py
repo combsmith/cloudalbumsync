@@ -288,19 +288,26 @@ class ImmichClient:
         return dict(data) if isinstance(data, dict) else {}
 
     @cached_property
-    def _structured_search(self) -> bool:
-        """Whether the server takes the structured search body; asked once per client.
-
-        A failed or unusable version answer means the flat body, which every release accepts.
-        """
+    def server_version(self) -> tuple[int, ...] | None:
+        """Server version, asked once per client; None after a failed or unusable answer."""
         try:
             data = self._request_json("GET", "/api/server/version")
         except ImmichApiError:
-            return False
+            return None
         if not isinstance(data, dict):
-            return False
-        version = tuple(data.get(key) for key in ("major", "minor", "patch"))
-        return all(_is_count(part) for part in version) and version >= _STRUCTURED_SEARCH_VERSION
+            return None
+        parts = [data.get(key) for key in ("major", "minor", "patch")]
+        version = tuple(part for part in parts if isinstance(part, int) and _is_count(part))
+        return version if len(version) == len(parts) else None
+
+    @property
+    def _structured_search(self) -> bool:
+        """Whether the server takes the structured search body.
+
+        An unknown version means the flat body, which every release accepts.
+        """
+        version = self.server_version
+        return version is not None and version >= _STRUCTURED_SEARCH_VERSION
 
     def _search_body(
         self,
@@ -309,6 +316,7 @@ class ImmichClient:
         token: str | None,
         path_prefix: str | None = None,
         album_id: str | None = None,
+        updated_since: str | None = None,
     ) -> dict[str, Any]:
         """Build a search body in the server's shape; Immich rejects a mix of the two."""
         if not self._structured_search:
@@ -317,6 +325,8 @@ class ImmichClient:
                 flat["originalPath"] = path_prefix
             if album_id is not None:
                 flat["albumIds"] = [album_id]
+            if updated_since is not None:
+                flat["updatedAfter"] = updated_since  # inclusive, despite the name
             return flat
         # Flat searches leave out trashed assets by default; structured ones have to ask for it.
         tree: dict[str, Any] = {"trashedAt": {"eq": None}}
@@ -324,6 +334,8 @@ class ImmichClient:
             tree["originalPath"] = {"startsWith": path_prefix}
         if album_id is not None:
             tree["albumIds"] = {"any": [album_id]}
+        if updated_since is not None:
+            tree["updatedAt"] = {"gte": updated_since}
         body: dict[str, Any] = {"filter": tree, "size": size}
         if token is not None:
             body["cursor"] = token
@@ -342,15 +354,24 @@ class ImmichClient:
         return str(_parse_next_page(raw, current=int(token or 1)))
 
     def search_external_assets(
-        self, *, external_root: str = "/", token: str | None = None, size: int = 100
+        self,
+        *,
+        external_root: str = "/",
+        token: str | None = None,
+        size: int = 100,
+        updated_since: str | None = None,
     ) -> AssetPage:
         """Return one page of the timeline, filtered by the server to roughly `external_root`.
 
         The filter can return assets outside the root, so callers must still check each path.
         Pass `next_token` of the previous page as `token` to get the following one.
+        `updated_since` limits the search to assets whose `updatedAt` is that time or later.
         """
         body = self._search_body(
-            size=size, token=token, path_prefix=_server_path_prefix(external_root)
+            size=size,
+            token=token,
+            path_prefix=_server_path_prefix(external_root),
+            updated_since=updated_since,
         )
         data = self._request_json("POST", _SEARCH_PATH, json_body=body)
         assets = data.get("assets") if isinstance(data, dict) else None

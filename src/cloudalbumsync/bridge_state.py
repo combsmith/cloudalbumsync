@@ -1,7 +1,8 @@
-"""Saved bridge state: when the last full Immich sweep ran, and cached album membership.
+"""Saved bridge state: last full Immich sweep, asset watermark, and cached album membership.
 
-A full sweep reads every album and plans removals. An incremental tick in between reads only the
-albums whose list entry changed and never plans removals.
+A full sweep reads every album and asset and plans removals. An incremental tick in between reads
+only the albums whose list entry changed and the assets updated since the watermark, and never
+plans removals (ADR-0005).
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from .exceptions import UnsafePathError
@@ -20,6 +22,9 @@ from .models import AppConfig
 BRIDGE_STATE_FILE = "bridge_sync_state.json"
 STATE_VERSION = 1
 SECONDS_PER_HOUR = 3600
+# An asset can become visible after newer ones: its transaction committed late, or it was edited
+# while a long scan was already past its page. Asking again for a few assets is harmless.
+WATERMARK_OVERLAP = timedelta(minutes=10)
 
 SweepKind = Literal["full", "incremental"]
 # (updatedAt, assetCount, lastModifiedAssetTimestamp). All three are needed: removing assets from
@@ -42,6 +47,7 @@ class BridgeSyncState:
     last_full_sync_at: float
     fingerprint: str
     albums: Mapping[str, CachedAlbum]
+    asset_watermark: str | None = None  # newest asset `updatedAt` returned by Immich
 
 
 @dataclass
@@ -49,15 +55,46 @@ class AlbumCache:
     """Membership known before a run, and what that run read or reused.
 
     `known` is empty on a full sweep. `complete` is set once albums and assets were all read.
+    `added` collects the assets, by id, that `known` did not list in an album read by this run;
+    it is None on a full sweep, which reads every asset anyway.
     """
 
     known: Mapping[str, CachedAlbum] = field(default_factory=dict)
     current: dict[str, CachedAlbum] = field(default_factory=dict)
     complete: bool = False
+    added: dict[str, dict[str, Any]] | None = None
 
     def lookup(self, album_id: str, stamp: AlbumStamp | None) -> CachedAlbum | None:
         cached = self.known.get(album_id)
         return cached if cached is not None and cached.stamp == stamp else None
+
+    def note_added(self, album_id: str, assets: list[dict[str, Any]]) -> None:
+        """Remember which `assets` of a freshly read album were not cached as its members."""
+        if self.added is None:
+            return
+        cached = self.known.get(album_id)
+        before = frozenset(cached.asset_ids if cached is not None else ())
+        for asset in assets:
+            asset_id = str(asset.get("id", ""))
+            if asset_id not in before:
+                self.added[asset_id] = asset
+
+
+def parse_updated_at(raw: object) -> datetime | None:
+    """Parse an Immich timestamp to UTC, or None if it cannot serve as a watermark."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(raw)
+        # Without an offset the time is ambiguous; before 1970 it is not a real edit.
+        return moment.astimezone(UTC) if moment.tzinfo and moment.year >= 1970 else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def format_updated_at(moment: datetime) -> str:
+    """Write a UTC time the way Immich does; dropping microseconds only widens the overlap."""
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def album_stamp(album: Mapping[str, Any]) -> AlbumStamp | None:
@@ -78,7 +115,7 @@ def _parse_stamp(updated_at: object, count: object, last_modified: object) -> Al
 
 
 def config_fingerprint(config: AppConfig) -> str:
-    """Hash the settings that decide what a sweep covers; a change makes the next run full."""
+    """Hash the settings that decide what a sweep plans; a change makes the next run full."""
     raw = json.dumps(
         {
             "url": config.immich.url,
@@ -86,6 +123,8 @@ def config_fingerprint(config: AppConfig) -> str:
             "album_prefixes": sorted(config.photos.managed_album_prefixes),
             "keyword_prefixes": sorted(config.photos.managed_keyword_prefixes),
             "protected_albums": sorted(config.photos.protected_albums),
+            "conflict_policy": config.photos.conflict_policy,
+            "nested_album_folders": config.photos.nested_album_folders,
         },
         sort_keys=True,
     )
@@ -102,6 +141,8 @@ def decide_sweep(
 ) -> SweepKind:
     """Decide whether this run reads everything; `state` is None when none is usable."""
     if force or interval_hours == 0 or state is None or state.fingerprint != fingerprint:
+        return "full"
+    if state.asset_watermark is None:
         return "full"
     age = now - state.last_full_sync_at
     return "incremental" if 0 <= age <= interval_hours * SECONDS_PER_HOUR else "full"
@@ -120,6 +161,7 @@ def _parse_state(raw: object) -> BridgeSyncState | None:
         return None
     version, last_full = raw.get("version"), raw.get("last_full_sync_at")
     fingerprint, raw_albums = raw.get("fingerprint"), raw.get("albums")
+    watermark = raw.get("asset_watermark")
     if (
         isinstance(version, bool)
         or version != STATE_VERSION
@@ -128,6 +170,7 @@ def _parse_state(raw: object) -> BridgeSyncState | None:
         or not math.isfinite(last_full)
         or not isinstance(fingerprint, str)
         or not isinstance(raw_albums, dict)
+        or (watermark is not None and parse_updated_at(watermark) is None)
     ):
         return None
     albums: dict[str, CachedAlbum] = {}
@@ -136,7 +179,7 @@ def _parse_state(raw: object) -> BridgeSyncState | None:
         if album is None:
             return None
         albums[album_id] = album
-    return BridgeSyncState(float(last_full), fingerprint, albums)
+    return BridgeSyncState(float(last_full), fingerprint, albums, watermark)
 
 
 def _parse_album(raw: object) -> CachedAlbum | None:
@@ -171,26 +214,51 @@ def save_bridge_state(ledger: ProvenanceLedger, state: BridgeSyncState) -> None:
             "last_full_sync_at": state.last_full_sync_at,
             "fingerprint": state.fingerprint,
             "albums": albums,
+            "asset_watermark": state.asset_watermark,
         },
     )
 
 
-@dataclass(frozen=True)
+@dataclass
 class Sweep:
-    """One `immich_api` run: its kind, its album cache, and the state to save if it succeeds."""
+    """One `immich_api` run: what it reads, and the state to save if it succeeds."""
 
     kind: SweepKind
+    started_at: float
     last_full_sync_at: float
     fingerprint: str
     cache: AlbumCache
+    updated_since: str | None = None  # changed-since condition of an incremental tick
+    newest: datetime | None = None  # watermark to save
+
+    @classmethod
+    def full(cls, started_at: float, fingerprint: str) -> Sweep:
+        # The start time counts: a change made in Immich while the sweep runs may be missed.
+        return cls("full", started_at, started_at, fingerprint, AlbumCache())
 
     @property
     def is_full(self) -> bool:
         return self.kind == "full"
 
+    def make_full(self) -> None:
+        """Turn an incremental tick into a full sweep. Call before anything was read."""
+        self.kind = "full"
+        self.last_full_sync_at = self.started_at
+        self.cache = AlbumCache()
+        self.updated_since = self.newest = None
+
+    def observe(self, asset: Mapping[str, Any]) -> None:
+        """Advance the watermark to the `updatedAt` of an asset that the asset search returned."""
+        moment = parse_updated_at(asset.get("updatedAt"))
+        if moment is not None and (self.newest is None or moment > self.newest):
+            self.newest = moment
+
     def save(self, ledger: ProvenanceLedger) -> None:
         """Save the state. Call only after write-back and removals finished without an error."""
-        state = BridgeSyncState(self.last_full_sync_at, self.fingerprint, self.cache.current)
+        watermark = None if self.newest is None else format_updated_at(self.newest)
+        state = BridgeSyncState(
+            self.last_full_sync_at, self.fingerprint, self.cache.current, watermark
+        )
         save_bridge_state(ledger, state)
 
 
@@ -207,7 +275,15 @@ def plan_sweep(
         now=now,
         force=force,
     )
-    if state is None or kind == "full":
-        # The start time counts: a change made in Immich while the sweep runs may be missed.
-        return Sweep("full", now, fingerprint, AlbumCache())
-    return Sweep(kind, state.last_full_sync_at, fingerprint, AlbumCache(known=state.albums))
+    watermark = None if state is None else parse_updated_at(state.asset_watermark)
+    if state is None or watermark is None or kind == "full":
+        return Sweep.full(now, fingerprint)
+    return Sweep(
+        kind,
+        started_at=now,
+        last_full_sync_at=state.last_full_sync_at,
+        fingerprint=fingerprint,
+        cache=AlbumCache(known=state.albums, added={}),
+        updated_since=format_updated_at(watermark - WATERMARK_OVERLAP),
+        newest=watermark,
+    )

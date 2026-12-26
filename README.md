@@ -120,16 +120,16 @@ If a Python upgrade changes that binary, `cas doctor` lists what to grant again 
 In `immich_api` mode, each bridge run is one of two kinds, shown as `sweep` in its JSON output:
 
 - A `full` sweep reads every Immich album and also removes photos from Photos albums when they left the Immich album.
-- An `incremental` tick reads only the albums that changed since the last run. It adds photos, keywords and favorites, but never removes photos from albums.
+- An `incremental` tick asks Immich only for assets updated since the last successful run, plus the albums that changed. It adds photos to albums and sets favorites, but never removes photos from albums.
 
-**A removal made in Immich therefore reaches Photos at the next full sweep, by default up to about a day later.** Anything you delete in Photos is still noticed on every run and is not added back.
+**A removal made in Immich therefore reaches Photos at the next full sweep, by default up to about a day later.** The same goes for a renamed album: photos already in it get the new album name at the next full sweep. Anything you delete in Photos is noticed on every run with a fresh snapshot and is not added back; if deleted during a snapshot reuse window, it is noticed when the snapshot is refreshed.
 
 ```yaml
 immich:
   full_reconcile_interval_hours: 24   # 0 makes every run a full sweep
 ```
 
-A full sweep also runs when there is no usable saved state, or when the Immich URL, `external_root`, managed prefixes or `protected_albums` changed. To apply removals now, run `cas bridge --full-reconcile`; add `--dry-run` to only count the planned changes. A scheduled full sweep that fails is tried again on the next run. If a run you forced with `--full-reconcile` fails, pass the flag again.
+A full sweep also runs when there is no usable saved state, when the Immich server version cannot be read, or when the Immich URL, `external_root`, managed prefixes, `protected_albums`, `conflict_policy` or `nested_album_folders` changed. To apply removals now, run `cas bridge --full-reconcile`; add `--dry-run` to only count the planned changes. A scheduled full sweep that fails is tried again on the next run. If a run you forced with `--full-reconcile` fails, pass the flag again. [ADR-0005](docs/adr/0005-incremental-immich-polling.md) explains the design.
 
 `jsonl_queue` mode has no sweeps: removals requested through the queue are applied on every run.
 

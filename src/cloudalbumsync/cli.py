@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ._safe_io import PinnedDir
-from .bridge_state import AlbumCache, CachedAlbum, album_stamp, plan_sweep
+from .bridge_state import AlbumCache, CachedAlbum, Sweep, album_stamp, plan_sweep
 from .canary import (
     check_osxphotos_cli,
     check_photos_automation_tcc,
@@ -230,15 +230,15 @@ def _run_bridge_phase(
     if config.immich.mode == "immich_api":
         now = time.time() if now_ts is None else now_ts
         sweep = plan_sweep(config, ledger, now=now, force=full_reconcile)
-    incremental = sweep is not None and not sweep.is_full
     stats = ImmichRequestStats()
     asset_records, unverified_albums = _fetch_bridge_records(
         config,
         record_canary=not dry_run,
         stats=stats,
-        cache=sweep.cache if sweep else None,
-        full_sweep=not incremental,
+        sweep=sweep,
     )
+    # Known only now: without a server version, fetching turns an incremental tick into a full one.
+    incremental = sweep is not None and not sweep.is_full
     ops = reconcile_operations(
         asset_records,
         ledger=ledger,
@@ -248,7 +248,8 @@ def _run_bridge_phase(
         unverified_albums=unverified_albums,
         suppress_removals=incremental,
     )
-    matched_nothing = _scan_matched_nothing(config, asset_records)
+    # An incremental tick without a changed asset is normal and says nothing about the library.
+    matched_nothing = not incremental and _scan_matched_nothing(config, asset_records)
     warnings = _bridge_warnings(config, unverified_albums, matched_nothing=matched_nothing)
     if dry_run:
         return BridgeRunResult(
@@ -329,15 +330,16 @@ def _fetch_bridge_records(
     *,
     record_canary: bool = False,
     stats: ImmichRequestStats | None = None,
-    cache: AlbumCache | None = None,
-    full_sweep: bool = True,
+    sweep: Sweep | None = None,
 ) -> BridgeRecords:
     """Return bridge records plus album names whose Immich membership could not be verified.
 
     With `record_canary`, one extra offline-asset request and the counts from this run are
-    written to `state_dir` as the Immich mount canary; without `full_sweep`, the live and
-    matched counts of the last full sweep are kept.
-    Album membership is read through `cache` when given, which is marked complete at the end.
+    written to `state_dir` as the Immich mount canary; an incremental tick keeps the live and
+    matched counts of the last full sweep.
+    An incremental `sweep` limits the records to assets updated since its watermark and assets
+    newly added to an album, and becomes a full one if the server version is unknown. Its album
+    cache is marked complete at the end. Without `sweep`, everything is read.
     Immich traffic is added to `stats` when given; it stays untouched if no request is sent.
     """
     if config.immich.mode == "jsonl_queue":
@@ -360,39 +362,66 @@ def _fetch_bridge_records(
     ) as client:
         if stats is not None:
             client.stats = stats
-        membership, unverified = _album_membership(client, cache)
+        if sweep is None:
+            sweep = Sweep.full(time.time(), "")
+        if not sweep.is_full and client.server_version is None:
+            sweep.make_full()
+        membership, unverified = _album_membership(
+            client, sweep.cache, page_size=config.immich.page_size
+        )
         records: list[dict[str, object]] = []
         live_count = 0
-        for asset in _iter_external_assets(client, config.immich):
+        added = dict(sweep.cache.added or {})
+        for asset in _iter_external_assets(
+            client, config.immich, updated_since=sweep.updated_since
+        ):
+            sweep.observe(asset)
+            added.pop(str(asset.get("id", "")), None)
             live_count += _is_under_root(asset, config)
-            uid = index.resolve(str(asset.get("originalPath", "")), config.immich.external_root)
-            if not uid:
-                continue
-            asset_id = str(asset.get("id", ""))
-            records.append(
-                {
-                    "uuid": uid,
-                    "asset_id": asset_id,
-                    "originalPath": str(asset.get("originalPath", "")),
-                    "updatedAt": str(asset.get("updatedAt", "")),
-                    # Albumless assets carry an explicit empty album set so removals reconcile.
-                    "albums": sorted(membership.get(asset_id, set())),
-                    "keywords": _asset_keywords(asset),
-                    "favorite": asset.get("isFavorite"),
-                    "isEdited": bool(asset.get("isEdited", False)),
-                }
-            )
+            record = _bridge_record(asset, index, config, membership)
+            if record is not None:
+                records.append(record)
+        for asset in added.values():
+            record = _bridge_record(asset, index, config, membership)
+            if record is not None:
+                # A newer file of the same photo may be missing from this tick, so this one must
+                # not decide the favorite.
+                records.append(record | {"favorite": None})
         if record_canary:
             _record_bridge_canary(
                 client,
                 config,
                 live_count=live_count,
                 matched_count=len(records),
-                full_sweep=full_sweep,
+                full_sweep=sweep.is_full,
             )
-    if cache is not None:
-        cache.complete = True
+    sweep.cache.complete = True
     return records, unverified
+
+
+def _bridge_record(
+    asset: dict[str, Any],
+    index: ExportDbPathIndex,
+    config: AppConfig,
+    membership: dict[str, set[str]],
+) -> dict[str, object] | None:
+    """Return the reconciler record of an Immich asset, or None if it was not exported from here."""
+    path = str(asset.get("originalPath", ""))
+    uid = index.resolve(path, config.immich.external_root)
+    if not uid:
+        return None
+    asset_id = str(asset.get("id", ""))
+    return {
+        "uuid": uid,
+        "asset_id": asset_id,
+        "originalPath": path,
+        "updatedAt": str(asset.get("updatedAt", "")),
+        # Albumless assets carry an explicit empty album set so removals reconcile.
+        "albums": sorted(membership.get(asset_id, set())),
+        "keywords": _asset_keywords(asset),
+        "favorite": asset.get("isFavorite"),
+        "isEdited": bool(asset.get("isEdited", False)),
+    }
 
 
 def _record_bridge_canary(
@@ -437,7 +466,7 @@ MAX_SCAN_ASSETS = 10_000_000  # bounds a scan whose server never stops handing o
 
 
 def _album_membership(
-    client: ImmichClient, cache: AlbumCache | None = None
+    client: ImmichClient, cache: AlbumCache | None = None, *, page_size: int = 100
 ) -> tuple[dict[str, set[str]], frozenset[str]]:
     """Map asset id -> album names, plus album names whose membership is unverified.
 
@@ -447,7 +476,8 @@ def _album_membership(
     unverified if: assetCount is missing/invalid or if search returns fewer/no assets than expected.
 
     Albums that `cache` knows with unchanged change fields are not requested. Verified albums are
-    stored in `cache.current`; unverified ones never are.
+    stored in `cache.current`; unverified ones never are. Members that the cache did not know are
+    passed to `cache.note_added`.
     """
     cache = AlbumCache() if cache is None else cache
     membership: dict[str, set[str]] = {}
@@ -463,7 +493,11 @@ def _album_membership(
         if entry is not None:
             asset_ids = entry.asset_ids
         else:
-            asset_ids, verified, use_search = _fetch_album(client, album, use_search=use_search)
+            assets, verified, use_search = _fetch_album(
+                client, album, use_search=use_search, page_size=page_size
+            )
+            cache.note_added(album_id, assets)
+            asset_ids = tuple(sorted({str(asset.get("id", "")) for asset in assets}))
             if not verified:
                 unverified.add(album_name)
             elif stamp is not None:
@@ -476,24 +510,21 @@ def _album_membership(
 
 
 def _fetch_album(
-    client: ImmichClient, album: dict[str, Any], *, use_search: bool
-) -> tuple[tuple[str, ...], bool, bool]:
-    """Return (asset ids, membership is verified, whether to use search from now on)."""
+    client: ImmichClient, album: dict[str, Any], *, use_search: bool, page_size: int
+) -> tuple[list[dict[str, Any]], bool, bool]:
+    """Return (assets, membership is verified, whether to use search from now on)."""
     album_id = str(album.get("id", ""))
     assets: Any = None
     if not use_search:
         detail = client.get_album(album_id)
         use_search = "assets" not in detail
         assets = detail.get("assets")
-    verified = True
-    searched = not isinstance(assets, list)
-    if searched:
-        assets = client.search_album_assets(album_id)
-    asset_ids = tuple(sorted({str(asset.get("id", "")) for asset in assets}))
-    if searched:
-        asset_count, has_valid_count = _asset_count(album)
-        verified = has_valid_count and len(asset_ids) >= asset_count
-    return asset_ids, verified, use_search
+    if isinstance(assets, list):
+        return assets, True, use_search
+    assets = client.search_album_assets(album_id, size=page_size)
+    asset_count, has_valid_count = _asset_count(album)
+    found = len({asset["id"] for asset in assets})
+    return assets, has_valid_count and found >= asset_count, use_search
 
 
 def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
@@ -504,13 +535,19 @@ def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
     return 0, False
 
 
-def _iter_external_assets(client: ImmichClient, immich: ImmichConfig) -> Iterator[dict[str, Any]]:
-    """Page through every external-library asset independently of album membership."""
+def _iter_external_assets(
+    client: ImmichClient, immich: ImmichConfig, *, updated_since: str | None = None
+) -> Iterator[dict[str, Any]]:
+    """Page through the external-library assets, all or those updated since a time."""
     token: str | None = None
+    changed_only = {} if updated_since is None else {"updated_since": updated_since}
     max_pages = math.ceil(MAX_SCAN_ASSETS / immich.page_size)
     for _ in range(max_pages):
         page = client.search_external_assets(
-            external_root=immich.external_root, token=token, size=immich.page_size
+            external_root=immich.external_root,
+            token=token,
+            size=immich.page_size,
+            **changed_only,
         )
         yield from page.items
         token = page.next_token
