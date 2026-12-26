@@ -22,7 +22,12 @@ from . import remote_probe
 from ._safe_io import PinnedDir, resolve_trusted_binary
 from .canary import check_osxphotos_cli, verify_photos_library_schema
 from .config import load_config
-from .credentials import resolve_config_api_key
+from .credentials import (
+    HEARTBEAT_URL_VARS,
+    HeartbeatJob,
+    resolve_config_api_key,
+    resolve_heartbeat_url,
+)
 from .exceptions import (
     CanaryFailedError,
     CloudAlbumSyncError,
@@ -31,6 +36,7 @@ from .exceptions import (
     PauseStateError,
     UnsafePathError,
 )
+from .heartbeat_state import load_record
 from .immich import (
     NO_LIVE_ASSETS,
     OFFLINE_SPIKE,
@@ -51,7 +57,7 @@ from .models import (
 from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .profiles import RESERVED_PROFILE_NAME, ProfileEntry, check_isolation, list_profiles
-from .remediation import canary_hints, probe_hints
+from .remediation import canary_hints, heartbeat_hints, probe_hints
 from .remote_probe import Runner
 from .remote_sample import redact_drift
 from .run_gate import ExportHold, load_export_hold
@@ -394,6 +400,7 @@ def run_doctor(
     checks["tcc_identity"] = doctor_check(identity)
     checks["network_policy"] = network_policy_check(config.state_dir, config.network)
     checks["profile_isolation"] = _isolation_check(config)
+    checks["heartbeat"] = _heartbeat_check(config)
     if probe_immich:
         checks["immich_account"] = _immich_account_check(config, redact=redact)
     nas_probe = (
@@ -496,6 +503,44 @@ def _isolation_check(config: AppConfig) -> dict[str, Any]:
     if report.conflicts:
         check.update(status="ERROR", conflicts=[c.message for c in report.conflicts])
     return check
+
+
+def _heartbeat_check(config: AppConfig) -> dict[str, Any]:
+    """Doctor entry for the ping URLs and the last pings; it sends nothing and shows no URL.
+
+    `state` stays benign, because a heartbeat problem must not block the first identity baseline.
+    """
+    provider = config.monitoring.provider
+    if provider == "disabled":
+        return {"state": "not_applicable", "provider": provider}
+    commands: dict[str, dict[str, str | None]] = {}
+    for command in HEARTBEAT_URL_VARS:
+        entry: dict[str, str | None] = {"url": _ping_url_state(config, command)}
+        record = load_record(config.state_dir, command, now_ts=time.time())
+        if record is None:
+            entry["last_outcome"] = None
+        else:
+            saved = record.to_dict()
+            entry.update({f"last_{key}": saved[key] for key in ("outcome", "detail", "time")})
+        commands[command] = entry
+    urls = {entry["url"] for entry in commands.values()}
+    findings = {
+        "no_url": urls == {"missing"},
+        "url_unreadable": "unreadable" in urls,
+        "rejected": any(entry["last_outcome"] == "rejected" for entry in commands.values()),
+    }
+    state = "ok" if "stored" in urls else "not_available"
+    check: dict[str, Any] = {"state": state, "provider": provider, **commands}
+    _add_hints(check, heartbeat_hints(code for code, found in findings.items() if found))
+    return check
+
+
+def _ping_url_state(config: AppConfig, command: HeartbeatJob) -> str:
+    try:
+        url = resolve_heartbeat_url(config, command)
+    except (CloudAlbumSyncError, OSError, ValueError):  # the text could name the secrets file
+        return "unreadable"
+    return "missing" if url is None else "stored"
 
 
 def _last_probe_check(config: AppConfig, now: float) -> dict[str, Any]:

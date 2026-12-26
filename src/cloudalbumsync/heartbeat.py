@@ -7,6 +7,7 @@ can contain it, or an album name or path, so their text is never returned, logge
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -37,6 +38,7 @@ from .exceptions import (
     TransferError,
     UnsafePathError,
 )
+from .pause import _parse_utc
 from .run_gate import HELD_STATUSES, SKIPPED_BUSY
 from .sanitizers import redact_sensitive_text
 
@@ -134,6 +136,52 @@ _REASON_CODES = frozenset(
 _UNKNOWN = "unknown"
 
 
+def parse_payload(raw: object) -> Heartbeat:
+    """Rebuild the final heartbeat of a saved `payload()`; raises `ValueError` or `OverflowError`.
+
+    Only listed codes are accepted and other fields are ignored. `cas_version` is free text, so the
+    rebuilt heartbeat has the running version instead.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("expected a JSON object")
+    if type(raw.get("schema")) is not int or raw["schema"] != Heartbeat.schema:
+        raise ValueError("not a supported payload")
+    status: Any = raw.get("status")
+    command: Any = raw.get("command")
+    layer: Any = raw.get("layer")
+    if status == "start" or status not in get_args(HeartbeatStatus):
+        raise ValueError("unknown status")
+    if command not in get_args(HeartbeatCommand):
+        raise ValueError("unknown command")
+    if layer is not None and layer not in get_args(HeartbeatLayer):
+        raise ValueError("unknown layer")
+    return Heartbeat(
+        status,
+        command,
+        layer=layer,
+        reason=_parse_reason(raw.get("reason")),
+        warn_layers=_parse_warn_layers(raw.get("warn_layers")),
+        finished_at=_parse_utc(raw.get("finished_at"), "finished_at"),
+    )
+
+
+def _parse_reason(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in _REASON_CODES:
+        raise ValueError("unknown reason")
+    return value
+
+
+def _parse_warn_layers(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ValueError("warn_layers must be a list")
+    names = tuple(name for name in value if isinstance(name, str) and name in _LAYER_NAMES)
+    if len(names) != len(value) or len(set(names)) != len(names):
+        raise ValueError("unknown or repeated layer in warn_layers")
+    return names
+
+
 def _redacted(text: str | None) -> str | None:
     return None if text is None else redact_sensitive_text(text)
 
@@ -163,6 +211,32 @@ _TIMEOUT = PingResult("unsent", "timeout")
 _NO_CONNECTION = PingResult("unsent", "connection failed")
 _NOT_FOUND = PingResult("rejected", "check not found")
 _RATE_LIMITED = PingResult("unsent", "rate limited")
+
+_FIXED_RESULTS = (
+    PingResult("sent"),
+    _INVALID_URL,
+    _SETUP_FAILED,
+    _TIMEOUT,
+    _NO_CONNECTION,
+    _NOT_FOUND,
+    _RATE_LIMITED,
+)
+_HTTP_DETAIL_RE = re.compile(r"HTTP [0-9]{3}")
+
+
+def parse_result(outcome: object, detail: object) -> PingResult:
+    """Rebuild a saved result; raises `ValueError` unless `send_heartbeat` could return it."""
+    for result in _FIXED_RESULTS:
+        if (outcome, detail) == (result.outcome, result.detail):
+            return result
+    if isinstance(detail, str) and _HTTP_DETAIL_RE.fullmatch(detail):
+        status = int(detail[5:])
+        if 100 <= status <= 599 and not (200 <= status < 300):
+            expected: PingOutcome = "unsent" if status == 429 or status >= 500 else "rejected"
+            if outcome == expected:
+                return PingResult(expected, detail)
+    raise ValueError("unknown outcome or detail")
+
 
 _HEALTHCHECKS_SUFFIXES: Mapping[str, str] = MappingProxyType({"start": "/start", "fail": "/fail"})
 

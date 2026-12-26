@@ -1,4 +1,4 @@
-"""One fixed remediation hint per NAS probe, drift, sidecar and Immich canary finding (#37)."""
+"""One fixed remediation hint per NAS probe, drift, sidecar, Immich canary and heartbeat finding."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ def test_every_finding_has_exactly_one_hint() -> None:
     expected = {f"nas_probe.{state}" for state in PROBE_STATES if state != "ok"}
     expected |= {f"drift.{issue}" for issue in get_args(DriftIssue)}
     expected |= {f"immich_canary.{code}" for code in CANARY_WARNINGS}
+    expected |= {f"heartbeat.{code}" for code in ("no_url", "url_unreadable", "rejected")}
     assert set(HINTS) == expected
 
 
