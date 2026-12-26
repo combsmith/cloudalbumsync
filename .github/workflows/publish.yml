@@ -12,8 +12,7 @@ on:
         type: boolean
         default: true
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: pypi-publish
@@ -233,3 +232,98 @@ jobs:
               --generate-notes \
               --target "${{ github.sha }}"
           fi
+
+  # Nothing depends on this job, so a failure here cannot undo or block a release.
+  homebrew-tap:
+    name: Open Homebrew tap pull request
+    needs: [build, publish]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.publish.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run))
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      FORMULA: combsmith/tap/cloudalbumsync
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      # A job-level `if` cannot read secrets. This step learns only whether the secret exists.
+      - name: Check for the tap credential
+        id: gate
+        env:
+          TAP_CREDENTIAL_SET: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN != '' }}
+        run: |
+          if [ "${DRY_RUN}" = "true" ] || [ "${TAP_CREDENTIAL_SET}" = "true" ]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice title=Homebrew tap skipped::HOMEBREW_TAP_GITHUB_TOKEN is not configured, so no tap pull request was opened."
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.gate.outputs.proceed == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        if: steps.gate.outputs.proceed == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download built distributions
+        if: steps.gate.outputs.proceed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - name: Put the committed formula in a temporary local tap
+        if: steps.gate.outputs.proceed == 'true'
+        run: |
+          brew tap-new --no-git combsmith/tap
+          target="$(brew --repository combsmith/tap)/Formula/cloudalbumsync.rb"
+          cp packaging/homebrew/cloudalbumsync.rb "${target}"
+          echo "TAP_FORMULA=${target}" >> "$GITHUB_ENV"
+          # Homebrew 6 and later refuse to load formulae from taps that are not trusted.
+          brew trust --formula "${FORMULA}"
+
+      # Homebrew ignores PyPI releases from the last day, so the resources are resolved from
+      # the source distribution built in this run. This also works before a release exists.
+      - name: Update the Python resources
+        if: steps.gate.outputs.proceed == 'true'
+        run: |
+          python -m scripts.update_homebrew_formula pin \
+            --formula "${TAP_FORMULA}" --dist-dir dist --source local
+          brew update-python-resources "${FORMULA}"
+
+      # `pypi` fails unless PyPI serves the file built in this run. A dry run uploads nothing,
+      # so it uses the URL that PyPI would give that file.
+      - name: Pin the release source
+        if: steps.gate.outputs.proceed == 'true'
+        env:
+          FINAL_SOURCE: ${{ env.DRY_RUN == 'true' && 'computed' || 'pypi' }}
+        run: |
+          python -m scripts.update_homebrew_formula pin \
+            --formula "${TAP_FORMULA}" --dist-dir dist --source "${FINAL_SOURCE}"
+
+      - name: Audit the updated formula
+        if: steps.gate.outputs.proceed == 'true'
+        run: brew audit --strict --formula "${FORMULA}"
+
+      - name: Show the formula changes
+        if: steps.gate.outputs.proceed == 'true'
+        run: |
+          # diff exits with 1 when the files differ and with 2 or more on an error.
+          diff -u packaging/homebrew/cloudalbumsync.rb "${TAP_FORMULA}" || [ "$?" -eq 1 ]
+
+      - name: Open or update the tap pull request
+        if: steps.gate.outputs.proceed == 'true' && env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: python -m scripts.update_homebrew_formula open-pr --formula "${TAP_FORMULA}"
