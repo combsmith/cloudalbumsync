@@ -81,6 +81,7 @@ def test_built_wheel_includes_templates_and_py_typed(tmp_path: Path) -> None:
         "cloudalbumsync/templates/swiftbar.15m.sh",
     ):
         assert expected in names, f"Missing from wheel: {expected}"
+    assert not [name for name in names if "photokit_bench" in name]
 
 
 def test_pypi_onboard_helpers() -> None:

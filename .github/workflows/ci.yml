@@ -192,6 +192,7 @@ jobs:
           swiftc -warnings-as-errors src/cloudalbumsync/templates/AlbumRemoveHelper.swift -o /tmp/cas-album-remove
           swiftc -warnings-as-errors src/cloudalbumsync/templates/NetworkCostHelper.swift -o /tmp/cas-network-cost
           python -c 'import subprocess; from cloudalbumsync.network_cost import parse_network_state; out = subprocess.run(["/tmp/cas-network-cost"], stdout=subprocess.PIPE, text=True, timeout=5, check=True).stdout; assert parse_network_state(out) is not None, out'
+          swiftc -warnings-as-errors scripts/photokit_bench/PhotoKitBench.swift -o /tmp/cas-photokit-bench
           bash -n src/cloudalbumsync/templates/swiftbar.15m.sh
 
       - name: Run macOS unit test suite
