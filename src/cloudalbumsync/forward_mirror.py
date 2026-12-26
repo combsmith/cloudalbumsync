@@ -191,6 +191,8 @@ class MirrorResult:
 
 def load_mirror_inputs(config: AppConfig, prefix: str, *, now_ts: float) -> MirrorInputs:
     """Read the saved snapshot, the bridge ledger and `export.db` without changing any file."""
+    # Read the generation before the content: a replacement in between can only overstate the age.
+    watermark = snapshot_watermark(config.state_dir)
     snapshot = _load_snapshot(config)
     ledger = ProvenanceLedger(
         config.state_dir,
@@ -209,7 +211,7 @@ def load_mirror_inputs(config: AppConfig, prefix: str, *, now_ts: float) -> Mirr
     return MirrorInputs(
         prefix=prefix,
         snapshot=snapshot,
-        snapshot_age_seconds=max(0, int(now_ts - snapshot_watermark(config.state_dir))),
+        snapshot_age_seconds=max(0, int(now_ts - watermark)),
         ledger=ledger,
         recorded=recorded,
         # Without export.db nothing matches, which blocks the plan.
