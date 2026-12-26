@@ -126,6 +126,7 @@
 | `cas transfer [--dry-run]` | Run Phase 2 `openrsync` NAS transfer and TOCTOU-safe prune |
 | `cas flush [--dry-run] [--ignore-pause] [--full-reconcile]` | Run one reconnect drain tick and opportune bridge tick (scheduled every 30 minutes by the LaunchAgent) |
 | `cas bridge [--dry-run] [--full-reconcile]` | Run Phase 3 metadata reconciliation and Photos write-back |
+| `cas bridge --plan-stacks [--sandbox]` | Count the photos that Immich shows more than once, without changing anything (see [below](#counting-duplicates-in-immich)) |
 | `cas pause [--hours N \| --indefinite] [--reason TEXT]` | Hold `sync`, `export` and `flush`, including scheduled runs, for 4 hours, `N` hours, or until `cas resume` |
 | `cas resume` | Clear the saved pause |
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
@@ -181,6 +182,37 @@ immich:
 A full sweep also runs when there is no usable saved state, when the Immich server version cannot be read, or when the Immich URL, `external_root`, managed prefixes, `protected_albums`, `conflict_policy` or `nested_album_folders` changed. To apply removals now, run `cas bridge --full-reconcile`; add `--dry-run` to only count the planned changes. A scheduled full sweep that fails is tried again on the next run. If a run you forced with `--full-reconcile` fails, pass the flag again. [ADR-0005](docs/adr/0005-incremental-immich-polling.md) explains the design.
 
 `jsonl_queue` mode has no sweeps: removals requested through the queue are applied on every run.
+
+## Counting Duplicates in Immich
+
+An edited or RAW photo is exported as several files, and Immich shows each file as its own timeline item. To see how many photos this affects, run:
+
+```bash
+cas bridge --plan-stacks             # your library
+cas bridge --plan-stacks --sandbox   # synthetic data, no config file or network
+```
+
+The command only reads: it changes nothing in Immich, Photos or `state_dir`, does not open the Photos library, and also works with `photos.writeback_enabled: false`. It needs `immich.mode: immich_api` and the `export.db` of an earlier export. It reads the whole external library twice, with about one request per 1,000 assets each time. The output holds counts only, never file names, paths or IDs:
+
+| Field in `stack_plan` | Meaning |
+| --- | --- |
+| `matched_assets` | Immich assets that belong to a photo in `export.db` |
+| `distinct_photos` | Apple photos these assets belong to |
+| `multi_asset_photos` | Photos with more than one Immich asset, including Live Photos, whose video needs no stack |
+| `stacks_to_create` | Photos whose files could be grouped into one Immich stack, by kind: `edited_original` (edited copy plus original or RAW), `raw_jpeg`, `edited_raw_jpeg` (all three) and `other` |
+| `extra_timeline_items` | Timeline items that would disappear if all these stacks were created |
+| `skipped_photos` | Photos left out, by reason (next table) |
+| `immich_requests` | Requests sent to Immich, including retries |
+| `sandbox` | `true` for synthetic data |
+| `warnings` | For example, that no asset matched, so `immich.external_root` may be wrong |
+
+| Skip reason | Meaning |
+| --- | --- |
+| `already_stacked` | At least one of the files is already in an Immich stack |
+| `mixed_owner` | The files belong to different Immich users |
+| `mixed_favorite` | Only some of the files are favorites in Immich |
+
+Each skipped photo is counted under one reason, the first that applies in this order. `cas` does not create stacks. `--plan-stacks` cannot be combined with `--dry-run` or `--full-reconcile`.
 
 ## Several Photos Libraries (Profiles)
 
