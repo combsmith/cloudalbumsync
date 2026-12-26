@@ -1,4 +1,4 @@
-"""The one table that maps each NAS probe, drift, sidecar and Immich finding to its fix.
+"""The one table that maps each NAS probe, drift, sidecar, Immich and heartbeat finding to its fix.
 
 Hints are fixed strings: they name settings such as `nas.remote_path`, never configured values,
 and stay under the 240-character limit of `mcp_safe_text`.
@@ -65,6 +65,18 @@ HINTS: Mapping[str, str] = MappingProxyType(
             "Check that the NAS folder is mounted in the Immich container and that "
             "immich.external_root matches it, then scan the external library in Immich."
         ),
+        "heartbeat.no_url": (
+            "No ping URL is stored, so nothing is sent. Store CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL "
+            "and CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL in the secrets file or the Keychain."
+        ),
+        "heartbeat.url_unreadable": (
+            "A stored ping URL is malformed or cannot be read. Check that the secrets file has "
+            "mode 0600 and that the URL is one http or https line without spaces."
+        ),
+        "heartbeat.rejected": (
+            "The monitoring service refused the last ping. Copy the ping URL of the check again, "
+            "store it, and check that the check still exists. The next run updates this result."
+        ),
     }
 )
 
@@ -89,3 +101,8 @@ def probe_hints(probe: RemoteProbeResult) -> list[dict[str, str]]:
 def canary_hints(warnings: Iterable[str]) -> list[dict[str, str]]:
     """Hints for the warning codes of a recorded Immich canary."""
     return _hints(f"immich_canary.{code}" for code in warnings)
+
+
+def heartbeat_hints(findings: Iterable[str]) -> list[dict[str, str]]:
+    """Hints for the finding codes of the doctor's heartbeat check."""
+    return _hints(f"heartbeat.{code}" for code in findings)

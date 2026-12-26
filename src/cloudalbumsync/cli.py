@@ -58,9 +58,19 @@ from .heartbeat import (
     HEALTH_UNAVAILABLE,
     Failure,
     Heartbeat,
+    HeartbeatCommand,
     HeartbeatStatus,
+    PingResult,
     failure_for,
     send_heartbeat,
+)
+from .heartbeat_state import (
+    HeartbeatRecord,
+    clear_record,
+    discard_unsent,
+    load_record,
+    record_file,
+    save_record,
 )
 from .immich import (
     OFFLINE_PAGE_SIZE,
@@ -132,7 +142,7 @@ from .transfer import run_transfer
 _PAUSABLE_COMMANDS = ("sync", "export", "flush")
 # Export results that end a recorded hold: the export made all the progress one run allows.
 _HOLD_CLEARING_STATUSES = frozenset({"ok", "capped_runtime"})
-_HEARTBEAT_COMMANDS = ("sync", "flush")
+_HEARTBEAT_COMMANDS: tuple[HeartbeatCommand, ...] = ("sync", "flush")
 _BRIDGE_COMMANDS = ("sync", "flush", "bridge")
 _MATCHED_NOTHING_WARNING = (
     "The Immich scan matched no assets although export.db has entries, so nothing was "
@@ -1059,38 +1069,83 @@ def _gate_applies(args: argparse.Namespace) -> bool:
     return args.command in _PAUSABLE_COMMANDS and not (args.dry_run or args.ignore_pause)
 
 
-def _heartbeat_url(cfg: AppConfig, args: argparse.Namespace) -> str | None:
-    """Return the ping URL of this run, or None when it must not send pings."""
-    if (
-        cfg.monitoring.provider == "disabled"
-        or args.command not in _HEARTBEAT_COMMANDS
-        or args.dry_run
-    ):
+def _heartbeat_url(cfg: AppConfig, command: HeartbeatCommand) -> str | None:
+    """Return the ping URL of `command`, or None when no ping can be sent for it."""
+    if cfg.monitoring.provider == "disabled":
         return None
     try:
-        return resolve_heartbeat_url(cfg, args.command)
+        return resolve_heartbeat_url(cfg, command)
     except Exception:  # monitoring must never stop a run
         print("WARN: heartbeat URL could not be read, so no ping is sent", file=sys.stderr)
         return None
 
 
 class _RunHeartbeats:
-    """Records how a run ends and pings the monitor; without a URL it sends nothing.
+    """Records how a run ends and pings the monitor; without `prepare` or a URL it sends nothing.
 
     A problem only prints a fixed warning, so pings never change the result of a run.
     """
 
-    def __init__(self, cfg: AppConfig, command: Any, url: str | None = None) -> None:
+    def __init__(self, cfg: AppConfig, command: Any) -> None:
         self._cfg = cfg
         self._command = command
-        self._url = url
+        self._url: str | None = None
         self._started = False
+        self._file_warned = False
         self._end: Heartbeat | None = None  # set when the run ended early without an exception
+
+    def prepare(self) -> None:
+        """Read the ping URL and deliver what the last run of the other command could not send.
+
+        The own saved result goes first: a flush could otherwise deliver it during this run, and
+        the monitor would take it for the end of this run.
+        """
+        with self._file_problems(self._command):
+            discard_unsent(self._cfg.state_dir, self._command, now_ts=time.time())
+        self._url = _heartbeat_url(self._cfg, self._command)
+        for command in _HEARTBEAT_COMMANDS:
+            if command != self._command:
+                self._resend(command)
+
+    def _resend(self, command: HeartbeatCommand) -> None:
+        now_ts, state_dir = time.time(), self._cfg.state_dir
+        saved = load_record(state_dir, command, now_ts=now_ts)
+        if saved is None or saved.heartbeat is None:
+            return
+        if saved.is_expired(now_ts):
+            with self._file_problems(command):
+                clear_record(state_dir, command)
+            return
+        url = _heartbeat_url(self._cfg, command)
+        if url is None:
+            return
+        result = self._ping(url, saved.heartbeat)
+        if result.outcome == "unsent":
+            return  # the file keeps the original time
+        # A run of `command` may have begun or ended meanwhile, and then the file is its own.
+        now_ts = time.time()
+        if load_record(state_dir, command, now_ts=now_ts) == saved:
+            self._save(command, HeartbeatRecord.create(result, saved.heartbeat, now_ts=now_ts))
+
+    def _save(self, command: HeartbeatCommand, record: HeartbeatRecord) -> None:
+        with self._file_problems(command):
+            save_record(self._cfg.state_dir, command, record)
+
+    @contextlib.contextmanager
+    def _file_problems(self, command: HeartbeatCommand) -> Iterator[None]:
+        """Turn a failed change of a record into one warning per run."""
+        try:
+            yield
+        except (OSError, UnsafePathError):
+            if not self._file_warned:
+                print(f"WARN: heartbeat: cannot update {record_file(command)}", file=sys.stderr)
+            self._file_warned = True
 
     def start(self) -> None:
         """Ping `start`: the run has its locks and is about to begin its first phase."""
         self._started = True
-        self._send(Heartbeat("start", self._command))
+        if self._url is not None:
+            self._ping(self._url, Heartbeat("start", self._command))
 
     def hold(self, status: str) -> None:
         self._end = self._final("held", reason=status)
@@ -1101,15 +1156,15 @@ class _RunHeartbeats:
     def finish(self) -> None:
         """Ping the result of a run that raised nothing; call it once the run lock is free."""
         if self._url is not None:
-            self._send(self._end or self._health())
+            self._send_final(self._end or self._health())
 
     def fail(self, exc: Exception) -> None:
         """Ping `fail`, or `held` for a flush that found the run lock taken."""
         failure = failure_for(exc)
         if isinstance(exc, LockHeldError) and self._command == "flush" and not self._started:
-            self._send(self._final("held", reason=failure.reason))
+            self._send_final(self._final("held", reason=failure.reason))
         else:
-            self._send(self._failure(failure))
+            self._send_final(self._failure(failure))
 
     def _failure(self, failure: Failure) -> Heartbeat:
         return replace(self._final("fail", reason=failure.reason), layer=failure.layer)
@@ -1127,15 +1182,20 @@ class _RunHeartbeats:
         now = datetime.fromtimestamp(time.time(), UTC)
         return Heartbeat(status, self._command, reason=reason, finished_at=now)
 
-    def _send(self, heartbeat: Heartbeat) -> None:
+    def _send_final(self, heartbeat: Heartbeat) -> None:
         if self._url is None:
             return
-        result = send_heartbeat(self._url, heartbeat)
+        result = self._ping(self._url, heartbeat)
+        self._save(self._command, HeartbeatRecord.create(result, heartbeat, now_ts=time.time()))
+
+    def _ping(self, url: str, heartbeat: Heartbeat) -> PingResult:
+        result = send_heartbeat(url, heartbeat)
         if result.outcome != "sent":
             print(
                 f"WARN: heartbeat '{heartbeat.status}' was not sent: {result.detail}",
                 file=sys.stderr,
             )
+        return result
 
 
 def _update_export_hold(cfg: AppConfig, status: str) -> None:
@@ -1313,7 +1373,9 @@ def _run_command(cfg: AppConfig, args: argparse.Namespace, heartbeats: _RunHeart
 
 def _run_monitored(cfg: AppConfig, args: argparse.Namespace) -> int:
     """Run the command and ping its end; an interrupted run sends nothing more."""
-    heartbeats = _RunHeartbeats(cfg, args.command, _heartbeat_url(cfg, args))
+    heartbeats = _RunHeartbeats(cfg, args.command)
+    if args.command in _HEARTBEAT_COMMANDS and not args.dry_run:
+        heartbeats.prepare()
     try:
         code = _run_command(cfg, args, heartbeats)
     except Exception as exc:
