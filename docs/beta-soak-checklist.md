@@ -85,6 +85,20 @@ Write down anything that differs. These logs are not redacted, so do not post th
 
    If you do not use Immich, run `cas init` instead. Then edit `~/.config/cloudalbumsync/config.yaml`: enter your NAS settings and set `immich.mode` to `disabled`.
 
+   `cas init` does not check the NAS host key, and syncs run with `StrictHostKeyChecking=yes` and `BatchMode=yes`, so an unknown key makes the first sync fail instead of asking. Enroll the key by hand, using the user and host from your config:
+
+   ```bash
+   ssh <nas-user>@<nas-host>
+   ```
+
+   Compare the fingerprint it shows with the one on the NAS (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` there), type `yes` only if they match, and log out. Then check that key login works without a prompt:
+
+   ```bash
+   ssh -o BatchMode=yes -o StrictHostKeyChecking=yes <nas-user>@<nas-host> true
+   ```
+
+   Expected: no output and exit code 0. Add `-p <port>` to both commands if your NAS uses a port other than 22.
+
 4. Run the diagnostics:
 
    ```bash
