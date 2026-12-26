@@ -119,12 +119,14 @@ class SyntheticImmichServer:
 
     Without `version` the version request is answered 404. From 3.2.0 on, searches also accept
     the structured `filter` + `cursor` body, which may not be combined with flat fields.
+    `edited` gives assets, by timeline index, a newer `updatedAt` than the library has.
     """
 
     spec: LibrarySpec
     album_shape: AlbumShape
     version: tuple[int, int, int] | None = None
     requests: Counter[str] = field(default_factory=Counter)
+    edited: dict[int, str] = field(default_factory=dict)
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
@@ -150,6 +152,10 @@ class SyntheticImmichServer:
         self.requests[f"{request.method} {path}"] += 1
         return httpx.Response(404)
 
+    def _asset(self, index: int) -> dict[str, Any]:
+        asset = self.spec.asset(index)
+        return asset | {"updatedAt": self.edited.get(index, asset["updatedAt"])}
+
     def _album_number(self, album_id: str) -> int | None:
         try:
             number = int(album_id.rpartition("-")[2], 16)
@@ -165,7 +171,7 @@ class SyntheticImmichServer:
         detail = self.spec.album(number)
         if self.album_shape == "2.x":
             detail["assets"] = [
-                self.spec.asset(self.spec.album_asset_index(number, position))
+                self._asset(self.spec.album_asset_index(number, position))
                 for position in range(self.spec.album_size(number))
             ]
         return httpx.Response(200, json=detail)
@@ -174,13 +180,14 @@ class SyntheticImmichServer:
         page, size = body.get("page", 1), body.get("size", 250)
         # An ignored filter would make a later request pattern look valid when it is not.
         if (
-            body.keys() - {"page", "size", "albumIds", "originalPath"}
+            body.keys() - {"page", "size", "albumIds", "originalPath", "updatedAfter"}
             or page < 1
             or not 1 <= size <= MAX_SEARCH_SIZE
         ):
             return httpx.Response(400)
         first = (page - 1) * size
-        found = self._select(body.get("albumIds"), body.get("originalPath"), first, size)
+        since = body.get("updatedAfter")
+        found = self._select(body.get("albumIds"), body.get("originalPath"), since, first, size)
         if found is None:
             return httpx.Response(400)
         indexes, more = found
@@ -194,43 +201,54 @@ class SyntheticImmichServer:
             or body.keys() - {"filter", "cursor", "size"}
             or not 1 <= size <= MAX_SEARCH_SIZE
             or not isinstance(tree, dict)
-            or tree.keys() - {"originalPath", "albumIds", "trashedAt"}
+            or tree.keys() - {"originalPath", "albumIds", "trashedAt", "updatedAt"}
+            or tree.get("updatedAt", {}).keys() - {"gte"}
             # Without this condition a real server would also return trashed assets.
             or tree.get("trashedAt") != {"eq": None}
         ):
             return httpx.Response(400)
         first = int(cursor.removeprefix("at-"))
         path = tree.get("originalPath", {}).get("startsWith")
-        found = self._select(tree.get("albumIds", {}).get("any"), path, first, size)
+        since = tree.get("updatedAt", {}).get("gte")
+        found = self._select(tree.get("albumIds", {}).get("any"), path, since, first, size)
         if found is None:
             return httpx.Response(400)
         indexes, more = found
         return self._page(indexes, next_cursor=f"at-{first + size}" if more else None)
 
     def _select(
-        self, album_ids: list[str] | None, path: str | None, first: int, size: int
+        self,
+        album_ids: list[str] | None,
+        path: str | None,
+        since: str | None,
+        first: int,
+        size: int,
     ) -> tuple[list[int], bool] | None:
         """Return one page of timeline indexes and whether more follow, or None if unmodelled."""
         if album_ids:
             number = self._album_number(album_ids[0])
-            if number is None or len(album_ids) != 1 or path is not None:
+            if number is None or len(album_ids) != 1 or path is not None or since is not None:
                 return None
             total = self.spec.album_size(number)
             positions = range(first, min(first + size, total))
             return [self.spec.album_asset_index(number, p) for p in positions], first + size < total
-        if path is None:
+        if path is None and since is None:
             total = self.spec.timeline_assets
             return list(range(first, min(first + size, total))), first + size < total
-        if path.rstrip("/") != EXTERNAL_ROOT:
+        if path is None or path.rstrip("/") != EXTERNAL_ROOT:
             return None
         matches = _library_indexes(self.spec)
+        if since is not None:
+            # Inclusive like Immich; both sides are UTC with milliseconds, so text order is time.
+            unedited = self.spec.asset(0)["updatedAt"]  # the same for the whole library
+            matches = [i for i in matches if self.edited.get(i, unedited) >= since]
         return matches[first : first + size], first + size < len(matches)
 
     def _page(
         self, indexes: list[int], *, next_page: str | None = None, next_cursor: str | None = None
     ) -> httpx.Response:
         assets: dict[str, Any] = {
-            "items": [self.spec.asset(index) for index in indexes],
+            "items": [self._asset(index) for index in indexes],
             "count": len(indexes),
             "nextPage": next_page,
         }
