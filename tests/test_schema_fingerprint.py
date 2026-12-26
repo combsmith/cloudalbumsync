@@ -331,19 +331,22 @@ def test_runs_no_other_check_and_writes_no_file(
     assert json.loads(capsys.readouterr().out)["format_version"] == sf.FORMAT_VERSION
 
 
-def test_only_the_cli_refers_to_the_fingerprint() -> None:
+def _package_files_containing(text: str) -> set[str]:
     package = Path(cloudalbumsync.__file__).parent
-    users = {
+    return {
         path.name
         for path in package.rglob("*")
         if path.is_file()
         and path.suffix != ".pyc"
-        and any(
-            name in path.read_text(encoding="utf-8")
-            for name in ("schema_fingerprint", "schema-fingerprint")
-        )
+        and path.name != "schema_fingerprint.py"
+        and text in path.read_text(encoding="utf-8")
     }
-    assert users - {"schema_fingerprint.py"} == {"cli.py"}
+
+
+def test_only_the_cli_runs_the_fingerprint() -> None:
+    assert _package_files_containing("schema_fingerprint") == {"cli.py"}
+    # The canary only names the command in its error message.
+    assert _package_files_containing("schema-fingerprint") == {"cli.py", "canary.py"}
 
 
 class TestMacosVersion:
