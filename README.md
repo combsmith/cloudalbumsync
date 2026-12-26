@@ -131,6 +131,7 @@
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
 | `cas status [--json \| --swiftbar \| --html PATH] [--sandbox] [--probe-remote]` | Render four-layer health status |
 | `cas dashboard` | Write the HTML dashboard to `dashboard.html` in `state_dir` (mode `0600`) and open it in the default browser; off macOS, print its path |
+| `cas status --all [--json \| --swiftbar]` | Show the status of the default configuration and every [named profile](#several-photos-libraries-profiles) |
 | `cas doctor [--redact] [--json] [--probe-remote]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity, profiles that share paths) and show a fix for each NAS or Immich finding |
 | `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only |
 | `cas doctor --schema-fingerprint` | Print only the layout of your Photos database as JSON, safe to post in public (see [below](#sharing-your-photos-database-layout)) |
@@ -205,7 +206,8 @@ Names use 1 to 32 lowercase letters, digits and hyphens, and `default` is reserv
 - To share one key between two of your own libraries, name the same `secrets_file` or `keychain_account` in both files.
 - Every profile, including the default configuration, needs its own `state_dir`, `spool.dir`, Photos library and NAS path, and none may be inside another's. Otherwise `sync`, `export`, `transfer`, `flush`, `bridge` and `launchd install` stop before doing anything and name the settings to change; `cas doctor` shows the same result as `profile_isolation`. A profile that cannot be loaded is skipped with a warning.
 - `--profile` cannot be combined with `--config`. Passing the profile's file with `--config` does the same as `--profile`.
-- `cas setup` does not support named profiles yet, and the MCP server reports only the default configuration.
+- `cas setup` does not support named profiles yet. The MCP tool `cas_list_profiles` returns the name and overall state of every profile; the other MCP tools report only the default configuration.
+- `cas status --all` shows every profile under its name, and SwiftBar does the same once you have a named profile. The combined state is `ok` only when every profile is `ok`. A profile that cannot be read is shown as an error with a short reason, and the command still exits 0; run `cas --profile archive status` for the full message. NAS host, user and paths are left out. `--all` cannot be combined with `--profile`, `--config`, `--html`, `--sandbox` or `--probe-remote`.
 - Only one profile works at a time for each macOS user. While another profile is running, `cas flush` is skipped (status `skipped_busy`, exit code 0), and `sync`, `export`, `transfer` and `bridge` wait up to 6 hours before they fail. `--dry-run` does not wait.
 
 ### Scheduling a second profile
@@ -360,7 +362,7 @@ Start the `stdio`-only MCP server (no HTTP listener exposed):
 CLOUDALBUMSYNC_SANDBOX=1 cloudalbumsync-mcp
 ```
 
-Exposed read-only tools: `cas_health_status`, `cas_doctor_report`, `cas_spool_summary`, `cas_problem_assets`, and `cas_recent_ledger_entries`. All dynamic strings are sanitized and redacted before returning. `cas_doctor_report` includes the last saved NAS probe; the server never connects to the NAS itself.
+Exposed read-only tools: `cas_health_status`, `cas_doctor_report`, `cas_spool_summary`, `cas_problem_assets`, `cas_recent_ledger_entries`, and `cas_list_profiles`. All dynamic strings are sanitized and redacted before returning. `cas_doctor_report` includes the last saved NAS probe; the server never connects to the NAS itself.
 
 ## Privacy & Security
 

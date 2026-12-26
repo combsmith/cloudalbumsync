@@ -8,9 +8,21 @@ from collections.abc import Mapping
 from typing import Any
 
 from .config import load_config
-from .health import _ENUM_KEYS, _configured_literals, evaluate_health, run_doctor
+from .health import (
+    _ENUM_KEYS,
+    _configured_literals,
+    evaluate_health,
+    evaluate_profiles,
+    existing_profiles,
+    run_doctor,
+)
 from .ledger import ProvenanceLedger
-from .sandbox import SANDBOX_LEDGER, SANDBOX_PROBLEMS, sandbox_health_report
+from .sandbox import (
+    SANDBOX_LEDGER,
+    SANDBOX_PROBLEMS,
+    SANDBOX_PROFILE_STATES,
+    sandbox_health_report,
+)
 from .sanitizers import mcp_safe_text, redact_literal_tokens, redact_sensitive_text
 from .sync_db import SyncStateStore
 
@@ -90,6 +102,16 @@ def get_recent_ledger_entries(limit: int = 20) -> list[dict[str, Any]]:
     return _clean_payload([e.to_dict() for e in entries], _configured_literals(cfg))  # type: ignore[no-any-return]
 
 
+def list_profile_states() -> list[dict[str, str]]:
+    """Return the name and overall state (`ok`, `warn` or `error`) of each configuration."""
+    if _is_sandbox():
+        return _clean_payload(list(SANDBOX_PROFILE_STATES))  # type: ignore[no-any-return]
+    states = [
+        {"name": p.name, "overall": p.overall} for p in evaluate_profiles(existing_profiles())
+    ]
+    return _clean_payload(states)  # type: ignore[no-any-return]
+
+
 def build_mcp_server() -> Any:
     """Construct the stdio-only FastMCP server exposing read-only diagnostic tools."""
     from mcp.server.fastmcp import FastMCP
@@ -100,6 +122,7 @@ def build_mcp_server() -> Any:
     mcp.tool(name="cas_spool_summary")(get_spool_summary)
     mcp.tool(name="cas_problem_assets")(get_problem_assets)
     mcp.tool(name="cas_recent_ledger_entries")(get_recent_ledger_entries)
+    mcp.tool(name="cas_list_profiles")(list_profile_states)
     return mcp
 
 
