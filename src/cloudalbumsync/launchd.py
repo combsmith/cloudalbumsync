@@ -24,7 +24,8 @@ def _homebrew_stable_cas() -> str | None:
 
     The formula's virtualenv is `<prefix>/Cellar/cloudalbumsync/<version>/libexec`, which an
     upgrade deletes. `<prefix>/bin` is not checked for group write access, because Homebrew
-    makes it group-writable; the link must instead lead back to the formula's own files.
+    makes it group-writable; the link must instead lead back to the running keg's own files,
+    not another version's.
     """
     for venv in (Path(sys.prefix), Path(sys.prefix).resolve()):
         rack = venv.parent.parent
@@ -38,7 +39,7 @@ def _homebrew_stable_cas() -> str | None:
         if (
             resolved is not None
             and resolved.is_file()
-            and resolved.is_relative_to(rack.resolve())
+            and resolved.is_relative_to(venv.parent.resolve())
             and os.access(resolved, os.X_OK)
         ):
             return str(stable)

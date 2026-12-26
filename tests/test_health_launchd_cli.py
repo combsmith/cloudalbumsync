@@ -96,13 +96,17 @@ def _homebrew_install(prefix: Path, *, version: str = "0.2.0") -> Path:
     keg = prefix / "Cellar" / "cloudalbumsync" / version
     venv = keg / "libexec"
     for directory in (venv / "bin", keg / "bin", prefix / "bin", prefix / "opt"):
-        directory.mkdir(parents=True, mode=0o700)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     script = venv / "bin" / "cas"
     script.write_text("#!/bin/sh\n", encoding="utf-8")
     script.chmod(0o700)
     (keg / "bin" / "cas").symlink_to(script)
-    (prefix / "bin" / "cas").symlink_to(keg / "bin" / "cas")
-    (prefix / "opt" / "cloudalbumsync").symlink_to(keg)
+    for link, target in (
+        (prefix / "bin" / "cas", keg / "bin" / "cas"),
+        (prefix / "opt" / "cloudalbumsync", keg),
+    ):
+        link.unlink(missing_ok=True)
+        link.symlink_to(target)
     return venv
 
 
@@ -149,6 +153,20 @@ def test_launchd_refuses_homebrew_install_without_its_own_link(
         link.symlink_to(link)
     elif foreign == "directory":
         link.symlink_to(venv / "bin")
+    with (
+        patch("cloudalbumsync.launchd.sys.prefix", str(venv)),
+        pytest.raises(UnsafePathError, match="brew link cloudalbumsync"),
+    ):
+        render_launchd_plists(tmp_path / "state")
+
+
+def test_launchd_refuses_link_into_another_keg_version(tmp_path: Path) -> None:
+    prefix = tmp_path.resolve() / "homebrew"
+    old = _homebrew_install(prefix, version="0.1.0")
+    venv = _homebrew_install(prefix, version="0.2.0")
+    link = prefix / "bin" / "cas"
+    link.unlink()
+    link.symlink_to(old / "bin" / "cas")
     with (
         patch("cloudalbumsync.launchd.sys.prefix", str(venv)),
         pytest.raises(UnsafePathError, match="brew link cloudalbumsync"),
