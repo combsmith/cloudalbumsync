@@ -18,6 +18,7 @@ from typing import Any
 from ._safe_io import resolve_trusted_binary, sqlite_ro_uri
 from .exceptions import SpoolError, UnsafePathError
 from .models import AppConfig, FileStatStamp, SpoolRunResult
+from .run_gate import RunGate
 from .sync_db import (
     PROBLEM_UUIDS_FILE,
     SKIP_UUIDS_FILE,
@@ -34,6 +35,7 @@ _UUID_LOG_RE = re.compile(
 )
 _SIZE_BYTES_RE = re.compile(r"size[=:]\s*(\d+)")
 DISK_RECHECK_SECONDS = 30.0
+GateCheck = Callable[[], RunGate]
 DEFAULT_NETWORK_HOST = "www.icloud.com"
 
 
@@ -146,11 +148,13 @@ def _run_watched_attempt(
     deadline: float,
     poll_interval: float,
     network_probe: Callable[[], bool],
+    gate: GateCheck | None = None,
 ) -> tuple[str, str]:
     """Run one export attempt with `PYTHONUNBUFFERED=1` and zero-progress watchdog.
 
     Returns `(outcome, uuid_or_reason)` where outcome is one of:
-    `ok`, `timeout_cap`, `paused_disk_guard`, `stalled_online`, `stalled_offline`, `failed`.
+    `ok`, `timeout_cap`, `paused_user`, `paused_disk_guard`, `stalled_online`,
+    `stalled_offline`, `failed`.
     """
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
@@ -179,6 +183,11 @@ def _run_watched_attempt(
                     return "timeout_cap", "max runtime cap reached"
                 if now - last_disk_check >= DISK_RECHECK_SECONDS:
                     last_disk_check = now
+                    # Before the disk guard: `sync` still transfers after a disk pause.
+                    held = gate() if gate is not None else None
+                    if held is not None and held.mode == "pause":
+                        _terminate_process_group(proc)
+                        return "paused_user", held.detail
                     disk_ok, disk_detail = check_disk_guard(config)
                     if not disk_ok:
                         _terminate_process_group(proc)
@@ -217,28 +226,82 @@ def _read_tail_info(log_path: Path, offset: int) -> tuple[str, str]:
     return tail, (matches[-1].upper() if matches else "")
 
 
-def _load_export_db_relpath_map(export_db_path: Path, spool_dir: Path) -> dict[str, str]:
+def _read_export_rows(
+    export_db_path: Path, *, include_size: bool = False
+) -> list[tuple[Any, Any, Any]]:
+    """Read `export_data` once, in a single read-only snapshot."""
     if not export_db_path.is_file():
-        return {}
+        return []
     try:
         conn = sqlite3.connect(sqlite_ro_uri(export_db_path), uri=True, timeout=10.0)
-        conn.execute("PRAGMA query_only = ON;")
         try:
-            rows = conn.execute("SELECT uuid, filepath FROM export_data").fetchall()
+            conn.execute("PRAGMA query_only = ON;")
+            if include_size:
+                return list(conn.execute("SELECT uuid, filepath, dest_size FROM export_data"))
+            return [
+                (uid, path, None)
+                for uid, path in conn.execute("SELECT uuid, filepath FROM export_data")
+            ]
         finally:
             conn.close()
     except sqlite3.Error:
-        return {}
+        return []
+
+
+def _export_rows_in_spool(
+    rows: list[tuple[Any, Any, Any]], spool_dir: Path
+) -> list[tuple[str, str, Any]]:
+    """Keep rows with a valid UUID and a path inside the spool, as (uuid, relpath, size)."""
     spool_resolved = spool_dir.resolve()
-    rel_to_uuid: dict[str, str] = {}
-    for raw_uuid, raw_path in rows:
+    valid: list[tuple[str, str, Any]] = []
+    for raw_uuid, raw_path, size in rows:
         uid = str(raw_uuid).strip().upper()
         if not is_valid_uuid(uid):
             continue
         rel = _normalize_export_relpath(str(raw_path), spool_resolved)
         if rel is not None:
-            rel_to_uuid[rel] = uid
-    return rel_to_uuid
+            valid.append((uid, rel, size))
+    return valid
+
+
+def _load_export_db_relpath_map(export_db_path: Path, spool_dir: Path) -> dict[str, str]:
+    rows = _export_rows_in_spool(_read_export_rows(export_db_path), spool_dir)
+    return {rel: uid for uid, rel, _size in rows}
+
+
+def _load_finished_relpath_map(config: AppConfig) -> dict[str, str]:
+    """Like `_load_export_db_relpath_map`, but only for assets fully exported before a stop.
+
+    osxphotos records each file separately, after copying it, and writes an asset's sidecar last.
+    A row alone proves nothing: a re-exported file keeps its old row while it is being replaced.
+    So every recorded file must have its recorded size and, if enabled, an XMP must be recorded.
+    """
+    spool_dir = config.spool.dir
+    rows = _export_rows_in_spool(
+        _read_export_rows(config.state_dir / "export.db", include_size=True), spool_dir
+    )
+    recorded = {rel: uid for uid, rel, _size in rows}
+    if not recorded:
+        return {}
+    sizes = {rel: size for _uid, rel, size in rows}
+    manifest = capture_spool_manifest(spool_dir)
+    unfinished: set[str] = set()
+    with_xmp: set[str] = set()
+    for relpath, uid in recorded.items():
+        stamp = manifest.get(relpath)
+        size = sizes.get(relpath)
+        if (
+            stamp is None
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or stamp.st_size != size
+        ):
+            unfinished.add(uid)
+        if relpath.lower().endswith(".xmp"):
+            with_xmp.add(uid)
+    if config.spool.sidecar_xmp:
+        unfinished |= set(recorded.values()) - with_xmp
+    return {rel: uid for rel, uid in recorded.items() if uid not in unfinished}
 
 
 def record_export_signatures(
@@ -247,11 +310,16 @@ def record_export_signatures(
     *,
     pre_manifest: dict[str, FileStatStamp],
     pre_signatures: dict[str, tuple[float, str]],
+    rel_to_uuid: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Bind Photos signatures to files created or updated during this export generation."""
+    """Bind Photos signatures to files created or updated during this export generation.
+
+    `rel_to_uuid` limits which files may be bound; by default every file in `export.db` may be.
+    """
     post_manifest = capture_spool_manifest(spool_dir)
     existing = load_export_signatures(state_dir)
-    rel_to_uuid = _load_export_db_relpath_map(state_dir / "export.db", spool_dir)
+    if rel_to_uuid is None:
+        rel_to_uuid = _load_export_db_relpath_map(state_dir / "export.db", spool_dir)
     updated: dict[str, dict[str, Any]] = {}
     for relpath, stamp in post_manifest.items():
         if relpath in pre_manifest and pre_manifest[relpath] == stamp:
@@ -290,8 +358,12 @@ def run_spool_export(
     dry_run: bool = False,
     network_probe: Callable[[], bool] = default_network_probe,
     poll_interval: float = 2.0,
+    gate: GateCheck | None = None,
 ) -> SpoolRunResult:
-    """Execute Phase 1 local spool export with disk guard, dynamic skip list, and watchdog."""
+    """Execute Phase 1 local spool export with disk guard, dynamic skip list, and watchdog.
+
+    `gate` is re-checked on the disk guard interval; a pause stops the export (`paused_user`).
+    """
     ok, detail = check_disk_guard(config)
     if not ok:
         return SpoolRunResult(status="paused_disk_guard", detail=detail)
@@ -303,13 +375,14 @@ def run_spool_export(
     deadline = time.monotonic() + config.spool.max_runtime_seconds
     quarantined: list[str] = []
 
-    def _bind_exports() -> None:
+    def _bind_exports(rel_to_uuid: dict[str, str] | None = None) -> None:
         if not dry_run:
             record_export_signatures(
                 config.state_dir,
                 config.spool.dir,
                 pre_manifest=pre_manifest,
                 pre_signatures=pre_sigs,
+                rel_to_uuid=rel_to_uuid,
             )
 
     for attempt in range(1, config.spool.max_attempts + 1):
@@ -321,6 +394,7 @@ def run_spool_export(
             deadline=deadline,
             poll_interval=poll_interval,
             network_probe=network_probe,
+            gate=gate,
         )
         if outcome == "ok":
             _bind_exports()
@@ -331,6 +405,16 @@ def run_spool_export(
                 skipped_count=skip_count,
                 problem_count=problem_count,
                 detail=detail,
+            )
+        if outcome == "paused_user":
+            _bind_exports(_load_finished_relpath_map(config))
+            return SpoolRunResult(
+                status="paused_user",
+                attempts=attempt,
+                quarantined_uuids=tuple(quarantined),
+                skipped_count=skip_count,
+                problem_count=problem_count,
+                detail=info,
             )
         if outcome == "paused_disk_guard":
             return SpoolRunResult(

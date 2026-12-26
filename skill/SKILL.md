@@ -31,3 +31,7 @@ Walk the user through each gate in order without asking them to paste API keys o
 7. **Schedule LaunchAgents & SwiftBar:**
    - Run `cas launchd install` (`LimitLoadToSessionType=Aqua`).
    - Optionally symlink `swiftbar.15m.sh` from the installed package templates into the SwiftBar plugins folder.
+8. **Pause and resume:**
+   - `cas pause` holds `cas sync`, `cas export` and `cas flush` (including scheduled runs) for 4 hours; use `--hours N` or `--indefinite` for another length and `--reason TEXT` to add a note. Held runs report `paused_user` and exit 0.
+   - `cas resume` ends the pause early; a timed pause ends by itself. `cas status` shows an active pause.
+   - `--ignore-pause` on `sync`, `export` or `flush` runs that command once and keeps the pause.
