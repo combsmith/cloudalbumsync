@@ -37,7 +37,9 @@ Walk the user through each gate in order without asking them to paste API keys o
    - Run `cas launchd install` (`LimitLoadToSessionType=Aqua`) if setup did not install them.
    - For a second profile, run `cas --profile archive launchd install` as well. Its agents are separate, and its daily sync runs at a fixed time between 02:30 and 05:59. Check all of them with `cas launchd status --all`.
    - A dry run in the terminal does not prove that scheduled runs have access. Have the user allow the Python binary that setup or `cas doctor` names under Full Disk Access, and allow it to control Photos under Automation.
-   - Optionally symlink `swiftbar.15m.sh` from the installed package templates into the SwiftBar plugins folder, if setup did not link it.
+   - Optionally symlink `swiftbar.15m.sh` from the installed package templates into the SwiftBar plugins folder. Its menu offers `Flush Now`, `Pause 4 Hours` (or `Resume` while a pause is active) and `Open Dashboard` for the default config. Do not grant SwiftBar Full Disk Access: `Flush Now` starts the installed LaunchAgent, which has its own grants.
+   - `cas launchd run-flush` starts the flush LaunchAgent now, or flushes directly if it is not loaded. It follows an active pause and the battery and hotspot settings.
+   - `cas dashboard` writes `dashboard.html` to `state_dir` (mode `0600`) and opens it in the default browser.
 7. **Clear a TCC drift warning after an upgrade:**
    - A Python or Homebrew upgrade can change the binary that holds the grants. `cas status`, `cas doctor` and SwiftBar then show a TCC drift warning, and scheduled runs may fail.
    - Run `cas doctor` to list the binaries, have the user grant Full Disk Access and Automation to each one again, then run `cas launchd install` to record the new binary. The warning stays until that last step.
