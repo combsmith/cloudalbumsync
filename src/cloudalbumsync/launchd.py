@@ -120,6 +120,17 @@ def _resolve_cas_binary() -> str:
         return str(Path(sys.executable).resolve())
 
 
+def cas_command_prefix(cas_binary: str | None = None) -> list[str]:
+    """Return the argv start that runs `cas`, by default from the trusted resolver.
+
+    When no trusted `cas` program exists this is the Python interpreter, which needs `-m`.
+    """
+    binary = cas_binary or _resolve_cas_binary()
+    if binary == str(Path(sys.executable).resolve()):
+        return [binary, "-m", "cloudalbumsync"]
+    return [binary]
+
+
 def build_plist_dict(
     label: str,
     program_args: list[str],
@@ -160,12 +171,7 @@ def render_launchd_plists(
 
     A named profile is started with `--profile`; `config_path` is used only without one.
     """
-    binary = cas_binary or _resolve_cas_binary()
-    args_prefix = (
-        [binary, "-m", "cloudalbumsync"]
-        if binary == str(Path(sys.executable).resolve())
-        else [binary]
-    )
+    args_prefix = cas_command_prefix(cas_binary)
     if profile is not None:
         args_prefix = [*args_prefix, "--profile", profile]
     elif config_path is not None:
@@ -362,6 +368,22 @@ def _load_agent(label: str, plist: Path) -> bool:
     if not _bootout(launchctl, label):
         return False
     return _launchctl_ok(launchctl, "bootstrap", _gui_domain(), str(plist))
+
+
+def start_flush_agent(profile: str | None = None) -> bool:
+    """Ask launchd to start the flush LaunchAgent; False when it is not loaded.
+
+    The agent runs with its own privacy grants, whichever app asked for the flush. `kickstart`
+    returns at once, so True means started, not finished.
+    """
+    if sys.platform != "darwin":
+        return False
+    try:
+        launchctl = resolve_trusted_binary("launchctl")
+    except UnsafePathError:
+        return False
+    _, flush_label = agent_labels(profile)
+    return _launchctl_ok(launchctl, "kickstart", f"{_gui_domain()}/{flush_label}")
 
 
 def _unload_agent(label: str) -> bool:

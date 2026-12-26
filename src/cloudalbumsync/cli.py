@@ -33,9 +33,11 @@ from .exceptions import CloudAlbumSyncError, ConfigError, ImmichApiError, Unsafe
 from .health import (
     LAST_PROBE_CHECK,
     evaluate_health,
+    open_dashboard,
     render_dashboard_html,
     render_swiftbar,
     run_doctor,
+    write_dashboard,
 )
 from .immich import (
     OFFLINE_PAGE_SIZE,
@@ -47,11 +49,13 @@ from .immich import (
     strip_external_root,
 )
 from .launchd import (
+    cas_command_prefix,
     install_and_record_identity,
     installed_agent_profiles,
     launchd_status,
     render_launchd_plists,
     uninstall_all_launchd_agents,
+    start_flush_agent,
     uninstall_launchd_agents,
 )
 from .ledger import ProvenanceLedger
@@ -185,6 +189,8 @@ def _build_parser() -> argparse.ArgumentParser:
     stat_p.add_argument("--sandbox", action="store_true")
     stat_p.add_argument("--probe-remote", action="store_true", help=_PROBE_HELP)
 
+    sub.add_parser("dashboard", help="Write the HTML dashboard to state_dir and open it.")
+
     doc_p = sub.add_parser("doctor", help="Run diagnostic preflight checks.")
     doc_p.add_argument("--redact", action="store_true")
     doc_p.add_argument("--json", action="store_true")
@@ -200,7 +206,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print only the Photos database layout, without personal data, and run no checks.",
     )
 
-    ld = sub.add_parser("launchd", help="Render, install, uninstall, or inspect LaunchAgents.")
+    ld = sub.add_parser(
+        "launchd", help="Render, install, uninstall, or inspect LaunchAgents, or start a flush."
+    )
     ld_sub = ld.add_subparsers(dest="launchd_cmd", required=True)
     for action in ("render", "install", "uninstall", "status"):
         ld_action = ld_sub.add_parser(action)
@@ -211,6 +219,9 @@ def _build_parser() -> argparse.ArgumentParser:
                 dest="all_profiles",
                 help="Act on the default config and every named profile, including deleted ones.",
             )
+    ld_sub.add_parser(
+        "run-flush", help="Start the flush LaunchAgent, or flush directly if it is not loaded."
+    )
 
     return parser
 
@@ -603,7 +614,10 @@ def _handle_status(args: argparse.Namespace) -> None:
             print(f"Note: {problem}", file=sys.stderr)
     report = evaluate_health(cfg, sandbox=args.sandbox, nas_probe=nas_probe)
     if args.swiftbar:
-        sys.stdout.write(render_swiftbar(report))
+        # The actions control the default config, so a menu for another config has none.
+        has_actions = not report.sandbox and args.config is None
+        prefix = cas_command_prefix() if has_actions else None
+        sys.stdout.write(render_swiftbar(report, action_prefix=prefix))
         return
     if args.html is not None:
         html_text = render_dashboard_html(report)
@@ -618,6 +632,12 @@ def _handle_status(args: argparse.Namespace) -> None:
     print(f"Overall: {report.overall.upper()}")
     for layer in report.layers:
         print(f"  [{layer.status.upper()}] {layer.layer}: {layer.summary}")
+
+
+def _handle_dashboard(args: argparse.Namespace) -> None:
+    path = write_dashboard(load_config(args.config))
+    verb = "Opened" if open_dashboard(path) else "Wrote"
+    print(f"{verb} dashboard {path}")
 
 
 def _local_library_uuid(cfg: AppConfig) -> str | None:
@@ -767,6 +787,15 @@ def _handle_launchd(args: argparse.Namespace, profile: str | None) -> None:
         print(f"Installed {path}")
     for message in messages:
         print(message)
+
+
+def _run_flush(args: argparse.Namespace, profile: str | None) -> int:
+    """Start the flush LaunchAgent, or run `cas flush` here when launchd cannot start it."""
+    if start_flush_agent(profile):
+        print("Started the flush LaunchAgent; it continues in the background.")
+        return 0
+    selector = [] if args.config is None else [f"--config={args.config}"]
+    return main([*selector, "flush"])
 
 
 def _handle_problems(args: argparse.Namespace) -> None:
@@ -974,6 +1003,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             _handle_status(args)
             return 0
+        if args.command == "dashboard":
+            _handle_dashboard(args)
+            return 0
         if args.command == "doctor":
             if args.schema_fingerprint:
                 print(render_schema_fingerprint(args.config))
@@ -981,6 +1013,8 @@ def main(argv: list[str] | None = None) -> int:
             _handle_doctor(args)
             return 0
         if args.command == "launchd":
+            if args.launchd_cmd == "run-flush":
+                return _run_flush(args, profile)
             _handle_launchd(args, profile)
             return 0
         if args.command == "problems":
