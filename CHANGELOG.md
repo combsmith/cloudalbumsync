@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `cas doctor --schema-fingerprint`, which prints the layout of the Photos database (`Z*` tables, columns and declared types, Photos model version, `user_version`, macOS version and build, SHA-256 digest) as one JSON document that is safe to post in public. It holds no row values, row counts, SQL defaults, library name or paths, and also works on a schema that `cas sync` refuses (#79).
 - `cas status` (all formats), `cas doctor` and MCP `cas_health_status` now show in the spool layer when battery power or Low Power Mode has held exports, and since when. The layer changes to `warn` once the first held export is 7 days old, and the notice clears when an export finishes or reaches its runtime limit. The times are saved in `export_hold.json` in `state_dir`, mode `0600` (#53).
 - New `immich.full_reconcile_interval_hours` setting (default 24; 0 makes every run a full sweep) and `--full-reconcile` for `cas bridge`, `cas flush` and `cas sync`. The `bridge` JSON reports `sweep` as `full` or `incremental` in `immich_api` mode (#17).
+- Added the optional `network.on_expensive` setting (`flush_only`, `pause` or `full`): on a phone hotspot or in Low Data Mode, exports are held like on battery, with the status `paused_network`, the same `cas status` notice and 7-day warning, and the same `--ignore-pause` override. Detection uses a bundled Swift helper (`NetworkCostHelper.swift`) that the first `cas sync`, `cas export` or `cas flush` compiles; without the Xcode Command Line Tools the setting has no effect, and the new `network_policy` check in `cas doctor` says so (#54).
+- `cas sync`, `export`, `transfer`, `flush`, `bridge` and `launchd install` now stop before doing any work when the selected profile shares a `state_dir`, `spool.dir`, Photos library or NAS path with another profile or the default configuration, including one folder inside the other. The error names both profiles and settings. A profile that cannot be loaded only causes a warning, and `cas doctor` reports the result as `profile_isolation` (#65).
 
 ### Changed
 
@@ -47,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Immich requests now retry on 429 and every 5xx status with increasing delay and honour `Retry-After` (seconds or HTTP date); waiting is capped at 10 seconds per request, and a longer server-requested wait fails with `ImmichApiError` instead of sleeping (#15).
 - Write-back is now off by default for a library that is confirmed not to be the macOS System Photo Library: when `photos.writeback_enabled` is not set, `cas sync` exports and transfers such a library and reports the bridge as `disabled` instead of failing with `SystemLibraryMismatchError`, and `cas status` / `cas doctor` give the reason in the `bridge` summary. An explicit `writeback_enabled: true` is still refused for such a library. `cas init` and `cas setup` no longer write `writeback_enabled: true`; replacing an existing config with `cas setup` drops an explicit `true` and keeps an explicit `false` (#61).
 - On battery or in Low Power Mode, `cas sync` now skips the export and runs only the transfer and bridge, and `cas export` does nothing. This is the new default for existing configs too; set `power.on_battery: full` and `power.respect_low_power_mode: false` to restore the earlier behavior (#52).
+- On a phone hotspot or in Low Data Mode, `cas sync` now skips the export and `cas export` does nothing. This is the new default for existing configs too; set `network.on_expensive: full` to restore the earlier behavior (#54).
+- The Swift helpers are now compiled in a temporary folder and moved into `state_dir/bin` when complete, so an interrupted or parallel compile no longer leaves a broken helper there (#54).
 
 ### Fixed
 
@@ -60,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Treat an empty `.cas-library.json` on the NAS as corrupt: transfers refuse to run instead of overwriting it, and `--probe-remote` reports `marker_corrupt` (#92).
 - `cas setup` with an existing custom `--config` that omits `secrets_file` now stores the API key in `secrets.env` next to that config instead of the default secrets file (#92).
 - Stop exporting and transferring unselected burst frames again on every run: the Photos snapshot now lists every frame of a burst, so a synced frame stays in `skip_uuids.txt` until it changes. Frames synced by earlier versions are exported one more time and then settle (#80).
+- Remember which Photos writes had started when a run is cut short: each `osascript` batch is saved in `bridge_add_intents.json` (mode `0600`) before it runs, and writes with an unknown result are held back until a newer Photos snapshot shows which albums, keywords and favorites were applied. A batch timeout is now a normal bridge error (exit code 1) instead of a traceback, an album added before a later album failed stays removable, and a crashed `AlbumRemoveHelper` no longer turns its own removals into tombstones (#59).
 
 ## [0.1.0] - 2026-12-23
 

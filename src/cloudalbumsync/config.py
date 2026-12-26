@@ -24,16 +24,17 @@ from .canary import detect_system_photo_library
 from .exceptions import ConfigError
 from .models import (
     AppConfig,
-    BatteryPolicy,
+    HoldPolicy,
     ImmichConfig,
     NasConfig,
+    NetworkConfig,
     PhotosConfig,
     PowerConfig,
     SpoolConfig,
 )
 from .profiles import (
     CONFIG_DIR,
-    fold_path,
+    paths_overlap,
     profile_config_path,
     profile_from_config_path,
     profile_keychain_account,
@@ -51,11 +52,12 @@ DEFAULT_KEYCHAIN_ACCOUNT = "immich"
 DEFAULT_PHOTOS_LIBRARY = Path.home() / "Pictures" / "Photos Library.photoslibrary"
 VALID_IMMICH_MODES = frozenset({"immich_api", "jsonl_queue", "disabled"})
 VALID_CONFLICT_POLICIES = frozenset({"fill_empty_only", "immich_wins"})
-VALID_BATTERY_POLICIES = frozenset({"pause", "flush_only", "full"})
+VALID_HOLD_POLICIES = frozenset({"pause", "flush_only", "full"})
 PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
 NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
 MAX_IMMICH_PAGE_SIZE = 1000  # Immich rejects larger search pages
 DEFAULT_FULL_RECONCILE_INTERVAL_HOURS = 24
+_paths_overlap = paths_overlap
 
 
 def _expand_path(raw: Any, label: str) -> Path:
@@ -256,18 +258,25 @@ def _parse_photos(raw: dict[str, Any]) -> PhotosConfig:
     )
 
 
-def _parse_power(raw: dict[str, Any]) -> PowerConfig:
-    on_battery = raw.get("on_battery", "flush_only")
+def _as_hold_policy(val: Any, label: str) -> HoldPolicy:
     # YAML reads a bare `on` or `off` as a boolean, so anything but a listed string is refused.
-    if not isinstance(on_battery, str) or on_battery not in VALID_BATTERY_POLICIES:
-        raise ConfigError(
-            f"power.on_battery must be one of {sorted(VALID_BATTERY_POLICIES)}, got {on_battery!r}"
-        )
+    if not isinstance(val, str) or val not in VALID_HOLD_POLICIES:
+        raise ConfigError(f"{label} must be one of {sorted(VALID_HOLD_POLICIES)}, got {val!r}")
+    return cast(HoldPolicy, val)
+
+
+def _parse_power(raw: dict[str, Any]) -> PowerConfig:
     return PowerConfig(
-        on_battery=cast(BatteryPolicy, on_battery),
+        on_battery=_as_hold_policy(raw.get("on_battery", "flush_only"), "power.on_battery"),
         respect_low_power_mode=_as_bool(
             raw.get("respect_low_power_mode", True), "power.respect_low_power_mode"
         ),
+    )
+
+
+def _parse_network(raw: dict[str, Any]) -> NetworkConfig:
+    return NetworkConfig(
+        on_expensive=_as_hold_policy(raw.get("on_expensive", "flush_only"), "network.on_expensive")
     )
 
 
@@ -315,11 +324,6 @@ def load_config(
         return _build_config(raw, cfg_path, profile)
     except (ValueError, TypeError, OverflowError) as exc:
         raise ConfigError(f"Invalid value in {cfg_path}: {exc}") from exc
-
-
-def _paths_overlap(a: Path, b: Path) -> bool:
-    fa, fb = fold_path(a), fold_path(b)
-    return fa == fb or fa.is_relative_to(fb) or fb.is_relative_to(fa)
 
 
 def _check_spool_library_disjoint(spool_dir: Path, library_path: Path) -> None:
@@ -374,6 +378,7 @@ def _build_config(raw: dict[str, Any], cfg_path: Path, profile: str | None) -> A
         config_path=cfg_path,
         profile=profile,
         power=_parse_power(_as_dict(raw, "power")),
+        network=_parse_network(_as_dict(raw, "network")),
     )
 
 
@@ -436,6 +441,12 @@ photos:
   # ("Immich/Travel/2026-Alps" becomes album "2026-Alps" in folder "Immich" > "Travel").
   # Existing flat albums are reused where they are, never moved.
   nested_album_folders: false
+
+network:
+  # What sync, export and flush do on a connection that macOS marks as metered: a phone hotspot,
+  # or any network with Low Data Mode turned on. Takes the same values as power.on_battery below.
+  # Needs the Xcode Command Line Tools; `cas doctor` shows whether it is active.
+  on_expensive: flush_only
 
 power:
   # What sync, export and flush do while the Mac runs on battery:

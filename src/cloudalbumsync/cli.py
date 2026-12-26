@@ -63,7 +63,7 @@ from .photos_jxa import (
     run_photokit_removals,
     snapshot_watermark,
 )
-from .profiles import profile_config_path, profile_from_config_path
+from .profiles import check_isolation, profile_config_path, profile_from_config_path
 from .reconciler import reconcile_operations
 from .remote_probe import probe_remote
 from .run_gate import (
@@ -140,7 +140,8 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument(
                 "--ignore-pause",
                 action="store_true",
-                help="Run despite `cas pause` or the power policy; the saved pause is kept.",
+                help="Run despite `cas pause` or the power and network policies; "
+                "the saved pause is kept.",
             )
         if name in _BRIDGE_COMMANDS:
             p.add_argument(
@@ -670,6 +671,23 @@ def _refuse_for_profile(command: str, profile: str | None) -> None:
     )
 
 
+def _require_isolated_profile(cfg: AppConfig) -> None:
+    """Stop when another profile shares a folder, Photos library or NAS path with this one."""
+    report = check_isolation(cfg, load_config)
+    for label in report.unchecked:
+        print(
+            f"WARN: {label} could not be loaded, so it was not checked for shared folders, "
+            "Photos libraries or NAS paths.",
+            file=sys.stderr,
+        )
+    if report.conflicts:
+        found = "; ".join(conflict.message for conflict in report.conflicts)
+        raise ConfigError(
+            f"Profiles overlap: {found}. Nothing was started. "
+            "Give each profile its own folders, Photos library and NAS path."
+        )
+
+
 def _handle_launchd(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     if args.launchd_cmd == "render":
@@ -679,6 +697,7 @@ def _handle_launchd(args: argparse.Namespace) -> None:
             print(data.decode("utf-8"))
         return
     if args.launchd_cmd == "install":
+        _require_isolated_profile(cfg)
         written, messages = install_and_record_identity(cfg.state_dir, config_path=cfg.config_path)
         for path in written:
             print(f"Installed {path}")
@@ -725,10 +744,17 @@ class _GateCheck:
     def __init__(self, cfg: AppConfig) -> None:
         self._cfg = cfg
         self.last = RunGate(mode="full")
+        self._first = True
 
     def __call__(self) -> RunGate:
+        # Only the check at the start may compile: later ones run while an export is watched.
+        compile_helper, self._first = self._first, False
         self.last = evaluate_run_gate(
-            self._cfg.state_dir, now_ts=time.time(), power=self._cfg.power
+            self._cfg.state_dir,
+            now_ts=time.time(),
+            power=self._cfg.power,
+            network=self._cfg.network,
+            compile_helper=compile_helper,
         )
         return self.last
 
@@ -795,6 +821,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         cfg = load_config(args.config)
+        _require_isolated_profile(cfg)
         check_gate = _GateCheck(cfg) if _gate_applies(args) else None
         held = check_gate() if check_gate is not None else RunGate(mode="full")
         if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):

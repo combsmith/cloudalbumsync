@@ -185,11 +185,13 @@ jobs:
         run: |
           python -m build --no-isolation --wheel
           python -m pip install --no-deps dist/*.whl
-          python -c 'from importlib.resources import files; t = files("cloudalbumsync.templates"); assert all((t / name).is_file() for name in ("AlbumRemoveHelper.swift", "dashboard.html", "swiftbar.15m.sh"))'
+          python -c 'from importlib.resources import files; t = files("cloudalbumsync.templates"); assert all((t / name).is_file() for name in ("AlbumRemoveHelper.swift", "NetworkCostHelper.swift", "dashboard.html", "swiftbar.15m.sh"))'
 
       - name: Compile Swift helper and check shell template
         run: |
           swiftc -warnings-as-errors src/cloudalbumsync/templates/AlbumRemoveHelper.swift -o /tmp/cas-album-remove
+          swiftc -warnings-as-errors src/cloudalbumsync/templates/NetworkCostHelper.swift -o /tmp/cas-network-cost
+          python -c 'import subprocess; from cloudalbumsync.network_cost import parse_network_state; out = subprocess.run(["/tmp/cas-network-cost"], stdout=subprocess.PIPE, text=True, timeout=5, check=True).stdout; assert parse_network_state(out) is not None, out'
           bash -n src/cloudalbumsync/templates/swiftbar.15m.sh
 
       - name: Run macOS unit test suite

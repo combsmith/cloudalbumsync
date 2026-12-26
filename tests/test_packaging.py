@@ -76,6 +76,7 @@ def test_built_wheel_includes_templates_and_py_typed(tmp_path: Path) -> None:
     for expected in (
         "cloudalbumsync/py.typed",
         "cloudalbumsync/templates/AlbumRemoveHelper.swift",
+        "cloudalbumsync/templates/NetworkCostHelper.swift",
         "cloudalbumsync/templates/dashboard.html",
         "cloudalbumsync/templates/swiftbar.15m.sh",
     ):

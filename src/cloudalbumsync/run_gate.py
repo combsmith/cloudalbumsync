@@ -1,6 +1,7 @@
 """Gate deciding how much of a run may proceed, and the record of the exports it held.
 
-Evaluating the gate writes nothing. Only `cas sync` and `cas export` save or clear the record
+Evaluating the gate writes nothing, except that the first check of a run may compile the network
+helper into its cache. Only `cas sync` and `cas export` save or clear the record
 (`export_hold.json`); status, doctor and MCP just read it.
 """
 
@@ -15,13 +16,14 @@ from typing import Literal
 
 from ._safe_io import PinnedDir
 from .exceptions import PauseStateError, UnsafePathError
-from .models import PowerConfig
+from .models import NetworkConfig, PowerConfig
+from .network_cost import read_network_state
 from .pause import INDEFINITE_PAUSE_WARN_SECONDS, _format_utc, _parse_utc, load_pause
 from .power import read_power_state
 
 # `flush_only` drains the spool and runs the bridge, but downloads nothing.
 GateMode = Literal["full", "flush_only", "pause"]
-HELD_STATUSES = frozenset({"paused_user", "paused_power"})
+HELD_STATUSES = frozenset({"paused_user", "paused_power", "paused_network"})
 # Holds the user did not ask for, so they are recorded and shown by `cas status`.
 AUTOMATIC_HOLD_STATUSES = HELD_STATUSES - {"paused_user"}
 
@@ -40,11 +42,17 @@ class RunGate:
 
 
 def evaluate_run_gate(
-    state_dir: Path, *, now_ts: float, power: PowerConfig | None = None
+    state_dir: Path,
+    *,
+    now_ts: float,
+    power: PowerConfig | None = None,
+    network: NetworkConfig | None = None,
+    compile_helper: bool = False,
 ) -> RunGate:
     """Return the gate at `now_ts`; an expired or invalid pause does not hold runs.
 
-    A user pause is reported ahead of a power hold. Without `power`, only the pause counts.
+    A user pause is reported ahead of the automatic holds, of which the strictest wins. A policy
+    that is not passed holds nothing. `compile_helper` lets the network rule compile its helper.
     """
     try:
         pause = load_pause(state_dir, now_ts=now_ts)
@@ -53,24 +61,50 @@ def evaluate_run_gate(
     if pause is not None:
         end = pause.to_dict()["paused_until"]
         return RunGate(mode="pause", status="paused_user", detail=f"paused_until={end}")
-    return RunGate(mode="full") if power is None else _evaluate_power(power)
+    holds = [] if power is None else _power_holds(power)
+    if network is not None and not any(hold.mode == "pause" for hold in holds):
+        holds += _network_holds(network, state_dir, compile_helper=compile_helper)
+    return _strictest(holds)
 
 
-def _evaluate_power(policy: PowerConfig) -> RunGate:
-    """Apply the strictest matching power rule; an `unknown` reading matches no rule."""
-    if policy.on_battery == "full" and not policy.respect_low_power_mode:
-        return RunGate(mode="full")
-    state = read_power_state()
-    holds: list[tuple[GateMode, str]] = []
-    if state.source == "battery" and policy.on_battery != "full":
-        holds.append((policy.on_battery, "power_source=battery"))
-    if state.low_power_mode == "on" and policy.respect_low_power_mode:
-        holds.append(("flush_only", "low_power_mode=on"))
+def _strictest(holds: list[RunGate]) -> RunGate:
+    """Combine the matching rules; of equally strict ones, the first gives the status."""
     if not holds:
         return RunGate(mode="full")
-    mode: GateMode = "pause" if any(rule == "pause" for rule, _ in holds) else "flush_only"
-    reasons = ", ".join(reason for rule, reason in holds if rule == mode)
-    return RunGate(mode=mode, status="paused_power", detail=reasons)
+    mode: GateMode = "pause" if any(hold.mode == "pause" for hold in holds) else "flush_only"
+    deciding = [hold for hold in holds if hold.mode == mode]
+    detail = ", ".join(hold.detail for hold in deciding)
+    return RunGate(mode=mode, status=deciding[0].status, detail=detail)
+
+
+def _power_holds(policy: PowerConfig) -> list[RunGate]:
+    """Return the matching power rules; an `unknown` reading matches none."""
+    if policy.on_battery == "full" and not policy.respect_low_power_mode:
+        return []
+    state = read_power_state()
+    holds: list[RunGate] = []
+    if state.source == "battery" and policy.on_battery != "full":
+        holds.append(RunGate(policy.on_battery, "paused_power", "power_source=battery"))
+    if state.low_power_mode == "on" and policy.respect_low_power_mode:
+        holds.append(RunGate("flush_only", "paused_power", "low_power_mode=on"))
+    return holds
+
+
+def _network_holds(
+    policy: NetworkConfig, state_dir: Path, *, compile_helper: bool
+) -> list[RunGate]:
+    """Return the matching network rules; a connection that cannot be read matches none."""
+    if policy.on_expensive == "full":
+        return []
+    state = read_network_state(state_dir, compile_helper=compile_helper)
+    if state is None:
+        return []
+    holds: list[RunGate] = []
+    if state.expensive:
+        holds.append(RunGate(policy.on_expensive, "paused_network", "network=expensive"))
+    if state.constrained:
+        holds.append(RunGate(policy.on_expensive, "paused_network", "network=constrained"))
+    return holds
 
 
 @dataclass(frozen=True)

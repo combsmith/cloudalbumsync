@@ -6,6 +6,8 @@ import json
 import stat
 import time
 from collections import deque
+from collections.abc import Collection
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,7 @@ REMOVED_STATE_FILE = "removed_state.json"
 TOMBSTONES_FILE = "tombstones.json"
 CONFIRMED_SNAPSHOT_FILE = "confirmed_snapshot.json"
 BRIDGE_REMOVALS_FILE = "bridge_removals.json"
+ADD_INTENTS_FILE = "bridge_add_intents.json"
 NESTED_ALBUMS_FILE = "nested_albums.json"
 MAX_PENDING_MISSED_CYCLES = 2
 
@@ -233,6 +236,27 @@ class ProvenanceLedger:
             }
         return out
 
+    def record_add_intents(self, intents: list[LedgerEntry]) -> None:
+        """Remember JXA writes about to start; an intent is never provenance by itself."""
+        live = self.load_add_intents()
+        live.update({(intent.uuid.upper(), intent.op_hash): intent for intent in intents})
+        self._save_add_intents(live)
+
+    def clear_add_intents(self, keys: Collection[tuple[str, str]]) -> None:
+        """Clear the `(uuid, op_hash)` intents whose outcome is known."""
+        live = self.load_add_intents()
+        kept = {key: intent for key, intent in live.items() if key not in keys}
+        if len(kept) != len(live):
+            self._save_add_intents(kept)
+
+    def load_add_intents(self) -> dict[tuple[str, str], LedgerEntry]:
+        raw = self.load_json_state(ADD_INTENTS_FILE, [])
+        intents = [_parse_ledger_entry(item) for item in raw if isinstance(item, dict)]
+        return {(intent.uuid, intent.op_hash): intent for intent in intents}
+
+    def _save_add_intents(self, live: dict[tuple[str, str], LedgerEntry]) -> None:
+        self.save_json_state(ADD_INTENTS_FILE, [live[key].to_dict() for key in sorted(live)])
+
     def load_tombstones(self) -> set[tuple[str, str, str]]:
         raw = self.load_json_state(TOMBSTONES_FILE, [])
         return {(str(item["uuid"]).upper(), str(item["field"]), str(item["value"])) for item in raw}
@@ -337,6 +361,10 @@ class ProvenanceLedger:
         quarantined_ops: set[str] = set()
         new_events: list[LedgerEntry] = []
         latest_by_op = _latest_entries_by_op(self.read_entries())
+        resolved_intents, visible_intents = _resolve_add_intents(
+            self.load_add_intents(), latest_by_op, current_snapshot, watermark=watermark, now=now
+        )
+        new_events.extend(visible_intents)
 
         for entry in latest_by_op.values():
             if entry.status == "quarantined_unwritable":
@@ -386,6 +414,7 @@ class ProvenanceLedger:
 
         if new_events:
             self.append_entries(new_events)
+        self.clear_add_intents(resolved_intents)
         self.save_tombstones(tombstones, now_ts=now)
         self.save_confirmed_snapshot(current_snapshot)
         self._save_bridge_removals(bridge_removed)
@@ -412,6 +441,50 @@ def _latest_entries_by_op(entries: list[LedgerEntry]) -> dict[tuple[str, str], L
     for entry in entries:
         latest[(entry.uuid, entry.op_hash)] = entry
     return latest
+
+
+def _resolve_add_intents(
+    intents: dict[tuple[str, str], LedgerEntry],
+    latest_by_op: dict[tuple[str, str], LedgerEntry],
+    snapshot: dict[str, PhotoSnapshotItem],
+    *,
+    watermark: float,
+    now: float,
+) -> tuple[set[tuple[str, str]], list[LedgerEntry]]:
+    """Return the intents that are settled, and ledger rows for what they left in Photos."""
+    resolved: set[tuple[str, str]] = set()
+    events: list[LedgerEntry] = []
+    for key, intent in intents.items():
+        latest = latest_by_op.get(key)
+        if latest is not None and latest.status == "pending_sqlite_visibility":
+            # Killed after the success was recorded: the ledger row already tracks this write.
+            resolved.add(key)
+        elif watermark > intent.watermark:
+            resolved.add(key)
+            visible = _visible_part(intent, snapshot.get(intent.uuid))
+            if visible is not None:
+                events.append(replace(visible, timestamp=now, watermark=watermark))
+    return resolved, events
+
+
+def _visible_part(intent: LedgerEntry, item: PhotoSnapshotItem | None) -> LedgerEntry | None:
+    """Return a confirmed row for the parts of `intent` seen in Photos, or None for nothing."""
+    if item is None:
+        return None
+    present = _normalized_albums(item.albums)
+    albums = tuple(a for a in intent.albums_added if normalize_album_name(a) in present)
+    keywords = tuple(k for k in intent.keywords_added if k in item.keywords)
+    favorite = intent.favorite if intent.favorite == item.favorite else None
+    if not albums and not keywords and favorite is None:
+        return None
+    return replace(
+        intent,
+        status="confirmed_in_sqlite",
+        albums_added=albums,
+        album_ids={a: intent.album_ids[a] for a in albums if a in intent.album_ids},
+        keywords_added=keywords,
+        favorite=favorite,
+    )
 
 
 def _normalized_albums(albums: tuple[str, ...]) -> frozenset[str]:

@@ -319,10 +319,12 @@ def test_photokit_removal_error_paths_clear_intents(tmp_path: Path) -> None:
     helper = root / "fake-helper"
     helper.write_text("", encoding="utf-8")
 
-    for proc in (
-        subprocess.CompletedProcess(args=[], returncode=2, stdout="", stderr="bad"),
-        subprocess.CompletedProcess(args=[], returncode=0, stdout="{bad", stderr=""),
-        subprocess.CompletedProcess(args=[], returncode=0, stdout="[]", stderr=""),
+    pair = (U1, "Immich/Trips")
+    for proc, kept in (
+        (subprocess.CompletedProcess(args=[], returncode=2, stdout="", stderr="bad"), set()),
+        # Exit 0 with unreadable output: a removal may have been committed.
+        (subprocess.CompletedProcess(args=[], returncode=0, stdout="{bad", stderr=""), {pair}),
+        (subprocess.CompletedProcess(args=[], returncode=0, stdout="[]", stderr=""), {pair}),
     ):
         with pytest.raises(MetadataBridgeError):
             run_photokit_removals(
@@ -332,7 +334,7 @@ def test_photokit_removal_error_paths_clear_intents(tmp_path: Path) -> None:
                 runner=lambda *_, p=proc, **__: p,
                 helper_path=helper,
             )
-        assert ledger._load_bridge_removals() == {}
+        assert set(ledger._load_bridge_removals()) == kept
 
     legacy_ok = subprocess.CompletedProcess(
         args=[], returncode=0, stdout='{"removed_count": 1}', stderr=""

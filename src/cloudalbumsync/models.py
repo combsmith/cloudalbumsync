@@ -8,7 +8,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
-BatteryPolicy = Literal["pause", "flush_only", "full"]
+# What a run may still do while a power or network rule applies.
+HoldPolicy = Literal["pause", "flush_only", "full"]
 
 
 @dataclass(frozen=True)
@@ -79,8 +80,15 @@ class PhotosConfig:
 class PowerConfig:
     """How much of a run may proceed on battery power and in Low Power Mode."""
 
-    on_battery: BatteryPolicy = "flush_only"
+    on_battery: HoldPolicy = "flush_only"
     respect_low_power_mode: bool = True
+
+
+@dataclass(frozen=True)
+class NetworkConfig:
+    """How much of a run may proceed on a phone hotspot or in Low Data Mode."""
+
+    on_expensive: HoldPolicy = "flush_only"
 
 
 @dataclass(frozen=True)
@@ -97,6 +105,7 @@ class AppConfig:
     # Named profile the config file belongs to; None for the default configuration.
     profile: str | None = None
     power: PowerConfig = PowerConfig()
+    network: NetworkConfig = NetworkConfig()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to plain JSON-safe primitives."""
