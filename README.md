@@ -161,6 +161,26 @@ While a pause is active, `cas sync`, `cas export` and `cas flush` do nothing: th
 
 A pause that starts during an export stops it at the next check, within about 30 seconds. Assets that finished exporting are kept and are not downloaded again; an asset still in progress is exported again later. A pause does not interrupt a transfer or metadata bridge phase that is already running, and if the export finishes before the check, `cas sync` continues with those phases.
 
+### Battery and Low Power Mode
+
+By default, exports wait while the Mac runs on battery or in Low Power Mode, and photos that are already exported still go to the NAS. Change this in `config.yaml`:
+
+```yaml
+power:
+  on_battery: flush_only
+  respect_low_power_mode: true
+```
+
+| `on_battery` | `cas sync` on battery | `cas export` on battery | `cas flush` on battery |
+| --- | --- | --- | --- |
+| `flush_only` (default) | Skips the export, runs the transfer and bridge | Does nothing | Runs as normal |
+| `pause` | Does nothing | Does nothing | Does nothing |
+| `full` | Runs as normal | Runs as normal | Runs as normal |
+
+With `respect_low_power_mode: true`, Low Power Mode applies at least `flush_only`, on AC power too. If several rules apply, the strictest wins, and an active `cas pause` is reported first. A power source or Low Power Mode that cannot be read holds nothing.
+
+A held phase prints the status `paused_power`, and the command exits 0 with no notification. If you unplug the Mac or turn on Low Power Mode during an export, the export stops within about 30 seconds and finished assets are kept; `cas sync` then continues with the transfer under `flush_only` or stops under `pause`. `--ignore-pause` overrides these settings too. `cas transfer`, `cas bridge` and every `--dry-run` are never held.
+
 ## Read-Only MCP Server
 
 Start the `stdio`-only MCP server (no HTTP listener exposed):

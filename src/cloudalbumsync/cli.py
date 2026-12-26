@@ -65,7 +65,7 @@ from .photos_jxa import (
 from .profiles import profile_config_path, profile_from_config_path
 from .reconciler import reconcile_operations
 from .remote_probe import probe_remote
-from .run_gate import RunGate, evaluate_run_gate
+from .run_gate import HELD_STATUSES, RunGate, evaluate_run_gate
 from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .setup_wizard import run_setup
 from .spool import run_spool_export
@@ -127,7 +127,7 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument(
                 "--ignore-pause",
                 action="store_true",
-                help="Run even while `cas pause` is active; the saved pause is kept.",
+                help="Run despite `cas pause` or the power policy; the saved pause is kept.",
             )
 
     pause_p = sub.add_parser("pause", help="Save a pause (4 hours unless told otherwise).")
@@ -583,7 +583,21 @@ def _handle_resume(args: argparse.Namespace) -> None:
     print("Resumed: no pause is active.")
 
 
-def _pause_applies(args: argparse.Namespace) -> bool:
+class _GateCheck:
+    """Evaluates the run gate and keeps the last answer, which also decides what follows a stop."""
+
+    def __init__(self, cfg: AppConfig) -> None:
+        self._cfg = cfg
+        self.last = RunGate(mode="full")
+
+    def __call__(self) -> RunGate:
+        self.last = evaluate_run_gate(
+            self._cfg.state_dir, now_ts=time.time(), power=self._cfg.power
+        )
+        return self.last
+
+
+def _gate_applies(args: argparse.Namespace) -> bool:
     return args.command in _PAUSABLE_COMMANDS and not (args.dry_run or args.ignore_pause)
 
 
@@ -630,17 +644,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         cfg = load_config(args.config)
-
-        def check_gate() -> RunGate:
-            return evaluate_run_gate(cfg.state_dir, now_ts=time.time())
-
-        pause_applies = _pause_applies(args)
-        if pause_applies and (held := check_gate()).mode == "pause":
+        check_gate = _GateCheck(cfg) if _gate_applies(args) else None
+        held = check_gate() if check_gate is not None else RunGate(mode="full")
+        if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
             _print_held_run(args.command, held)
             return 0
         store = SyncStateStore(cfg.state_dir)
         with RunLock(cfg.state_dir, command=args.command) as lock:
-            if args.command in ("sync", "export"):
+            if args.command == "sync" and held.mode == "flush_only":
+                _print_held_run(args.command, held)  # then continue exactly like `cas flush`
+            if args.command in ("sync", "export") and held.mode == "full":
                 check_osxphotos_cli()
                 meta = verify_photos_library_schema(cfg.photos.library_path)
                 if not args.dry_run:
@@ -649,13 +662,14 @@ def main(argv: list[str] | None = None) -> int:
                     cfg,
                     store,
                     dry_run=args.dry_run,
-                    gate=check_gate if pause_applies else None,
+                    gate=check_gate,
                 )
                 print(json.dumps({"spool": spool_res.to_dict()}, indent=2, sort_keys=True))
                 lock.heartbeat()
-                if spool_res.status == "paused_user":
-                    return 0  # the user asked for this: no transfer and no notification
-                if not args.dry_run and spool_res.quarantined_uuids:
+                export_held = spool_res.status in HELD_STATUSES
+                if export_held and (check_gate is None or check_gate.last.mode != "flush_only"):
+                    return 0  # nothing more may run, and a hold never notifies
+                if not (args.dry_run or export_held) and spool_res.quarantined_uuids:
                     send_notification(
                         "CloudAlbumSync",
                         f"Quarantined {len(spool_res.quarantined_uuids)} stalling asset(s).",

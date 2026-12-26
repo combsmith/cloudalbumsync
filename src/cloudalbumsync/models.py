@@ -6,7 +6,9 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
+
+BatteryPolicy = Literal["pause", "flush_only", "full"]
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,14 @@ class PhotosConfig:
 
 
 @dataclass(frozen=True)
+class PowerConfig:
+    """How much of a run may proceed on battery power and in Low Power Mode."""
+
+    on_battery: BatteryPolicy = "flush_only"
+    respect_low_power_mode: bool = True
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """Validated top-level application configuration."""
 
@@ -85,6 +95,7 @@ class AppConfig:
     config_path: Path | None = None
     # Named profile the config file belongs to; None for the default configuration.
     profile: str | None = None
+    power: PowerConfig = PowerConfig()
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to plain JSON-safe primitives."""
