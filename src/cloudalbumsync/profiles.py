@@ -1,4 +1,4 @@
-"""Named profiles: validated names, per-profile default paths, and profile listing.
+"""Named profiles: validated names, per-profile default paths, listing, and isolation check.
 
 A profile is one config file `profiles/<name>.yaml`. The name always comes from the path of the
 config file, so `--profile <name>` and `--config .../profiles/<name>.yaml` behave the same.
@@ -9,11 +9,13 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from ._safe_io import PinnedDir
-from .exceptions import ConfigError
+from ._safe_io import PinnedDir, validate_remote_posix_path
+from .exceptions import CloudAlbumSyncError, ConfigError
+from .models import AppConfig, NasConfig
 
 CONFIG_DIR = Path.home() / ".config" / "cloudalbumsync"
 PROFILES_DIR = CONFIG_DIR / "profiles"
@@ -73,6 +75,12 @@ def fold_path(path: Path) -> Path:
     return Path(unicodedata.normalize("NFC", str(path)).casefold())
 
 
+def paths_overlap(a: Path, b: Path) -> bool:
+    """True if one path equals, contains or is inside the other, ignoring case and Unicode form."""
+    fa, fb = fold_path(a), fold_path(b)
+    return fa == fb or fa.is_relative_to(fb) or fb.is_relative_to(fa)
+
+
 def _is_profiles_dir(directory: Path) -> bool:
     try:
         if fold_path(directory.resolve()) == fold_path(PROFILES_DIR.resolve()):
@@ -118,3 +126,116 @@ def list_profiles() -> tuple[ProfileEntry, ...]:
         return (default,)
     names = sorted(f.stem for f in files if f.suffix == PROFILE_SUFFIX and _is_valid_name(f.stem))
     return (default, *(ProfileEntry(name, profile_config_path(name)) for name in names))
+
+
+# --------------------------------------------------------------------------- isolation check
+
+
+@dataclass(frozen=True)
+class ProfileConflict:
+    """One setting of the selected profile that overlaps a setting of another profile."""
+
+    profile: str | None
+    other: str | None
+    setting: str
+    other_setting: str
+
+    @property
+    def message(self) -> str:
+        """Name both profiles and settings, but no paths, so diagnostics can be shared."""
+        return (
+            f"{self.setting} of {_profile_label(self.profile)} overlaps "
+            f"{self.other_setting} of {_profile_label(self.other)}"
+        )
+
+
+@dataclass(frozen=True)
+class IsolationReport:
+    """Result of comparing one configuration with all others on this Mac.
+
+    `applies` is False when there was nothing to compare. `unchecked` describes the
+    configurations that could not be loaded.
+    """
+
+    applies: bool
+    conflicts: tuple[ProfileConflict, ...] = ()
+    unchecked: tuple[str, ...] = ()
+
+
+def _profile_label(name: str | None) -> str:
+    return "the default configuration" if name is None else f"profile {name!r}"
+
+
+def _is_listed_config(config: AppConfig) -> bool:
+    """True for named profiles and the default config, however its path was spelled."""
+    if config.profile is not None:
+        return True
+    if config.config_path is None:
+        return False
+    try:
+        return os.path.samefile(config.config_path, CONFIG_DIR / "config.yaml")
+    except OSError:
+        return False
+
+
+def _local_paths(config: AppConfig) -> dict[str, Path]:
+    """Paths no two profiles may share; `load_config` has already resolved their symlinks."""
+    return {
+        "state_dir": config.state_dir,
+        "spool.dir": config.spool.dir,
+        "photos.library_path": config.photos.library_path,
+    }
+
+
+def _nas_address(nas: NasConfig) -> tuple[str, int]:
+    return nas.host.strip("[]").casefold(), nas.port
+
+
+def _nas_path(nas: NasConfig) -> Path:
+    # PurePosixPath keeps a leading `//`, which names the same folder as `/` on the NAS.
+    normalized = PurePosixPath(validate_remote_posix_path(nas.remote_path))
+    return Path("/", *normalized.parts[1:])
+
+
+def _find_conflicts(config: AppConfig, other: AppConfig) -> list[ProfileConflict]:
+    pairs = [
+        (setting, other_setting)
+        for setting, path in _local_paths(config).items()
+        for other_setting, other_path in _local_paths(other).items()
+        if paths_overlap(path, other_path)
+    ]
+    if _nas_address(config.nas) == _nas_address(other.nas) and paths_overlap(
+        _nas_path(config.nas), _nas_path(other.nas)
+    ):
+        pairs.append(("nas.remote_path", "nas.remote_path"))
+    return [ProfileConflict(config.profile, other.profile, *pair) for pair in pairs]
+
+
+def check_isolation(config: AppConfig, load: Callable[[Path], AppConfig]) -> IsolationReport:
+    """Compare `config` with every other configuration on this Mac, without network access.
+
+    `load` is `config.load_config`, passed in because that module imports this one. This cannot
+    see other Macs or two names for one NAS; the library marker check in `transfer` covers those.
+    """
+    if not _is_listed_config(config):
+        return IsolationReport(applies=False)
+    try:
+        entries = list_profiles()
+    except (CloudAlbumSyncError, OSError, RuntimeError):
+        return IsolationReport(applies=True, unchecked=("the profiles folder",))
+    others = [
+        entry
+        for entry in entries
+        if entry.name != config.profile
+        and (entry.name is not None or os.path.lexists(entry.config_path))
+    ]
+    conflicts: list[ProfileConflict] = []
+    unchecked: list[str] = []
+    for entry in others:
+        try:
+            other = load(entry.config_path)
+        except (CloudAlbumSyncError, OSError, ValueError, RuntimeError):
+            unchecked.append(_profile_label(entry.name))
+            continue
+        conflicts.extend(_find_conflicts(config, other))
+    return IsolationReport(bool(others), tuple(conflicts), tuple(unchecked))

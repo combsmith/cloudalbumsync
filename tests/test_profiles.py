@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -18,11 +20,19 @@ from cloudalbumsync.config import (
     validate_settings,
 )
 from cloudalbumsync.credentials import ENV_API_KEY, resolve_immich_api_key
-from cloudalbumsync.exceptions import CloudAlbumSyncError, ConfigError, CredentialError
+from cloudalbumsync.exceptions import (
+    CanaryFailedError,
+    CloudAlbumSyncError,
+    ConfigError,
+    CredentialError,
+)
+from cloudalbumsync.health import run_doctor
 from cloudalbumsync.lock import RunLock
 from cloudalbumsync.models import AppConfig
 from cloudalbumsync.profiles import (
+    IsolationReport,
     ProfileEntry,
+    check_isolation,
     list_profiles,
     profile_config_path,
     profile_from_config_path,
@@ -432,3 +442,277 @@ def test_symlinked_profiles_dir_and_symlink_loop_are_handled_safely(home: Path) 
     loop = home / "loop"
     loop.symlink_to(loop)
     assert profile_from_config_path(loop / "archive.yaml") is None
+
+
+# --------------------------------------------------------------------------- isolation (#65)
+
+LOCAL_SETTINGS = ("state_dir", "spool.dir", "photos.library_path")
+WRITING_COMMANDS = [
+    ["sync"],
+    ["sync", "--dry-run"],
+    ["export"],
+    ["transfer"],
+    ["flush"],
+    ["bridge"],
+    ["launchd", "install"],
+]
+
+
+def _isolated(name: str | None, home: Path, **changes: Any) -> Path:
+    """Write a config that shares nothing with the others, apart from `changes`."""
+    label = name or "main"
+    raw = yaml.safe_load(render_profile_config("archive"))
+    values: dict[str, Any] = {
+        "state_dir": str(home / label / "state"),
+        "spool.dir": str(home / label / "spool"),
+        "photos.library_path": str(home / label / "lib.photoslibrary"),
+        "nas.host": "nas.example.invalid",
+        "nas.remote_path": f"/volume1/{label}",
+        **changes,
+    }
+    for key, value in values.items():
+        section, _, field = key.rpartition(".")
+        (raw[section] if section else raw)[field] = value
+    path = config.DEFAULT_CONFIG_PATH if name is None else profile_config_path(name)
+    return _write(path, yaml.safe_dump(raw))
+
+
+def _check(profile: str | None = "archive") -> IsolationReport:
+    return check_isolation(load_config(profile=profile), load_config)
+
+
+def _pairs(report: IsolationReport) -> list[tuple[str, str]]:
+    return [(c.setting, c.other_setting) for c in report.conflicts]
+
+
+def test_disjoint_profiles_have_no_conflicts(home: Path) -> None:
+    _isolated(None, home)
+    _isolated("archive", home)
+    _isolated("archive-2", home)
+    for name in (None, "archive", "archive-2"):
+        assert _check(name) == IsolationReport(applies=True)
+
+
+@pytest.mark.parametrize("other_setting", LOCAL_SETTINGS)
+@pytest.mark.parametrize("setting", LOCAL_SETTINGS)
+@pytest.mark.parametrize(
+    ("mine", "theirs"),
+    [
+        ("shared", "shared"),
+        ("shared/inner", "shared"),
+        ("shared", "shared/inner"),
+        ("shared/", "shared"),
+        ("SHARED/Inner", "shared"),
+        ("caf\u00e9", "cafe\u0301"),
+    ],
+    ids=["equal", "inside", "contains", "trailing-slash", "letter-case", "unicode-form"],
+)
+def test_every_pair_of_local_settings_is_compared(
+    setting: str, other_setting: str, mine: str, theirs: str, home: Path
+) -> None:
+    _isolated("archive", home, **{setting: f"{home}/{mine}"})
+    _isolated("archive-2", home, **{other_setting: f"{home}/{theirs}"})
+    report = _check()
+    assert _pairs(report) == [(setting, other_setting)]
+    message = report.conflicts[0].message
+    for part in ("'archive'", "'archive-2'", setting, other_setting):
+        assert part in message
+    assert str(home) not in message
+
+
+def test_similar_folder_names_do_not_overlap(home: Path) -> None:
+    _isolated("archive", home, **{"state_dir": str(home / "shared"), "nas.remote_path": "/v/a"})
+    _isolated("archive-2", home, **{"state_dir": str(home / "shared2"), "nas.remote_path": "/v/ab"})
+    assert _check().conflicts == ()
+
+
+def test_symlinked_folder_overlaps_its_target(home: Path) -> None:
+    (home / "real").mkdir()
+    (home / "link").symlink_to(home / "real", target_is_directory=True)
+    _isolated("archive", home, **{"spool.dir": str(home / "link" / "spool")})
+    _isolated("archive-2", home, **{"state_dir": str(home / "real")})
+    assert _pairs(_check()) == [("spool.dir", "state_dir")]
+
+
+def test_default_config_counts_as_a_profile(home: Path) -> None:
+    shared = {"photos.library_path": str(home / "lib")}
+    path = _isolated(None, home, **shared)
+    _isolated("archive", home, **shared)
+    pair = [("photos.library_path", "photos.library_path")]
+    assert _pairs(_check()) == pair
+    assert _pairs(_check(None)) == pair
+    assert _pairs(check_isolation(load_config(path), load_config)) == pair
+    assert "default configuration" in _check().conflicts[0].message
+
+
+@pytest.mark.parametrize(
+    ("mine", "theirs"),
+    [
+        ("/v/a", "/v/a"),
+        ("/v/a/b", "/v/a"),
+        ("/v/a", "/v/a/b"),
+        ("/v/a/", "/v/a"),
+        ("//v/a", "/v/a"),
+        ("/V/A", "/v/a"),
+    ],
+)
+def test_nas_paths_overlap_on_the_same_host(mine: str, theirs: str, home: Path) -> None:
+    _isolated("archive", home, **{"nas.remote_path": mine, "nas.host": "NAS.example.invalid"})
+    _isolated("archive-2", home, **{"nas.remote_path": theirs, "nas.user": "someone-else"})
+    assert _pairs(_check()) == [("nas.remote_path", "nas.remote_path")]
+
+
+@pytest.mark.parametrize("change", [{"nas.host": "other.example.invalid"}, {"nas.port": 2222}])
+def test_same_nas_path_on_another_host_or_port_is_allowed(
+    change: dict[str, Any], home: Path
+) -> None:
+    _isolated("archive", home, **{"nas.remote_path": "/v/a"})
+    _isolated("archive-2", home, **{"nas.remote_path": "/v/a", **change})
+    assert _check() == IsolationReport(applies=True)
+
+
+def test_all_conflicts_are_listed(home: Path) -> None:
+    shared = {"state_dir": str(home / "s"), "nas.remote_path": "/v/a"}
+    for name in (None, "archive", "archive-2"):
+        _isolated(name, home, **shared)
+    found = [(c.other, c.setting) for c in _check().conflicts]
+    assert found == [
+        (None, "state_dir"),
+        (None, "nas.remote_path"),
+        ("archive-2", "state_dir"),
+        ("archive-2", "nas.remote_path"),
+    ]
+
+
+def test_nothing_is_checked_without_named_profiles_or_outside_the_folder(home: Path) -> None:
+    default = _isolated(None, home)
+    assert _check(None) == IsolationReport(applies=False)
+    _isolated("archive", home, **{"state_dir": str(home / "main" / "state")})
+    outside = _write(home / "elsewhere" / "config.yaml", default.read_text(encoding="utf-8"))
+    assert check_isolation(load_config(outside), load_config) == IsolationReport(applies=False)
+    assert _check(None).conflicts != ()
+
+
+def test_named_profile_without_a_default_config_has_nothing_to_compare(home: Path) -> None:
+    _isolated("archive", home)
+    assert _check() == IsolationReport(applies=False)
+
+
+@pytest.mark.parametrize("problem", ["yaml", "encoding", "mode", "value"])
+def test_unloadable_profile_is_reported_and_the_rest_is_checked(problem: str, home: Path) -> None:
+    _isolated("archive", home, **{"state_dir": str(home / "s")})
+    _isolated("broken", home, **({"nas.port": "x"} if problem == "value" else {}))
+    _isolated("other", home, **{"state_dir": str(home / "s")})
+    broken = profile_config_path("broken")
+    if problem == "yaml":
+        broken.write_text("a: [", encoding="utf-8")
+    elif problem == "encoding":
+        broken.write_bytes(b"\xff\xfe\xff")
+    elif problem == "mode":
+        broken.chmod(0o640)
+    report = _check()
+    assert report.unchecked == ("profile 'broken'",)
+    assert [c.other for c in report.conflicts] == ["other"]
+
+
+def test_unreadable_profiles_folder_is_reported(home: Path) -> None:
+    _isolated(None, home)
+    (home / "elsewhere").mkdir()
+    profiles.PROFILES_DIR.symlink_to(home / "elsewhere", target_is_directory=True)
+    report = _check(None)
+    assert report.conflicts == ()
+    assert report.unchecked == ("the profiles folder",)
+    with patch("cloudalbumsync.profiles.list_profiles", side_effect=RuntimeError("symlink loop")):
+        assert _check(None).unchecked == ("the profiles folder",)
+
+
+@pytest.mark.parametrize("command", WRITING_COMMANDS)
+def test_writing_commands_stop_before_any_work(
+    command: list[str], home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _isolated(None, home, **{"spool.dir": str(home / "shared")})
+    _isolated("archive", home, **{"state_dir": str(home / "shared" / "state")})
+    before = _tree(home)
+    selectors = [[]] if command[0] == "launchd" else [[], *_selectors()]
+    for selector in selectors:
+        with (
+            patch("cloudalbumsync.cli.evaluate_run_gate") as gate,
+            patch("cloudalbumsync.cli.SyncStateStore") as store,
+            patch("cloudalbumsync.cli.RunLock") as lock,
+            patch("cloudalbumsync.cli.install_and_record_identity") as install,
+            patch("cloudalbumsync.cli.send_notification"),
+        ):
+            assert main([*selector, *command]) == 1
+        for mock in (gate, store, lock, install):
+            mock.assert_not_called()
+        err = capsys.readouterr().err
+        for part in ("'archive'", "default configuration", "spool.dir", "state_dir"):
+            assert part in err
+    assert _tree(home) == before
+
+
+def test_read_only_and_repair_commands_work_while_profiles_overlap(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shared = {"state_dir": str(home / "s")}
+    _isolated(None, home, **shared)
+    _isolated("archive", home, **shared)
+    with (
+        patch("cloudalbumsync.cli.launchd_status", return_value={}),
+        patch("cloudalbumsync.cli.uninstall_launchd_agents", return_value=[]),
+        patch("cloudalbumsync.health.check_osxphotos_cli", return_value="0"),
+    ):
+        for command in (
+            ["status"],
+            ["doctor"],
+            ["problems", "list"],
+            ["launchd", "status"],
+            ["launchd", "uninstall"],
+        ):
+            assert main(command) == 0, command
+            assert "overlap" not in capsys.readouterr().err
+
+
+def test_command_runs_with_a_warning_when_another_profile_cannot_be_loaded(
+    home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _isolated("archive", home, **{"photos.writeback_enabled": False})
+    _write(profile_config_path("broken"), "a: [")
+    assert main(["--profile", "archive", "bridge"]) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["bridge"]["status"] == "disabled"
+    assert "WARN" in err
+    assert "'broken'" in err
+
+
+def _isolation_check(profile: str | None = "archive") -> dict[str, Any]:
+    with (
+        patch("cloudalbumsync.health.check_osxphotos_cli", return_value="0"),
+        patch(
+            "cloudalbumsync.health.verify_photos_library_schema",
+            side_effect=CanaryFailedError("no library"),
+        ),
+    ):
+        report = run_doctor(load_config(profile=profile), redact=True)
+    check = report["checks"]["profile_isolation"]
+    assert isinstance(check, dict)
+    return check
+
+
+def test_doctor_reports_profile_isolation(home: Path) -> None:
+    _isolated("archive", home)
+    assert _isolation_check() == {"status": "not_available"}
+    _isolated("archive-2", home)
+    assert _isolation_check() == {"status": "ok"}
+
+    _write(profile_config_path("broken"), "a: [")
+    check = _isolation_check()
+    assert check == {"status": "WARN", "not_checked": ["profile 'broken'"]}
+
+    _isolated("archive-2", home, **{"spool.dir": str(home / "archive" / "spool")})
+    check = _isolation_check()
+    assert check["status"] == "ERROR"
+    assert check["not_checked"] == ["profile 'broken'"]
+    assert check["conflicts"] == [
+        "spool.dir of profile 'archive' overlaps spool.dir of profile 'archive-2'"
+    ]
