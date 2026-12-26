@@ -71,6 +71,8 @@ Each asset has these fields:
 - A file that exists but is empty is missing.
 - A photo is missing as soon as one of its files is, even if another file could not be checked.
 - A keyword that was not found is missing if every sidecar of the photo was read or is known to be absent, and not verified otherwise.
+- A keyword counts as found only in the manifest if no sidecar of the photo has it, including when a sidecar is missing or damaged. It is not counted there while a sidecar is not verified.
+- Every listed sidecar is counted as read, unreadable (missing, damaged or refused) or not verified. These counts explain the keyword result and do not change a percentage.
 - An album that Photos reports without its folders is not verified, because a title alone does not prove a match.
 - Photos that are not archived yet are shown as a separate count and do not lower a percentage. Extra items in the archive do not lower one either; the files of photos that left the library are looked up too, and shown as a separate count.
 

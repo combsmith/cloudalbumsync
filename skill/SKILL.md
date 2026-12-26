@@ -55,3 +55,8 @@ Walk the user through each gate in order without asking them to paste API keys o
     - By default (`network.on_expensive: flush_only`), exports also wait on a phone hotspot and on networks with Low Data Mode turned on, even on AC power. `pause` and `full` work as for `power.on_battery`; held phases report `paused_network` and exit 0, and `--ignore-pause` overrides the setting for one run.
     - Ordinary hotel Wi-Fi is not detected. Have the user turn on Low Data Mode for that network (System Settings → Wi-Fi → Details) to hold exports there.
     - This needs the Xcode Command Line Tools (`xcode-select --install`). If `cas doctor` shows `network_policy` as `not_available`, the setting is not active; the next `cas sync`, `cas export` or `cas flush` compiles the helper once the tools are installed.
+11. **Test the archive after the first full sync:**
+    - Run `cas restore --verify`. It only reads, and compares the files, keywords, albums and favorites on the NAS with the Photos library. It exits 0 only if everything was recovered and verified. `cas restore --verify --sandbox` shows an example with made-up data.
+    - Keywords are read from the `.xmp` sidecars. If many are found only in the manifest, other software cannot see them: check whether Immich mounts the folder with `:rw`. Photos exported with `spool.sidecar_xmp: false` have no sidecar, which is not an error.
+    - For missing albums, keywords or favorites, run `cas sync` and check again. For missing files or damaged sidecars, have the user restore them from a NAS snapshot or backup, because unchanged photos are not sent again.
+    - The check does not open photos or compare their content.

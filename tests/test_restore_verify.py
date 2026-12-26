@@ -1,4 +1,4 @@
-"""`cas restore --verify` against a fake NAS and a made-up Photos library (#133)."""
+"""`cas restore --verify` against a fake NAS and a made-up Photos library (#133, #134)."""
 
 from __future__ import annotations
 
@@ -39,14 +39,17 @@ from cloudalbumsync.models import (
 )
 from cloudalbumsync.remote_probe import READ_ONLY_PROGRAMS
 from cloudalbumsync.remote_sample import MAX_REMOTE_COMMAND_BYTES
-from cloudalbumsync.restore_check import RestoreReport
+from cloudalbumsync.restore_check import RestoreReport, SidecarCounts
 from cloudalbumsync.restore_verify import (
+    MAX_SIDECAR_BATCH_BYTES,
     VERIFY_BUDGET_SECONDS,
     VERIFY_CALL_TIMEOUT_SECONDS,
     verify_archive,
 )
+from cloudalbumsync.sidecar_xmp import MAX_SIDECAR_BYTES
 from cloudalbumsync.transfer import MARKER_FILENAME
 from tests.photos_schema import create_photos_schema
+from tests.test_sidecar_xmp import IMMICH, OSXPHOTOS, xmp
 
 LIBRARY = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE"
 OTHER = "99999999-8888-4777-8666-555555555555"
@@ -76,6 +79,7 @@ class FakeNas:
 
     def __init__(self, sizes: dict[str, int], manifest: str, clock: FakeClock) -> None:
         self.sizes = sizes
+        self.sidecars: dict[str, bytes] = {}
         self.contents = {
             MARKER_FILENAME: json.dumps({"library_uuid": LIBRARY}),
             MANIFEST_NAME: manifest,
@@ -99,10 +103,7 @@ class FakeNas:
         if argv[0] == "uname":
             return proc(out=f"{self.system}\n")
         if argv[0] == "cat":
-            content = self.contents.get(argv[1].rsplit("/", 1)[1])
-            if content is None:
-                return proc(1, err=f"cat: {argv[1]}: No such file or directory")
-            return proc(out=content)
+            return self.cat([path.removeprefix(f"{REMOTE}/") for path in argv[1:]])
         assert argv[:4] == ["stat", "-c", "%s %n", "--"]
         return self.stat(argv[4:])
 
@@ -115,6 +116,32 @@ class FakeNas:
             else:
                 out += f"{size} {path}\n"
         return proc(1 if err else 0, out, err)
+
+    def cat(self, relpaths: list[str]) -> Proc:
+        out, err = b"", ""
+        for rel in relpaths:
+            data = self.sidecars.get(rel) if rel in self.sidecars else self.contents.get(rel)
+            if data is None:
+                err += f"cat: {REMOTE}/{rel}: No such file or directory\n"
+            else:
+                out += data if isinstance(data, bytes) else data.encode()
+        # `subprocess.run` turns CRLF into LF when it returns text.
+        text = out.decode("utf-8", "surrogateescape").replace("\r\n", "\n")
+        return proc(1 if err else 0, text, err)
+
+    def put_sidecar(self, rel: str, data: bytes) -> None:
+        self.sidecars[rel] = data
+        self.sizes[rel] = len(data)
+
+    @property
+    def sidecar_reads(self) -> list[list[str]]:
+        """The sidecars asked for by each `cat` call."""
+        reads = [argv[1:] for argv in self.calls if argv[0] == "cat"]
+        return [
+            [path.removeprefix(f"{REMOTE}/") for path in paths]
+            for paths in reads
+            if paths[0].lower().endswith(".xmp")
+        ]
 
     @property
     def programs(self) -> list[str]:
@@ -173,6 +200,10 @@ class World:
         manifest = ArchiveManifest(library, CHANGED_AT, tuple(self.assets))
         self.nas.contents[MANIFEST_NAME] = encode_manifest(manifest).decode("ascii")
         self.nas.sizes = {rel: 100 for asset in self.assets for rel in asset.relpaths}
+        self.nas.sidecars = {}
+        for rel in self.nas.sizes:
+            if rel.lower().endswith(".xmp"):
+                self.nas.put_sidecar(rel, xmp("snow"))
 
     def photos_runner(self, _cmd: list[str], **kwargs: Any) -> Proc:
         self.photos_calls.append(kwargs)
@@ -216,10 +247,11 @@ def test_a_complete_archive_is_fully_recovered(world: World) -> None:
     assert report.complete
     assert files(report) == (2, 0, 0)
     assert report.albums.percent == report.favorites.percent == 100
-    assert not report.keywords.checked
+    assert report.keywords.percent == 100 and report.keywords.manifest_only == 0
+    assert report.sidecars == SidecarCounts(2, 0, 0, 0)
     assert report.manifest_changed_at == CHANGED_AT
     assert not report.sandbox
-    assert world.nas.programs == ["test", "cat", "cat", "uname", "stat"]
+    assert world.nas.programs == ["test", "cat", "cat", "uname", "stat", "cat"]
 
 
 def test_a_missing_and_an_empty_file_are_missing(world: World) -> None:
@@ -276,7 +308,9 @@ def test_files_of_photos_that_left_the_library_are_checked_last(world: World) ->
     assert files(report) == (1, 0, 0)
     assert report.archive_only is not None
     assert [item.names for item in report.archive_only.missing] == [("2026/1.heic",)]
-    assert [path.rsplit("/", 1)[1][0] for path in world.nas.calls[-1][4:]] == ["2", "2", "1", "1"]
+    stat = next(argv for argv in world.nas.calls if argv[0] == "stat")
+    assert [path.rsplit("/", 1)[1][0] for path in stat[4:]] == ["2", "2", "1", "1"]
+    assert world.nas.sidecar_reads == [["2026/2.heic.xmp", "2026/1.heic.xmp"]]
 
 
 def test_an_empty_manifest_needs_no_file_check(world: World) -> None:
@@ -286,6 +320,188 @@ def test_an_empty_manifest_needs_no_file_check(world: World) -> None:
     assert report.not_archived == 2
     assert report.complete
     assert "stat" not in world.nas.programs
+
+
+# --- sidecars ------------------------------------------------------------------------------------
+
+
+def with_keywords(world: World, *archived: tuple[str, ...]) -> None:
+    """Archive one photo per entry, with these keywords in Photos, its sidecar and nowhere else."""
+    numbers = range(1, len(archived) + 1)
+    unknown = AssetMetadata((AlbumPath(("Trips",), "Alps"),), (), True)
+    world.assets = [replace(world.asset(n), metadata=unknown) for n in numbers]
+    world.live = {uid(n): world.photo(n) | {"keywords": archived[n - 1]} for n in numbers}
+    world.store_archive()
+    for n in numbers:
+        world.nas.put_sidecar(sidecar(n), xmp(*archived[n - 1]))
+
+
+def sidecar(number: int) -> str:
+    return f"2026/{number}.heic.xmp"
+
+
+def keywords(report: RestoreReport) -> tuple[int, int, int, int | None]:
+    result = report.keywords
+    return result.recovered, len(result.missing), result.not_verified, result.manifest_only
+
+
+def test_real_sidecars_are_read_with_one_call(world: World) -> None:
+    with_keywords(world, ("Caf\u00e9", "rock & roll", "snow"), ("Alps", "snow"))
+    world.nas.put_sidecar(sidecar(1), OSXPHOTOS)
+    world.nas.put_sidecar(sidecar(2), IMMICH)
+    report = world.verify()
+    assert keywords(report) == (5, 0, 0, 0)
+    assert report.complete
+    assert world.nas.sidecar_reads == [[sidecar(1), sidecar(2)]]
+
+
+def test_keywords_removed_by_immich_are_found_only_in_the_manifest(world: World) -> None:
+    kept = AssetMetadata((AlbumPath(("Trips",), "Alps"),), ("Caf\u00e9", "snow"), True)
+    world.assets[0] = replace(world.assets[0], metadata=kept)
+    world.live[uid(1)]["keywords"] = ["Caf\u00e9", "snow"]
+    world.store_archive()
+    world.nas.put_sidecar(sidecar(1), IMMICH)
+    report = world.verify()
+    assert keywords(report) == (3, 0, 0, 1)
+    assert report.complete
+
+
+def test_all_sidecars_of_a_photo_count_whatever_the_case_of_the_suffix(world: World) -> None:
+    with_keywords(world, ("dog", "snow"))
+    world.assets[0] = replace(world.assets[0], relpaths=("1.heic", "1.heic.xmp", "1.mov.XMP"))
+    world.store_archive()
+    world.nas.put_sidecar("1.heic.xmp", xmp("dog"))
+    world.nas.put_sidecar("1.mov.XMP", xmp("snow"))
+    report = world.verify()
+    assert keywords(report) == (2, 0, 0, 0)
+    assert report.sidecars == SidecarCounts(2, 0, 0, 0)
+
+
+def test_a_missing_or_empty_sidecar_is_unreadable_and_not_asked_for(world: World) -> None:
+    with_keywords(world, ("a",), ("b",), ("c",))
+    del world.nas.sizes[sidecar(1)]
+    world.nas.put_sidecar(sidecar(2), b"")
+    report = world.verify()
+    assert keywords(report) == (1, 2, 0, 0)
+    assert report.sidecars == SidecarCounts(1, 2, 0, 0)
+    assert world.nas.sidecar_reads == [[sidecar(3)]]
+
+
+def test_a_sidecar_that_disappears_makes_the_batch_be_read_one_at_a_time(world: World) -> None:
+    with_keywords(world, ("a",), ("b",), ("c",))
+    del world.nas.sidecars[sidecar(2)]  # `stat` still found it
+    report = world.verify()
+    assert keywords(report) == (2, 0, 1, 0)
+    assert report.keywords.missing == ()
+    assert report.sidecars == SidecarCounts(2, 1, 0, 0)
+    every = [sidecar(1), sidecar(2), sidecar(3)]
+    assert world.nas.sidecar_reads == [every, *([rel] for rel in every)]
+
+
+def test_only_a_damaged_sidecar_is_read_again(world: World) -> None:
+    with_keywords(world, ("a",), ("b",), ("c",))
+    world.nas.put_sidecar(sidecar(2), xmp("Tom & Jerry"))
+    report = world.verify()
+    assert keywords(report) == (2, 0, 1, 0)
+    assert report.sidecars == SidecarCounts(2, 1, 0, 0)
+    assert world.nas.sidecar_reads[1:] == [[sidecar(2)]]
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        pytest.param(OSXPHOTOS[:900], id="cut-off"),
+        pytest.param(b"\xff\xfe\x00", id="binary"),
+        pytest.param(xmp("b", before="<!DOCTYPE x>"), id="doctype"),
+        pytest.param(xmp("&e;", before='<!DOCTYPE x [<!ENTITY e "b">]>'), id="entity"),
+    ],
+)
+def test_a_refused_sidecar_never_stops_the_check(world: World, damaged: bytes) -> None:
+    with_keywords(world, ("a",), ("b",), ("c",))
+    world.nas.put_sidecar(sidecar(2), damaged)
+    report = world.verify()
+    assert keywords(report) == (2, 0, 1, 0)
+    assert report.sidecars == SidecarCounts(2, 1, 0, 0)
+    assert files(report) == (3, 0, 0)
+    assert not report.complete
+
+
+def test_a_sidecar_that_is_too_large_is_not_transferred(world: World) -> None:
+    with_keywords(world, ("a",), ("b",))
+    world.nas.sizes[sidecar(1)] = MAX_SIDECAR_BYTES + 1
+    report = world.verify()
+    assert report.sidecars == SidecarCounts(1, 1, 0, 0)
+    assert world.nas.sidecar_reads == [[sidecar(2)]]
+
+
+def test_two_documents_next_to_an_empty_one_do_not_shift_keywords(world: World) -> None:
+    with_keywords(world, ("a",), ("b",), ("c",))
+    # Three documents for three files, but the second one belongs to the first file.
+    world.nas.put_sidecar(sidecar(1), xmp("a") + xmp("b"))
+    world.nas.put_sidecar(sidecar(2), b'<?xpacket end="w"?>')
+    report = world.verify()
+    assert keywords(report) == (1, 0, 2, 0)
+    assert report.sidecars == SidecarCounts(1, 2, 0, 0)
+
+
+def test_line_ends_changed_by_the_transfer_do_not_split_the_batch(world: World) -> None:
+    with_keywords(world, ("a",), ("b",))
+    world.nas.put_sidecar(sidecar(1), xmp("a", inside="<dc:title>1\r\n2</dc:title>\r\n"))
+    assert keywords(world.verify()) == (2, 0, 0, 0)
+    assert len(world.nas.sidecar_reads) == 1
+
+
+def test_many_sidecars_are_read_in_bounded_batches(world: World) -> None:
+    with_keywords(world, *((f"word-{n}",) for n in range(1, 1501)))
+    report = world.verify()
+    assert keywords(report) == (1500, 0, 0, 0)
+    reads = [argv for argv in world.nas.calls if argv[0] == "cat"][2:]
+    assert 1 < len(reads) < 10
+    assert all(len(shlex.join(argv).encode()) <= MAX_REMOTE_COMMAND_BYTES for argv in reads)
+
+
+def test_large_sidecars_are_split_over_several_replies(world: World) -> None:
+    count = MAX_SIDECAR_BATCH_BYTES // MAX_SIDECAR_BYTES + 1
+    with_keywords(world, *((f"word-{n}",) for n in range(count)))
+    for n in range(count):
+        data = xmp(f"word-{n}")
+        padding = b" " * (MAX_SIDECAR_BYTES - len(data))
+        world.nas.put_sidecar(sidecar(n + 1), data + padding)
+    assert keywords(world.verify()) == (count, 0, 0, 0)
+    assert [len(read) for read in world.nas.sidecar_reads] == [count - 1, 1]
+
+
+def test_photos_archived_without_a_sidecar_are_counted_and_no_error(world: World) -> None:
+    world.assets[0] = world.asset(1, "2026/1.heic")
+    world.store_archive()
+    report = world.verify()
+    assert report.sidecars == SidecarCounts(1, 0, 0, 1)
+    assert keywords(report) == (2, 0, 0, 1)
+    assert report.complete
+
+
+@pytest.mark.parametrize("nth", [1, 2, 3])
+@pytest.mark.parametrize("problem", ["timeout", "lost", "time limit"])
+def test_sidecars_without_an_answer_are_not_verified(world: World, nth: int, problem: str) -> None:
+    with_keywords(world, ("a",), ("b",), ("c",))
+    del world.nas.sidecars[sidecar(3)]  # the batch fails, so each file is read on its own
+
+    def before(argv: list[str]) -> Proc | None:
+        if argv[0] != "cat" or world.nas.programs.count("cat") != nth + 2:
+            return None
+        if problem == "timeout":
+            raise subprocess.TimeoutExpired("ssh", 1)
+        if problem == "lost":
+            return proc(255, err=f"Connection to {HOST} closed")
+        world.clock.now += VERIFY_BUDGET_SECONDS  # this call still ends, the next cannot start
+        return None
+
+    world.nas.before = before
+    report = world.verify()
+    read = nth - 1 if problem == "time limit" else max(0, nth - 2)
+    assert report.sidecars == SidecarCounts(read, 0, 3 - read, 0)
+    assert keywords(report) == (read, 0, 3 - read, 0)
+    assert files(report) == (3, 0, 0)
 
 
 # --- time limit and lost connection ---------------------------------------------------------------
@@ -352,9 +568,9 @@ def test_each_step_gets_only_the_time_that_is_left(world: World) -> None:
 
     world.nas.before = spend
     world.verify()
-    # test, marker, manifest, uname, stat
+    # test, marker, manifest, uname, stat, sidecars
     capped = [VERIFY_CALL_TIMEOUT_SECONDS] * 2
-    assert world.nas.timeouts[:2] == capped and world.nas.timeouts[3:] == capped
+    assert world.nas.timeouts[:2] == capped and world.nas.timeouts[3:] == [*capped, capped[0]]
     assert world.nas.timeouts[2] <= VERIFY_BUDGET_SECONDS - 200
     assert world.photos_calls[0]["timeout"] == VERIFY_BUDGET_SECONDS - 300
 
@@ -527,7 +743,8 @@ def test_command_exits_0_for_a_complete_archive(
     assert cli.main(command) == 0
     out = capsys.readouterr().out
     assert "files: 100% (2 of 2" in out
-    assert "keywords: not checked" in out
+    assert "keywords: 100% (2 of 2" in out
+    assert "Sidecars (.xmp): 2 read, 0 unreadable" in out
     assert "2023-11-14" in out  # CHANGED_AT
     assert "Not archived yet: 1 " in out
     assert "cas sync" in out
@@ -535,7 +752,7 @@ def test_command_exits_0_for_a_complete_archive(
         assert private not in out
 
 
-@pytest.mark.parametrize("gap", ["file", "answer", "album", "favorite"])
+@pytest.mark.parametrize("gap", ["file", "answer", "album", "favorite", "keyword"])
 def test_command_exits_1_for_any_gap(
     world: World, command: list[str], gap: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -545,6 +762,8 @@ def test_command_exits_1_for_any_gap(
         world.nas.system = "Plan9"
     elif gap == "album":
         world.live[uid(1)]["album_paths"] = [["Trips", "New"]]
+    elif gap == "keyword":
+        world.live[uid(1)]["keywords"] = ["never archived"]
     else:
         unmarked = AssetMetadata((AlbumPath(("Trips",), "Alps"),), ("snow",), False)
         world.assets[0] = replace(world.assets[0], metadata=unmarked)
@@ -555,17 +774,18 @@ def test_command_exits_1_for_any_gap(
     assert captured.err == ""
 
 
-def test_command_ignores_missing_keywords(world: World, command: list[str]) -> None:
-    world.live[uid(1)]["keywords"] = ["never archived"]
-    assert cli.main(command) == 0
-
-
 def test_command_prints_json(
     world: World, command: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert cli.main([*command, "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["fields"]["keywords"]["checked"] is False
+    assert payload["fields"]["keywords"]["checked"] is True
+    assert payload["sidecars"] == {
+        "read": 2,
+        "unreadable": 0,
+        "not_verified": 0,
+        "photos_without_sidecar": 0,
+    }
     assert payload["fields"]["files"]["percent"] == 100
     assert payload["manifest_changed_at"] == CHANGED_AT
     assert payload["sandbox"] is False
