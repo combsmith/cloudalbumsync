@@ -138,7 +138,8 @@
 | `cas doctor [--redact] [--json] [--probe-remote]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity, profiles that share paths) and show a fix for each NAS or Immich finding |
 | `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only |
 | `cas doctor --schema-fingerprint` | Print only the layout of your Photos database as JSON, safe to post in public (see [below](#sharing-your-photos-database-layout)) |
-| `cas restore --verify --sandbox [--json]` | Show an example of the restore check with made-up data: how much of the files, keywords, favorites and albums an archive could restore. Checking your own archive is not supported yet |
+| `cas restore --verify [--json]` | Check how much of your files, albums and favorites the archive on the NAS could restore, without changing anything (see [below](#checking-what-the-archive-can-restore)) |
+| `cas restore --verify --sandbox [--json]` | Show an example of this check with made-up data |
 | `cas launchd {render,install,uninstall,status}` | Manage the `Aqua` LaunchAgents of the default configuration, or of one profile with `--profile`; `install` also records the Python binary that holds your privacy grants |
 | `cas launchd {uninstall,status} --all` | Do this for the default configuration and every named profile, including profiles whose file was deleted |
 | `cas launchd run-flush` | Start the installed flush LaunchAgent now, or run `cas flush` directly if that agent is not loaded |
@@ -341,6 +342,20 @@ After each successful `cas sync`, `cas transfer` or `cas flush`, CloudAlbumSync 
 | `skipped_no_snapshot` | There is no usable Photos snapshot yet. `cas sync` creates one. |
 | `skipped_outdated_snapshot` | The snapshot does not hold album folders, usually because an older version saved it. `cas sync` replaces it. |
 | `skipped_untrusted_remote` | There was no matching local copy, and the file on the NAS is damaged, unreadable, from a newer version or from another library. It was not replaced. Follow the warning: update CloudAlbumSync, or delete the file on the NAS and sync again. |
+
+## Checking What the Archive Can Restore
+
+`cas restore --verify` compares the archive on the NAS with your Photos library, so that you find gaps before you need the backup. It works with `--profile` and `--config`, only reads, and restores nothing. A large library can take several minutes.
+
+- **Files:** every file listed in `cas-manifest.json` is looked up on the NAS. It counts as recovered if it exists and is not empty. Its content is not compared.
+- **Albums and favorites:** what Photos has now is compared with `cas-manifest.json`. Changes made since the last sync show as missing, so run `cas sync` first.
+- **Keywords:** shown as not checked.
+- **Not verified:** the NAS gave no clear answer, or the check reached its limit of 30 minutes. An album is also not verified if Photos does not report its folders.
+- **Shown separately:** photos that are not archived yet, and archived photos that are no longer in your library. Neither changes a percentage or the exit code.
+
+The report shows when `cas-manifest.json` last changed. An old date is normal if nothing changed since. `--json` lists every missing item; the text report shows up to five per field.
+
+The exit code is 0 only if files, albums and favorites were fully recovered and verified, and 1 otherwise. It is also 1, with a message, if the check cannot run: for example, the NAS cannot be reached, the folder belongs to another library, or the manifest is missing, damaged or from a newer version. With `--sandbox`, it is always 0.
 
 ## Read-Only or Read-Write Mount
 

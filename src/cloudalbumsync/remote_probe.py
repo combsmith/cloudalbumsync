@@ -193,7 +193,8 @@ def parse_df_available_bytes(stdout: str) -> int | None:
     return kib * 1024 if kib >= 0 else None
 
 
-def _marker_state(call: RemoteCallResult, expected_uuid: str | None) -> str:
+def marker_state(call: RemoteCallResult, expected_uuid: str | None) -> str:
+    """Classify the reply to `cat <marker>` with a state from `PROBE_STATES`."""
     marker = parse_remote_marker(call.as_completed())
     if marker.state == "missing":
         return "marker_missing"
@@ -204,7 +205,9 @@ def _marker_state(call: RemoteCallResult, expected_uuid: str | None) -> str:
     return "ok" if marker.library_uuid == expected_uuid else "marker_mismatch"
 
 
-class _Probe:
+class Probe:
+    """Read-only calls that share one budget, with a record of what was run."""
+
     def __init__(self, config: AppConfig, budget: ProbeBudget, runner: Runner | None) -> None:
         self.config = config
         self.budget = budget
@@ -232,7 +235,7 @@ class _Probe:
         )
 
 
-def _first_call_state(call: RemoteCallResult) -> str | None:
+def first_call_state(call: RemoteCallResult) -> str | None:
     """State for a failed `test -d`, or None when the remote directory exists."""
     if call.status == "timeout":
         return "offline"
@@ -245,7 +248,7 @@ def _first_call_state(call: RemoteCallResult) -> str | None:
     return "path_missing" if call.returncode == 1 else "unknown"
 
 
-def _detect_system(probe: _Probe) -> str:
+def detect_system(probe: Probe) -> str:
     """Remote `uname -s`, or an empty string when it cannot be read."""
     call = probe.call(["uname", "-s"])
     if call.status == "timeout":
@@ -254,7 +257,7 @@ def _detect_system(probe: _Probe) -> str:
 
 
 def _batched_calls(
-    probe: _Probe, template: Sequence[str], paths: Iterable[str]
+    probe: Probe, template: Sequence[str], paths: Iterable[str]
 ) -> Iterator[tuple[list[str], RemoteCallResult]]:
     """Run `template` over `paths` in batches; stop at the first call that fails outright."""
     for batch in batch_paths(template, paths):
@@ -266,7 +269,7 @@ def _batched_calls(
         yield batch, call
 
 
-def _stat_files(probe: _Probe, system: str, by_path: Mapping[str, str]) -> StatReply:
+def stat_files(probe: Probe, system: str, by_path: Mapping[str, str]) -> StatReply:
     """Ask the NAS for the size of each file; `by_path` maps remote paths to relpaths."""
     sizes: dict[str, int] = {}
     missing: set[str] = set()
@@ -280,7 +283,7 @@ def _stat_files(probe: _Probe, system: str, by_path: Mapping[str, str]) -> StatR
     return StatReply(sizes=sizes, missing=frozenset(missing))
 
 
-def _hash_files(probe: _Probe, system: str, by_path: Mapping[str, str]) -> dict[str, str]:
+def _hash_files(probe: Probe, system: str, by_path: Mapping[str, str]) -> dict[str, str]:
     """SHA-256 by relpath for every file the NAS could hash; empty without a supported tool."""
     hashes: dict[str, str] = {}
     template = HASH_TEMPLATES.get(system)
@@ -310,7 +313,7 @@ def _replaced_since(
 
 
 def _check_sidecars(
-    probe: _Probe,
+    probe: Probe,
     store: SyncStateStore,
     system: str,
     by_path: Mapping[str, str],
@@ -337,7 +340,7 @@ def _check_sidecars(
 
 
 def _check_sample(
-    probe: _Probe, remote_dir: str, library_uuid: str, day: date
+    probe: Probe, remote_dir: str, library_uuid: str, day: date
 ) -> RemoteDriftResult | None:
     """Compare this week's sample with the NAS; None when there is nothing to compare."""
     store = SyncStateStore(probe.config.state_dir, read_only=True)
@@ -353,8 +356,8 @@ def _check_sample(
     baselines = {rel: expectations[rel] for rel in relpaths if rel in expectations}
     base = remote_dir.rstrip("/")
     by_path = {f"{base}/{rel}": rel for rel in relpaths if is_sendable_relpath(rel)}
-    system = _detect_system(probe) if by_path else ""
-    reply = _stat_files(probe, system, by_path)
+    system = detect_system(probe) if by_path else ""
+    reply = stat_files(probe, system, by_path)
     sidecars = _check_sidecars(probe, store, system, by_path, reply.sizes, baselines)
     recorded_sizes = {rel: e.st_size for rel, e in baselines.items()}
     return summarize_drift(relpaths, reply, recorded_sizes, sidecars)
@@ -377,10 +380,10 @@ def probe_remote(
         marker_path = remote_marker_path(remote_dir)
     except CloudAlbumSyncError:
         return RemoteProbeResult(state="unknown", reachable=False)
-    probe = _Probe(config, ProbeBudget(clock=clock), runner)
+    probe = Probe(config, ProbeBudget(clock=clock), runner)
 
     first = probe.call(["test", "-d", remote_dir])
-    first_state = _first_call_state(first)
+    first_state = first_call_state(first)
     if first_state is not None:
         reachable = first.status == "completed" and first.returncode != SSH_FAILURE_EXIT
         return probe.result(first_state, reachable=reachable)
@@ -391,7 +394,7 @@ def probe_remote(
         return probe.result("unknown", reachable=True)
     if cat.returncode == SSH_FAILURE_EXIT:
         return probe.result(classify_ssh_failure(cat.stderr), reachable=False)
-    state = _marker_state(cat, expected_library_uuid)
+    state = marker_state(cat, expected_library_uuid)
 
     df = probe.call(["df", "-Pk", remote_dir])
     if df.status == "timeout":
