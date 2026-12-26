@@ -172,7 +172,7 @@ This simulates travel: the internet works, but the NAS is out of reach.
    cas flush; echo "exit code: $?"
    ```
 
-   Expected: `ERROR: Remote NAS path unavailable or SSH failed`, `exit code: 1` and a notification. The picture stays in the spool folder.
+   Expected: `ERROR: Remote NAS path unavailable or SSH failed: <remote_dir>`, `exit code: 1` and a notification. The picture stays in the spool folder.
 
 4. The scheduled flush would repeat that notification every 30 minutes. Pause it while you are away:
 
