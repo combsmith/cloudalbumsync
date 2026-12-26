@@ -125,14 +125,18 @@ def test_finished_at_is_converted_to_utc_and_null_for_start() -> None:
     assert Heartbeat("start", "sync", finished_at=FINISHED).payload()["finished_at"] is None
 
 
-def test_payload_strings_pass_through_redaction() -> None:
-    """The second barrier, for a caller that passes something other than a fixed code."""
+def test_payload_sends_only_fixed_codes() -> None:
+    """Free text, such as an album name or an address, never reaches the payload."""
     heartbeat = Heartbeat(
-        "fail", "sync", reason=SECRETS["email"], warn_layers=(SECRETS["ip"],), finished_at=FINISHED
+        "fail",
+        "sync",
+        reason="Summer With Grandma",
+        warn_layers=(SECRETS["ip"], "spool"),
+        finished_at=FINISHED,
     )
     payload = heartbeat.payload()
-    assert payload["reason"] == "<EMAIL>"
-    assert payload["warn_layers"] == ["<IP>"]
+    assert payload["reason"] == "unknown"
+    assert payload["warn_layers"] == ["unknown", "spool"]
 
 
 # --- failure table ---------------------------------------------------------------------------
@@ -367,6 +371,33 @@ def test_url_is_never_logged_or_returned(
         with httpx.Client(transport=httpx.MockTransport(_answer(200))) as client:
             client.get("https://immich.example.invalid/")
     assert "immich.example.invalid" in caplog.text
+
+
+def test_httpcore_transport_logs_do_not_expose_the_url(caplog: pytest.LogCaptureFixture) -> None:
+    """A real transport logs response headers, such as a redirect's `Location`, at DEBUG."""
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(301)
+            self.send_header("Location", f"http://127.0.0.1/{TOKEN}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            """Keep the test output clean."""
+
+    server = HTTPServer(("127.0.0.1", 0), Redirect)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with caplog.at_level(logging.DEBUG):
+            result = send_heartbeat(f"http://127.0.0.1:{server.server_port}/{TOKEN}", OK)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.outcome == "rejected"
+    assert TOKEN not in caplog.text
 
 
 # --- real request ----------------------------------------------------------------------------

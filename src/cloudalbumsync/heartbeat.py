@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from urllib.parse import urlsplit
 
 import httpx
@@ -107,15 +107,30 @@ class Heartbeat:
             "status": redact_sensitive_text(self.status),
             "command": redact_sensitive_text(self.command),
             "layer": _redacted(self.layer),
-            "reason": _redacted(self.reason),
-            "warn_layers": [redact_sensitive_text(layer) for layer in self.warn_layers],
+            "reason": _fixed(self.reason, _REASON_CODES),
+            "warn_layers": [_fixed(layer, _LAYER_NAMES) for layer in self.warn_layers],
             "finished_at": None if self.status == "start" else _utc_text(self.finished_at),
             "cas_version": redact_sensitive_text(self.cas_version),
         }
 
 
+_LAYER_NAMES = frozenset(get_args(HeartbeatLayer))
+_REASON_CODES = frozenset(
+    {UNEXPECTED_ERROR.reason, EXPORT_ATTEMPTS_EXHAUSTED.reason}
+    | {failure.reason for failure in FAILURES.values()}
+)
+_UNKNOWN = "unknown"
+
+
 def _redacted(text: str | None) -> str | None:
     return None if text is None else redact_sensitive_text(text)
+
+
+def _fixed(text: str | None, allowed: frozenset[str]) -> str | None:
+    """Only a listed code is sent; any other text, such as an album name, becomes `unknown`."""
+    if text is None:
+        return None
+    return text if text in allowed else _UNKNOWN
 
 
 def _utc_text(when: datetime | None) -> str | None:
@@ -205,17 +220,34 @@ def _read_answer(response: httpx.Response) -> PingResult:
     return PingResult("sent")
 
 
+_TRANSPORT_LOGGERS = (
+    "httpx",
+    "httpcore",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+    "hpack",
+)
+
+
 @contextmanager
 def _without_request_log() -> Iterator[None]:
-    """Drop this thread's `httpx` log records, which contain the full URL at INFO level."""
+    """Drop this thread's `httpx` and `httpcore` log records.
+
+    `httpx` logs the full URL at INFO level; `httpcore` logs hosts and response headers at DEBUG
+    level, and a redirect's `Location` header could hold the ping URL.
+    """
     sender = threading.get_ident()
 
     def from_other_thread(_record: logging.LogRecord) -> bool:
         return threading.get_ident() != sender
 
-    logger = logging.getLogger("httpx")
-    logger.addFilter(from_other_thread)
+    loggers = [logging.getLogger(name) for name in _TRANSPORT_LOGGERS]
+    for logger in loggers:
+        logger.addFilter(from_other_thread)
     try:
         yield
     finally:
-        logger.removeFilter(from_other_thread)
+        for logger in loggers:
+            logger.removeFilter(from_other_thread)
