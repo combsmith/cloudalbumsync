@@ -274,3 +274,11 @@ def test_structured_album_search_rejects_full_page_without_next_cursor() -> None
     server = Recorder(STRUCTURED, {"items": _items(2)})
     with server.client() as client, pytest.raises(ImmichApiError, match="without nextCursor"):
         client.search_album_assets("alb1", size=2)
+
+
+def test_flat_album_search_advances_full_page_without_next_page() -> None:
+    server = Recorder(FLAT, {"items": _items(2)}, {"items": [{"id": "as2"}]})
+    with server.client() as client:
+        found = client.search_album_assets("alb1", size=2)
+    assert [item["id"] for item in found] == ["as0", "as1", "as2"]
+    assert [body["page"] for body in server.bodies] == [1, 2]

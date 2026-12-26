@@ -357,13 +357,18 @@ class ImmichClient:
         if not isinstance(assets, dict) or not isinstance(assets.get("items"), list):
             return AssetPage([], None)
         items = [dict(item) for item in assets["items"]]
+        return AssetPage(items, self._page_next_token(assets, len(items), size, token))
+
+    def _page_next_token(
+        self, assets: dict[str, Any], item_count: int, size: int, token: str | None
+    ) -> str | None:
         if self._token_key in assets:
-            return AssetPage(items, self._next_token(assets, token))
-        if len(items) < size:
-            return AssetPage(items, None)
+            return self._next_token(assets, token)
+        if item_count < size:
+            return None
         if self._structured_search:
             raise ImmichApiError("Immich returned a full search page without nextCursor")
-        return AssetPage(items, str(int(token or 1) + 1))
+        return str(int(token or 1) + 1)
 
     def search_offline_assets(self, *, size: int = OFFLINE_PAGE_SIZE) -> list[dict[str, Any]]:
         """Return one page of offline assets, including trashed ones, in a single request.
@@ -402,13 +407,7 @@ class ImmichClient:
                 if not isinstance(item_id, str) or not item_id:
                     raise ImmichApiError(f"Immich returned unusable album asset for POST {path}")
                 items.append(dict(item))
-            if (
-                self._structured_search
-                and self._token_key not in assets
-                and len(page_items) >= size
-            ):
-                raise ImmichApiError("Immich returned a full search page without nextCursor")
-            token = self._next_token(assets, token)
+            token = self._page_next_token(assets, len(page_items), size, token)
             if token is None:
                 return items
         raise ImmichApiError(f"Immich album search exceeded {MAX_ALBUM_SEARCH_PAGES} pages")
