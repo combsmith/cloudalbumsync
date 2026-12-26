@@ -110,6 +110,7 @@
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
 | `cas status [--json \| --swiftbar \| --html PATH] [--sandbox]` | Render four-layer health status |
 | `cas doctor [--redact] [--json]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity) |
+| `cas doctor --schema-fingerprint` | Print only the layout of your Photos database as JSON, safe to post in public (see [below](#sharing-your-photos-database-layout)) |
 | `cas launchd {render,install,uninstall,status}` | Manage `Aqua` LaunchAgents; `install` also records the Python binary that holds your privacy grants |
 
 If a Python upgrade changes that binary, `cas doctor` lists what to grant again under Privacy & Security, and `cas status` and SwiftBar show a warning until you run `cas launchd install` again.
@@ -137,6 +138,15 @@ Names use 1 to 32 lowercase letters, digits and hyphens, and `default` is reserv
 - To share one key between two of your own libraries, name the same `secrets_file` or `keychain_account` in both files.
 - `--profile` cannot be combined with `--config`. Passing the profile's file with `--config` does the same as `--profile`.
 - `cas setup` and `cas launchd` do not support named profiles yet, so run their syncs yourself. The MCP server reports only the default configuration.
+
+## Sharing Your Photos Database Layout
+
+If `cas doctor` reports missing tables or columns after a macOS update, run `cas doctor --schema-fingerprint` and paste the output into a [discussion](https://github.com/combsmith/cloudalbumsync/discussions).
+
+- **Included:** names and declared types of the `Z*` tables and their columns (virtual tables by name only), the Photos model version, the SQLite `user_version`, the macOS version and build, a format version, and a SHA-256 digest. Two Macs with the same layout, model version and `user_version` get the same digest, even on different macOS builds.
+- **Left out:** everything stored in the tables (titles, filenames, paths, UUIDs), the number of photos, the library name and location, SQL default values, and index names.
+
+The command only reads the database, makes no network call, and ignores the other `cas doctor` options. If it fails, its error message contains no path; plain `cas doctor` gives the details, which can contain private paths.
 
 ## Nested Photos Folders (Experimental)
 

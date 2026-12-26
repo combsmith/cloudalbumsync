@@ -166,6 +166,18 @@ def find_missing_schema_items(conn: sqlite3.Connection) -> MissingSchemaItems:
     return MissingSchemaItems(tuple(missing_tables), tuple(missing_columns))
 
 
+def parse_photos_model_version(blob: object) -> int | None:
+    """Return `PLModelVersion` from a `Z_PLIST` value, or None if absent or unreadable."""
+    if not isinstance(blob, bytes):
+        return None
+    try:
+        data = plistlib.loads(blob)
+    except Exception:  # plistlib raises many unrelated types on malformed input.
+        return None
+    version = data.get("PLModelVersion") if isinstance(data, dict) else None
+    return version if isinstance(version, int) and not isinstance(version, bool) else None
+
+
 def read_photos_model_version(conn: sqlite3.Connection) -> int | None:
     """Return `PLModelVersion` from `Z_METADATA.Z_PLIST`, or None if absent or unreadable.
 
@@ -175,11 +187,4 @@ def read_photos_model_version(conn: sqlite3.Connection) -> int | None:
         row = conn.execute("SELECT Z_PLIST FROM Z_METADATA LIMIT 1").fetchone()
     except sqlite3.Error:
         return None
-    if row is None or not isinstance(row[0], bytes):
-        return None
-    try:
-        data = plistlib.loads(row[0])
-    except Exception:  # plistlib raises many unrelated types on malformed input.
-        return None
-    version = data.get("PLModelVersion") if isinstance(data, dict) else None
-    return version if isinstance(version, int) and not isinstance(version, bool) else None
+    return parse_photos_model_version(row[0]) if row is not None else None

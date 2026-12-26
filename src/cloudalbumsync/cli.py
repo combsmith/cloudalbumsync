@@ -67,6 +67,7 @@ from .reconciler import reconcile_operations
 from .remote_probe import probe_remote
 from .run_gate import HELD_STATUSES, RunGate, evaluate_run_gate
 from .sanitizers import redact_sensitive_text, terminal_safe_text
+from .schema_fingerprint import render_schema_fingerprint
 from .setup_wizard import run_setup
 from .spool import run_spool_export
 from .sync_db import SyncStateStore, load_current_signatures
@@ -155,6 +156,11 @@ def _build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument("--redact", action="store_true")
     doc_p.add_argument("--json", action="store_true")
     doc_p.add_argument("--probe-remote", action="store_true", help=_PROBE_HELP)
+    doc_p.add_argument(
+        "--schema-fingerprint",
+        action="store_true",
+        help="Print only the Photos database layout, without personal data, and run no checks.",
+    )
 
     ld = sub.add_parser("launchd", help="Render, install, uninstall, or inspect LaunchAgents.")
     ld_sub = ld.add_subparsers(dest="launchd_cmd", required=True)
@@ -627,6 +633,9 @@ def main(argv: list[str] | None = None) -> int:
             _handle_status(args)
             return 0
         if args.command == "doctor":
+            if args.schema_fingerprint:
+                print(render_schema_fingerprint(args.config))
+                return 0
             _handle_doctor(args)
             return 0
         if args.command == "launchd":
