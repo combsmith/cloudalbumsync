@@ -438,6 +438,154 @@ A held phase prints the status `paused_network` and exits 0 with no notification
 
 The check uses a small Swift helper that `cas sync`, `cas export` or `cas flush` compiles once, so it needs the Xcode Command Line Tools (`xcode-select --install`). Without them, or if the helper fails, exports are not held on metered connections; this check never opens Apple's install dialog. The `network_policy` check in `cas doctor` says when there is no compiled helper. The helper reports only whether the connection is expensive or constrained, never network names or addresses.
 
+## Heartbeat Monitoring
+
+A Mac that is off, asleep or broken cannot tell you that it stopped syncing. With heartbeats, each `cas sync` and `cas flush` pings a monitoring service, which alerts you when the pings stop or a run fails. **Heartbeats are off by default**, and nothing is sent until you set them up.
+
+| `monitoring.provider` | Service | A run failed | The Mac went silent |
+| --- | --- | --- | --- |
+| `disabled` (default) | None | No alert | No alert |
+| `healthchecks` | [Healthchecks.io](https://healthchecks.io/) or your own Healthchecks server | Alert | Alert |
+| `uptime_kuma` | Your own [Uptime Kuma](https://github.com/louislam/uptime-kuma) server | Alert | Alert |
+| `ntfy` | An [ntfy](https://ntfy.sh/) topic | Message | **No alert** |
+
+### Setting it up
+
+1. In the monitoring service, create two checks, one for the sync and one for the flush, with the times from a recipe below. Set up how the service should notify you.
+2. Add both ping URLs to `~/.config/cloudalbumsync/secrets.env`, next to the Immich key, and keep the file at mode `0600`. Treat the URLs like passwords: anyone who has one can fake a healthy status. `cas` refuses a ping URL in `config.yaml`.
+
+   ```text
+   CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL=https://monitor.example.invalid/your-sync-check
+   CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL=https://monitor.example.invalid/your-flush-check
+   ```
+
+   The macOS Keychain also works (service `cloudalbumsync`, accounts `heartbeat-sync` and `heartbeat-flush`). Environment variables with these names do not reach scheduled runs.
+3. Choose the provider in `config.yaml`:
+
+   ```yaml
+   monitoring:
+     provider: healthchecks   # or uptime_kuma, ntfy
+   ```
+
+4. Test it. The first command is a real flush and pings the flush check; the second sends nothing and shows the result:
+
+   ```bash
+   cas flush
+   cas doctor
+   ```
+
+5. Run `cas sync` once, or wait for the next scheduled sync, to test the sync check too. Healthchecks does not watch a new check until its first ping, so a wrong sync URL would otherwise go unnoticed.
+
+In the `cas doctor` output, look for `heartbeat`. It has these fields for `sync` and for `flush`, and `hints` with a fix for common problems:
+
+| Field | Meaning |
+| --- | --- |
+| `url` | `stored`, `missing` or `unreadable`. The URL itself is never shown. |
+| `last_outcome` | How the last final ping ended. `sent`: delivered. `unsent`: not delivered, for example because the Mac was offline; it is sent with the next run of the other command, for up to 24 hours. `rejected`: the service refused it, so check the URL. `skipped`: the provider does not take this result, which is normal for `ntfy` after a run that did not fail. `null`: no ping recorded yet. |
+| `last_detail`, `last_time` | A short reason, such as `timeout`, and the time |
+
+A failed ping never changes the result of a run. Dry runs and other commands send no pings.
+
+### Healthchecks: a Mac that is always on
+
+Use the **Simple** schedule for both checks:
+
+| Check | Period | Grace |
+| --- | --- | --- |
+| Flush | 30 minutes | 30 minutes |
+| Sync | 1 day | 8 hours |
+
+- **Flush** runs every 30 minutes, so you get an alert after about an hour of silence. A long sync does not disturb it: a flush that finds a sync running reports `held`, which counts as alive.
+- **Sync** runs once a day. Its grace must be longer than your longest sync. By default, the export may take 4 hours (`spool.max_runtime_seconds: 14400`) and the transfer 2 hours (`nas.transfer_timeout_seconds: 7200`). The other 2 hours are for the metadata bridge and the weekly database backup. If you raise a limit, raise the grace by the same amount.
+
+### Healthchecks: a laptop
+
+A sleeping Mac runs nothing, so a closed laptop looks the same as a broken one. Only the grace time tells them apart. Make it longer than the longest time your Mac is normally asleep or off. For a laptop that stays closed over the weekend:
+
+| Check | Period | Grace |
+| --- | --- | --- |
+| Flush | 30 minutes | 3 days |
+| Sync | 1 day | 4 days |
+
+- **In exchange, alerts for silence come later:** here, about 3 days after the last flush and 5 days after the last sync. A run that fails still alerts at once.
+- The sync check gets an extra day because a sync missed during sleep runs when the Mac wakes, but one missed while the Mac was shut down waits for the next night.
+
+### Long first uploads
+
+In Healthchecks, grace also limits the time between the `start` ping of a run and its final ping. A run that takes longer is reported as down **while it is still working**, and the check recovers when the run ends well. This can happen when you first upload a large library:
+
+- A sync can exceed its grace if you raised the limits above or the bridge has a lot to do.
+- A flush that sends many waiting photos can take up to the 2-hour transfer limit, which is longer than the 30-minute grace.
+
+Ignore such an alert if `cas status` shows a run in progress, or raise the grace of both checks until the first upload is done.
+
+### Uptime Kuma
+
+Uptime Kuma has one time setting, the heartbeat interval, instead of period and grace. Use the sum of both:
+
+1. Add a monitor with the type **Push** for the flush, and a second one for the sync.
+2. Set **Heartbeat Interval**, in seconds:
+
+   | Monitor | Always on | Laptop |
+   | --- | --- | --- |
+   | Flush | `3600` (1 hour) | `261000` (3 days and 30 minutes) |
+   | Sync | `115200` (1 day and 8 hours) | `432000` (5 days) |
+
+3. Set **Retries** to `0`. With retries, Uptime Kuma can hold back the alert for a failed run.
+4. Choose a notification, save, and copy each **Push URL** into `secrets.env` as it is, including `?status=up&msg=OK&ping=`. `cas` fills in these values itself.
+5. Set `provider: uptime_kuma` and test as above.
+
+A monitor goes down if no ping arrives within the interval, even if none ever arrived. `cas` sends Uptime Kuma no `start` ping, so only the time between two final pings counts. These steps were checked against the source of Uptime Kuma 2.5.13.
+
+### ntfy
+
+Set `provider: ntfy` and store the topic URL under both names; it can be the same topic. You get a short message when a run fails. **ntfy cannot notice silence**, so you get no message when the Mac is off, asleep or no longer runs `cas`. Anyone who knows the name of an unprotected topic can read it, so choose one that is hard to guess.
+
+### What is sent
+
+A Healthchecks ping has exactly these fields:
+
+| Field | Content |
+| --- | --- |
+| `schema` | Format version, `1` |
+| `status` | `start`, `ok`, `warn` (finished, but a health layer needs attention), `held` (paused or skipped) or `fail` |
+| `command` | `sync` or `flush` |
+| `layer` | Where a run failed: `preflight`, `spool`, `transfer`, `bridge` or `null` |
+| `reason` | A fixed code from the next table, or `null` |
+| `warn_layers` | Health layers that are not `ok`: `spool`, `transfer`, `bridge`, `freshness` |
+| `finished_at` | End of the run in UTC, `null` for `start` |
+| `cas_version` | CloudAlbumSync version |
+
+| Result | Possible `reason` codes |
+| --- | --- |
+| `held` | `paused_user`, `paused_power`, `paused_network`, `skipped_busy`, `run_lock_held` |
+| `warn` | `health_unavailable`, or none |
+| `fail` in `preflight` | `tcc_denied`, `system_library_mismatch`, `photos_canary_failed`, `run_lock_held`, `config_invalid`, `unsafe_path` |
+| `fail` in `spool` | `export_failed`, `export_attempts_exhausted` |
+| `fail` in `transfer` | `skip_list_abort`, `nas_library_mismatch`, `nas_transfer_failed`, `manifest_version_unsupported`, `manifest_format_invalid`, `manifest_failed` |
+| `fail` in `bridge` | `immich_api_failed`, `photos_writeback_failed`, `credentials_unavailable` |
+| `fail` without a layer | `unexpected_error` |
+
+Any other reason or health layer name would be sent as `unknown`. Uptime Kuma gets only `up` or `down`, plus a message made of the status and the codes from `layer`, `reason` and `warn_layers`. ntfy gets a fixed title and a message with the command and the same codes. Every request also names the CloudAlbumSync version in its `User-Agent` header, and the service sees the IP address it comes from, as with any web request.
+
+**Never sent:** photos, file names, album names, keywords, paths, photo counts or IDs, error messages, log lines, the names of your Mac, NAS, user or profile, and your API key.
+
+### Pauses and trips
+
+- **`cas pause`:** the checks stay green, because held runs still ping. The monitor therefore does not remind you of a pause you forgot; `cas status` shows it.
+- **Away from the NAS:** if the Mac cannot reach the NAS, every flush and sync fails. The checks go down with `nas_transfer_failed` and stay down until you are back. ntfy sends a message for each failed run, so up to one every 30 minutes.
+- **Before a trip**, pause for as long as you are away, for example `cas pause --hours 72`, and run `cas resume` when you are back. If the Mac is asleep or off for longer than the grace, you still get an alert.
+- **`warn` stays green** too. Its details are in the ping and in `cas status`.
+
+### Heartbeats for named profiles
+
+Each [profile](#several-photos-libraries-profiles) needs its own pair of checks; if two profiles shared one, the pings of one would hide the silence of the other. For a profile named `archive`:
+
+- Set `monitoring.provider` in `~/.config/cloudalbumsync/profiles/archive.yaml`.
+- Store its URLs under the same two names in `~/.config/cloudalbumsync/secrets.archive.env` (in general `secrets.<name>.env`, mode `0600`), or in the Keychain accounts `heartbeat-sync-archive` and `heartbeat-flush-archive`. A named profile never uses the environment variables.
+- Test with `cas --profile archive flush` and `cas --profile archive doctor`.
+- A sync can wait up to 6 hours for another profile to finish, so add 6 hours to the grace of every sync check, including the one of the default configuration: 14 hours on a Mac that is always on (`136800` seconds in Uptime Kuma). A flush does not wait; it reports `held`.
+
 ## Read-Only MCP Server
 
 Start the `stdio`-only MCP server (no HTTP listener exposed):
@@ -452,6 +600,7 @@ Exposed read-only tools: `cas_health_status`, `cas_doctor_report`, `cas_spool_su
 
 - Secrets, local spool directories, and state databases stay on your machine and are excluded by `.gitignore`.
 - `cas doctor --redact` scrubs API keys, emails, IP addresses, usernames, and UUIDs before sharing logs.
+- Heartbeats to a monitoring service are off by default. If you turn them on, they send only fixed status codes, times and the version; see [What is sent](#what-is-sent) and [Heartbeat Monitoring](#heartbeat-monitoring).
 - Report vulnerabilities via the org-wide [Security Policy](https://github.com/combsmith/.github/blob/main/SECURITY.md).
 
 ## Commercial Support

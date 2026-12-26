@@ -70,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `cas restore --verify --sandbox [--json]`, which shows with made-up data how much of the files, keywords, favorites and albums an archive could restore, and what is missing (`restore_check.py`, #132).
 - Added `cas bridge --forward-albums --dry-run`, which shows which Immich albums a mirror of your Photos albums would create and fill, how many photos would be added, and why others would not. It sends only read requests to Immich, works without a `forward_mirror` section and with write-back off, and gives no plan when fewer than 90% of the Immich assets match `export.db`. The counts are saved to `forward_mirror.json` in `state_dir`. Writing to Immich is not available yet (#155).
 - Added `cas restore --verify [--json]` for a real archive: it looks up every file listed in `cas-manifest.json` on the NAS, compares albums and favorites with the live Photos library, and exits 0 only if nothing is missing or unverified. It changes nothing on the NAS or in `state_dir`, stops after 30 minutes and reports the rest as not verified. Keywords are not checked yet (`restore_verify.py`, #133).
+- Added a README section on heartbeat monitoring: setup and testing, period and grace times for a Mac that is always on and for a laptop, steps for Uptime Kuma and ntfy, every field that is sent, pauses and trips, and named profiles. The onboarding skill mentions the option (#142).
 
 ### Changed
 
