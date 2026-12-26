@@ -1,0 +1,259 @@
+"""Private heartbeat pings: a payload of fixed codes, and a Healthchecks sender that never raises.
+
+The ping URL is a secret, because anyone who has it can fake a healthy status. Exception messages
+can contain it, or an album name or path, so their text is never returned, logged or chained.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from types import MappingProxyType
+from typing import Any, Literal, get_args
+from urllib.parse import urlsplit
+
+import httpx
+
+from . import __version__
+from .exceptions import (
+    ArchiveManifestError,
+    ArchiveManifestFormatError,
+    ArchiveManifestVersionError,
+    CanaryFailedError,
+    ConfigError,
+    CredentialError,
+    ImmichApiError,
+    LockHeldError,
+    MetadataBridgeError,
+    RemoteLibraryMismatchError,
+    SkipListAbortError,
+    SpoolError,
+    SystemLibraryMismatchError,
+    TCCPermissionError,
+    TransferError,
+    UnsafePathError,
+)
+from .sanitizers import redact_sensitive_text
+
+HeartbeatStatus = Literal["start", "ok", "warn", "held", "fail"]
+HeartbeatCommand = Literal["sync", "flush"]
+HeartbeatLayer = Literal["preflight", "spool", "transfer", "bridge"]
+PingOutcome = Literal["sent", "unsent", "rejected"]
+
+TIMEOUT_SECONDS = 10.0  # for each of connect, read, write and pool
+MAX_ANSWER_BYTES = 1024
+
+
+@dataclass(frozen=True)
+class Failure:
+    """Where a run failed and why, as fixed codes."""
+
+    layer: HeartbeatLayer | None
+    reason: str
+
+
+UNEXPECTED_ERROR = Failure(None, "unexpected_error")
+# A run that uses up its export attempts ends without an exception.
+EXPORT_ATTEMPTS_EXHAUSTED = Failure("spool", "export_attempts_exhausted")
+
+FAILURES: Mapping[type[BaseException], Failure] = MappingProxyType(
+    {
+        TCCPermissionError: Failure("preflight", "tcc_denied"),
+        SystemLibraryMismatchError: Failure("preflight", "system_library_mismatch"),
+        CanaryFailedError: Failure("preflight", "photos_canary_failed"),
+        LockHeldError: Failure("preflight", "run_lock_held"),
+        ConfigError: Failure("preflight", "config_invalid"),
+        UnsafePathError: Failure("preflight", "unsafe_path"),
+        SpoolError: Failure("spool", "export_failed"),
+        SkipListAbortError: Failure("transfer", "skip_list_abort"),
+        RemoteLibraryMismatchError: Failure("transfer", "nas_library_mismatch"),
+        TransferError: Failure("transfer", "nas_transfer_failed"),
+        ImmichApiError: Failure("bridge", "immich_api_failed"),
+        MetadataBridgeError: Failure("bridge", "photos_writeback_failed"),
+        CredentialError: Failure("bridge", "credentials_unavailable"),
+        ArchiveManifestVersionError: Failure("transfer", "manifest_version_unsupported"),
+        ArchiveManifestFormatError: Failure("transfer", "manifest_format_invalid"),
+        ArchiveManifestError: Failure("transfer", "manifest_failed"),
+    }
+)
+
+
+def failure_for(exc: BaseException) -> Failure:
+    """Codes for the class of `exc`, or for its nearest listed parent; the text is never read."""
+    for cls in type(exc).__mro__:
+        if cls in FAILURES:
+            return FAILURES[cls]
+    return UNEXPECTED_ERROR
+
+
+@dataclass(frozen=True)
+class Heartbeat:
+    """Everything a monitoring service learns about a run.
+
+    `reason` takes fixed codes and `warn_layers` names of health layers, never free text.
+    """
+
+    status: HeartbeatStatus
+    command: HeartbeatCommand
+    layer: HeartbeatLayer | None = None
+    reason: str | None = None
+    warn_layers: tuple[str, ...] = ()
+    finished_at: datetime | None = None
+    cas_version: str = __version__
+    schema: int = 1
+
+    def payload(self) -> dict[str, Any]:
+        """The JSON body; redaction is a second barrier that leaves the fixed codes unchanged."""
+        return {
+            "schema": self.schema,
+            "status": redact_sensitive_text(self.status),
+            "command": redact_sensitive_text(self.command),
+            "layer": _redacted(self.layer),
+            "reason": _fixed(self.reason, _REASON_CODES),
+            "warn_layers": [_fixed(layer, _LAYER_NAMES) for layer in self.warn_layers],
+            "finished_at": None if self.status == "start" else _utc_text(self.finished_at),
+            "cas_version": redact_sensitive_text(self.cas_version),
+        }
+
+
+_LAYER_NAMES = frozenset(get_args(HeartbeatLayer))
+_REASON_CODES = frozenset(
+    {UNEXPECTED_ERROR.reason, EXPORT_ATTEMPTS_EXHAUSTED.reason}
+    | {failure.reason for failure in FAILURES.values()}
+)
+_UNKNOWN = "unknown"
+
+
+def _redacted(text: str | None) -> str | None:
+    return None if text is None else redact_sensitive_text(text)
+
+
+def _fixed(text: str | None, allowed: frozenset[str]) -> str | None:
+    """Only a listed code is sent; any other text, such as an album name, becomes `unknown`."""
+    if text is None:
+        return None
+    return text if text in allowed else _UNKNOWN
+
+
+def _utc_text(when: datetime | None) -> str | None:
+    return None if when is None else when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@dataclass(frozen=True)
+class PingResult:
+    """What became of a ping; `detail` is a fixed text without any part of the URL."""
+
+    outcome: PingOutcome
+    detail: str = ""
+
+
+_INVALID_URL = PingResult("rejected", "invalid URL")  # sending it again cannot help
+_SETUP_FAILED = PingResult("unsent", "HTTP client setup failed")
+_TIMEOUT = PingResult("unsent", "timeout")
+_NO_CONNECTION = PingResult("unsent", "connection failed")
+_NOT_FOUND = PingResult("rejected", "check not found")
+_RATE_LIMITED = PingResult("unsent", "rate limited")
+
+_HEALTHCHECKS_SUFFIXES: Mapping[str, str] = MappingProxyType({"start": "/start", "fail": "/fail"})
+
+
+def healthchecks_request(url: str, heartbeat: Heartbeat) -> httpx.Request:
+    """Build the ping; raises `ValueError` or `httpx.InvalidURL` for an unusable URL."""
+    parts = urlsplit(url)
+    # Reading `port` also checks its range, which httpx leaves to the socket call.
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.port == 0:
+        raise ValueError("Not an HTTP URL")
+    path = parts.path.rstrip("/") + _HEALTHCHECKS_SUFFIXES.get(heartbeat.status, "")
+    return httpx.Request(
+        "POST",
+        parts._replace(path=path).geturl(),
+        json=heartbeat.payload(),
+        headers={
+            "Accept-Encoding": "identity",  # so that the size limit applies to what is sent
+            "User-Agent": f"cloudalbumsync/{heartbeat.cas_version}",
+        },
+        extensions={"timeout": httpx.Timeout(TIMEOUT_SECONDS).as_dict()},
+    )
+
+
+def send_heartbeat(
+    url: str, heartbeat: Heartbeat, *, transport: httpx.BaseTransport | None = None
+) -> PingResult:
+    """Send one ping to Healthchecks, without a retry; every problem becomes a `PingResult`."""
+    try:
+        request = healthchecks_request(url, heartbeat)
+    except (httpx.InvalidURL, ValueError):
+        return _INVALID_URL
+    try:
+        client = httpx.Client(transport=transport, follow_redirects=False)
+    except (httpx.InvalidURL, ImportError, OSError, ValueError):
+        # Unusable proxy variables, a SOCKS proxy without its package, or a bad SSL_CERT_FILE.
+        return _SETUP_FAILED
+    with client, _without_request_log():
+        return _exchange(client, request)
+
+
+def _exchange(client: httpx.Client, request: httpx.Request) -> PingResult:
+    try:
+        response = client.send(request, stream=True)
+        try:
+            return _read_answer(response)
+        finally:
+            response.close()
+    except httpx.TimeoutException:
+        return _TIMEOUT
+    except (httpx.HTTPError, OSError):
+        return _NO_CONNECTION
+    except (httpx.InvalidURL, ValueError):  # such as a host name that cannot be encoded
+        return _INVALID_URL
+
+
+def _read_answer(response: httpx.Response) -> PingResult:
+    status = response.status_code
+    if not response.is_success:
+        retryable = status == 429 or status >= 500
+        return PingResult("unsent" if retryable else "rejected", f"HTTP {status}")
+    # hc-ping.com answers 200 even for an unknown check or a ping it dropped.
+    text = next(response.iter_bytes(MAX_ANSWER_BYTES), b"").lower()
+    if b"not found" in text:
+        return _NOT_FOUND
+    if b"rate limited" in text:
+        return _RATE_LIMITED
+    return PingResult("sent")
+
+
+_TRANSPORT_LOGGERS = (
+    "httpx",
+    "httpcore",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+    "hpack",
+)
+
+
+@contextmanager
+def _without_request_log() -> Iterator[None]:
+    """Drop this thread's `httpx` and `httpcore` log records.
+
+    `httpx` logs the full URL at INFO level; `httpcore` logs hosts and response headers at DEBUG
+    level, and a redirect's `Location` header could hold the ping URL.
+    """
+    sender = threading.get_ident()
+
+    def from_other_thread(_record: logging.LogRecord) -> bool:
+        return threading.get_ident() != sender
+
+    loggers = [logging.getLogger(name) for name in _TRANSPORT_LOGGERS]
+    for logger in loggers:
+        logger.addFilter(from_other_thread)
+    try:
+        yield
+    finally:
+        for logger in loggers:
+            logger.removeFilter(from_other_thread)
