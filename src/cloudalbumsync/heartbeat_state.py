@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import stat
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -94,9 +95,27 @@ def clear_record(state_dir: Path, command: HeartbeatCommand) -> None:
 
 def discard_unsent(state_dir: Path, command: HeartbeatCommand, *, now_ts: float) -> None:
     """Remove an `unsent` or invalid record; a `sent` or `rejected` one stays as history."""
-    record = load_record(state_dir, command, now_ts=now_ts)
-    if record is None or record.heartbeat is not None:
-        clear_record(state_dir, command)
+    name = record_file(command)
+    try:
+        with PinnedDir(state_dir) as pinned:
+            before = pinned.lstat(name)
+            if before is None:
+                return
+            if not stat.S_ISREG(before.st_mode):
+                pinned.unlink(name)
+                return
+            try:
+                text = pinned.read_text(name, max_bytes=MAX_RECORD_BYTES)
+                record: HeartbeatRecord | None = _parse_record(json.loads(text), command, now_ts)
+            except (OSError, ValueError, OverflowError, RecursionError, UnsafePathError):
+                record = None
+            if record is None or record.heartbeat is not None:
+                pinned.unlink_if_matches(
+                    name,
+                    lambda st: (st.st_dev, st.st_ino) == (before.st_dev, before.st_ino),
+                )
+    except FileNotFoundError:
+        return
 
 
 def _parse_record(raw: object, command: HeartbeatCommand, now_ts: float) -> HeartbeatRecord:

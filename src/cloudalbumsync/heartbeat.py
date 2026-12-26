@@ -230,10 +230,11 @@ def parse_result(outcome: object, detail: object) -> PingResult:
         if (outcome, detail) == (result.outcome, result.detail):
             return result
     if isinstance(detail, str) and _HTTP_DETAIL_RE.fullmatch(detail):
-        if outcome == "unsent":
-            return PingResult("unsent", detail)
-        if outcome == "rejected":
-            return PingResult("rejected", detail)
+        status = int(detail[5:])
+        if 100 <= status <= 599 and not (200 <= status < 300):
+            expected: PingOutcome = "unsent" if status == 429 or status >= 500 else "rejected"
+            if outcome == expected:
+                return PingResult(expected, detail)
     raise ValueError("unknown outcome or detail")
 
 

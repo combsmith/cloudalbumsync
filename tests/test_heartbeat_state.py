@@ -26,6 +26,7 @@ from cloudalbumsync.heartbeat_state import (
     MAX_RECORD_BYTES,
     HeartbeatRecord,
     clear_record,
+    discard_unsent,
     load_record,
     record_file,
     save_record,
@@ -161,6 +162,8 @@ def _edit(state_dir: Path, **changes: object) -> None:
         {"outcome": "delivered"},
         {"outcome": []},
         {"outcome": "sent", "detail": "HTTP 503"},
+        {"outcome": "unsent", "detail": "HTTP 404"},
+        {"outcome": "rejected", "detail": "HTTP 503"},
         {"detail": _url("sync")},
         {"detail": "check not found"},
         {"detail": "HTTP 5031"},
@@ -237,6 +240,23 @@ def test_missing_folder(state_dir: Path) -> None:
     assert load_record(state_dir, "sync", now_ts=NOW) is None
     clear_record(state_dir, "sync")
     assert not state_dir.exists()
+
+
+def test_discard_unsent_preserves_concurrent_replacement(state_dir: Path) -> None:
+    save_record(state_dir, "sync", _record())
+    newer = _record(result=SENT, at=NOW + 60)
+    real_read = PinnedDir.read_text
+
+    def replace_after_read(
+        self: PinnedDir, name: str, *, encoding: str = "utf-8", max_bytes: int | None = None
+    ) -> str:
+        text = real_read(self, name, encoding=encoding, max_bytes=max_bytes)
+        save_record(state_dir, "sync", newer)
+        return text
+
+    with patch.object(PinnedDir, "read_text", replace_after_read):
+        discard_unsent(state_dir, "sync", now_ts=NOW)
+    assert load_record(state_dir, "sync", now_ts=NOW + 60) == newer
 
 
 def test_expiry_follows_the_end_of_the_run() -> None:
