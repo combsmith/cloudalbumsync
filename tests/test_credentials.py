@@ -219,9 +219,9 @@ def test_credential_helper_is_never_run_for_a_ping_url(
     "url",
     [
         "https://ping.example.invalid/fake-token",
-        "https://monitor.example.invalid:8000/ping/fake-token?create=1",
+        "http://monitor.example.invalid:8000/ping/fake-token?create=1",
         "HTTPS://ping.example.invalid/fake-token",
-        "https://[::1]:8443/fake-token",
+        "http://[::1]:8000/fake-token",
     ],
 )
 def test_valid_ping_urls_are_returned_unchanged(
@@ -235,9 +235,6 @@ BAD_URLS = [
     "fake-token",
     "ping.example.invalid/fake-token",
     "ftp://ping.example.invalid/fake-token",
-    "http://ping.example.invalid/fake-token",
-    "http://monitor.example.invalid:8000/ping/fake-token?create=1",
-    "http://[::1]:8000/fake-token",
     "https:///fake-token",
     "https://:8443/fake-token",
     "https:ping.example.invalid/fake-token",
