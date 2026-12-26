@@ -510,6 +510,25 @@ def test_album_of_an_unsettled_bridge_write_is_never_planned(mirror: Mirror) -> 
     assert _skipped(mirror.plan()) == {"bridge_managed": 1}
 
 
+def test_idless_intent_keeps_name_fallback_alongside_earlier_id_entry(mirror: Mirror) -> None:
+    _record(mirror, "confirmed_in_sqlite", "Old/Trips", "A0/L0/040")
+    ProvenanceLedger(mirror.cfg.state_dir).record_add_intents(
+        [
+            LedgerEntry(
+                _uuid(2),
+                "h2",
+                "intent",
+                2.0,
+                albums_added=("Old/Trips",),
+                album_ids={},
+            )
+        ]
+    )
+    mirror.album("B1", "Trips", "Old")
+    mirror.photo(1, "B1")
+    assert _skipped(mirror.plan()) == {"bridge_managed": 1}
+
+
 def test_unreadable_ledger_stops_the_run(mirror: Mirror) -> None:
     mirror.save()
     (mirror.cfg.state_dir / "bridge_writes.jsonl").write_text('{"uuid": "x"', encoding="utf-8")

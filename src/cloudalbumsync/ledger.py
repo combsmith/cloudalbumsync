@@ -143,16 +143,21 @@ class ProvenanceLedger:
         Unlike `bridge_written_albums` this keeps albums under a managed prefix that has since
         been changed, so the forward mirror never takes them for the user's own.
         """
-        names: set[str] = set()
-        names_with_id: set[str] = set()
+        names_without_id: set[str] = set()
         album_ids: set[str] = set()
         for entry in (*self.read_entries(), *self.load_add_intents().values()):
-            names.update(normalize_album_name(name) for name in entry.albums_added)
-            for name, album_id in entry.album_ids.items():
-                if album_id:
-                    names_with_id.add(normalize_album_name(name))
-                    album_ids.add(_photos_album_id(album_id))
-        return RecordedAlbums(frozenset(album_ids), frozenset(names - names_with_id))
+            ids_by_nfc = {
+                normalize_album_name(name): album_id
+                for name, album_id in entry.album_ids.items()
+                if album_id
+            }
+            for album_id in ids_by_nfc.values():
+                album_ids.add(_photos_album_id(album_id))
+            for name in entry.albums_added:
+                nfc = normalize_album_name(name)
+                if nfc not in ids_by_nfc:
+                    names_without_id.add(nfc)
+        return RecordedAlbums(frozenset(album_ids), frozenset(names_without_id))
 
     def known_album_ids(self) -> dict[str, list[str]]:
         """Return recorded Photos album ids per NFC album name, latest-recorded asset first."""
