@@ -279,7 +279,7 @@ def resolve_config_api_key(config: AppConfig) -> str | None:
 
 
 def _is_ping_url(value: str) -> bool:
-    """True for one printable http(s) URL with a host and without user info or a fragment."""
+    """True for one printable https URL with a host and without user info or a fragment."""
     if not value.isprintable() or " " in value or "#" in value:
         return False
     try:
@@ -287,7 +287,7 @@ def _is_ping_url(value: str) -> bool:
         _ = parts.port  # raises ValueError if the port is not a valid number
     except ValueError:
         return False
-    return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+    return parts.scheme == "https" and bool(parts.hostname) and "@" not in parts.netloc
 
 
 def _check_ping_url(value: str, variable: str) -> str:
@@ -295,7 +295,7 @@ def _check_ping_url(value: str, variable: str) -> str:
     if not _is_ping_url(value):
         raise CredentialError(
             f"The ping URL {variable} is not valid. It must be a single line starting with "
-            "http:// or https://, with a host and without a user name, password, space or "
+            "https://, with a host and without a user name, password, space or "
             "fragment (#)"
         )
     return value
