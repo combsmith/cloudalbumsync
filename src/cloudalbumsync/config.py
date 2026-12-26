@@ -56,6 +56,7 @@ VALID_HOLD_POLICIES = frozenset({"pause", "flush_only", "full"})
 PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
 NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
 MAX_IMMICH_PAGE_SIZE = 1000  # Immich rejects larger search pages
+DEFAULT_FULL_RECONCILE_INTERVAL_HOURS = 24
 
 
 def _expand_path(raw: Any, label: str) -> Path:
@@ -167,6 +168,15 @@ def _check_page_size(val: Any) -> int:
     return val
 
 
+def _check_full_reconcile_interval(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ConfigError(
+            "immich.full_reconcile_interval_hours must be a whole number of hours, 0 or more, "
+            f"got {val!r}"
+        )
+    return val
+
+
 def _parse_immich(raw: dict[str, Any], default_account: str) -> ImmichConfig:
     mode = str(raw.get("mode", "immich_api")).strip()
     if mode not in VALID_IMMICH_MODES:
@@ -192,6 +202,9 @@ def _parse_immich(raw: dict[str, Any], default_account: str) -> ImmichConfig:
             raw.get("expect_readonly_mount", True), "immich.expect_readonly_mount"
         ),
         page_size=_check_page_size(raw.get("page_size", MAX_IMMICH_PAGE_SIZE)),
+        full_reconcile_interval_hours=_check_full_reconcile_interval(
+            raw.get("full_reconcile_interval_hours", DEFAULT_FULL_RECONCILE_INTERVAL_HOURS)
+        ),
     )
 
 
@@ -409,6 +422,10 @@ immich:
   expect_readonly_mount: true
   # Assets fetched per search request (1 to 1000). Lower it if large responses time out.
   page_size: 1000
+  # Hours between full sweeps, which reread every album. Runs in between reread only changed
+  # albums and never remove photos from Photos albums, so a removal made in Immich reaches
+  # Photos at the next full sweep. 0 makes every run a full sweep.
+  full_reconcile_interval_hours: 24
 
 photos:
   library_path: "~/Pictures/Photos Library.photoslibrary"

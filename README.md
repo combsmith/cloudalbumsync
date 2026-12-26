@@ -100,11 +100,11 @@
 | `cas setup [--answers FILE]` | Ask for each setting, validate, check the NAS and Immich, and write `config.yaml` plus the `secrets.env` API key (both mode `0600`) |
 | `cas init` | Write starter `~/.config/cloudalbumsync/config.yaml` (mode `0600`) |
 | `cas --profile NAME <command>` | Run a command for a [named profile](#several-photos-libraries-profiles) |
-| `cas sync [--dry-run] [--ignore-pause]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
+| `cas sync [--dry-run] [--ignore-pause] [--full-reconcile]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
 | `cas export [--dry-run] [--ignore-pause]` | Run Phase 1 local APFS spool export only |
 | `cas transfer [--dry-run]` | Run Phase 2 `openrsync` NAS transfer and TOCTOU-safe prune |
-| `cas flush [--dry-run] [--ignore-pause]` | Run one reconnect drain tick and opportune bridge tick (scheduled every 30 minutes by the LaunchAgent) |
-| `cas bridge [--dry-run]` | Run Phase 3 metadata reconciliation and Photos write-back |
+| `cas flush [--dry-run] [--ignore-pause] [--full-reconcile]` | Run one reconnect drain tick and opportune bridge tick (scheduled every 30 minutes by the LaunchAgent) |
+| `cas bridge [--dry-run] [--full-reconcile]` | Run Phase 3 metadata reconciliation and Photos write-back |
 | `cas pause [--hours N \| --indefinite] [--reason TEXT]` | Hold `sync`, `export` and `flush`, including scheduled runs, for 4 hours, `N` hours, or until `cas resume` |
 | `cas resume` | Clear the saved pause |
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
@@ -114,6 +114,24 @@
 | `cas launchd {render,install,uninstall,status}` | Manage `Aqua` LaunchAgents; `install` also records the Python binary that holds your privacy grants |
 
 If a Python upgrade changes that binary, `cas doctor` lists what to grant again under Privacy & Security, and `cas status` and SwiftBar show a warning until you run `cas launchd install` again.
+
+## Full Sweeps and Incremental Ticks
+
+In `immich_api` mode, each bridge run is one of two kinds, shown as `sweep` in its JSON output:
+
+- A `full` sweep reads every Immich album and also removes photos from Photos albums when they left the Immich album.
+- An `incremental` tick reads only the albums that changed since the last run. It adds photos, keywords and favorites, but never removes photos from albums.
+
+**A removal made in Immich therefore reaches Photos at the next full sweep, by default up to about a day later.** Anything you delete in Photos is still noticed on every run and is not added back.
+
+```yaml
+immich:
+  full_reconcile_interval_hours: 24   # 0 makes every run a full sweep
+```
+
+A full sweep also runs when there is no usable saved state, or when the Immich URL, `external_root`, managed prefixes or `protected_albums` changed. To apply removals now, run `cas bridge --full-reconcile`; add `--dry-run` to only count the planned changes. A scheduled full sweep that fails is tried again on the next run. If a run you forced with `--full-reconcile` fails, pass the flag again.
+
+`jsonl_queue` mode has no sweeps: removals requested through the queue are applied on every run.
 
 ## Several Photos Libraries (Profiles)
 

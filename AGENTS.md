@@ -32,6 +32,7 @@ This file is the single source of project-specific agent instructions, complemen
 - `src/cloudalbumsync/remote_probe.py`: Opt-in `--probe-remote` NAS probe with a fixed read-only remote program allow-list, a shared 20-second SSH time budget, and probe results free of host, user, and remote path.
 - `src/cloudalbumsync/remote_sample.py`: Pure helpers for the probe's weekly rotating archive sample (selection, path screening, size-bounded batches, GNU/BusyBox/FreeBSD `stat` parsing, example-path redaction).
 - `src/cloudalbumsync/ledger.py`, `immich.py`, `reconciler.py`, `photos_jxa.py`: NFC `export.db` path index, dual `immich_api`/`jsonl_queue` intake, two-phase WAL-lag confirmation, tombstones, non-interpolated JXA batches, and PhotoKit removal wrapper.
+- `src/cloudalbumsync/bridge_state.py`: `bridge_sync_state.json` (last full sweep, config fingerprint, album membership cache without names or paths) and the pure full-or-incremental decision; only full sweeps plan album removals.
 - `src/cloudalbumsync/health.py`, `notify.py`, `launchd.py`, `sandbox.py`, `mcp_server.py`, `cli.py`: Four-layer observability, `Aqua` LaunchAgents, sandbox demo, and read-only `stdio` MCP server.
 - `src/cloudalbumsync/templates/`: `AlbumRemoveHelper.swift`, `NetworkCostHelper.swift`, `swiftbar.15m.sh`, and CSP-protected `dashboard.html`.
 
