@@ -345,3 +345,14 @@ def test_flush_agent_requires_matching_config(tmp_path: Path) -> None:
         assert start_flush_agent(mine) is False
         run.assert_not_called()
         assert start_flush_agent(other) is True
+
+
+@pytest.mark.parametrize("root", [["cas", "--config", "x"], {"ProgramArguments": "oops"}])
+def test_flush_agent_config_ignores_non_dict_plist(tmp_path: Path, root: Any) -> None:
+    import plistlib
+
+    from cloudalbumsync.launchd import _agent_config
+
+    plist = tmp_path / "a.plist"
+    plist.write_bytes(plistlib.dumps(root))
+    assert _agent_config(plist) is None

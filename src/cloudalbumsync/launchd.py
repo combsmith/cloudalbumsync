@@ -377,7 +377,12 @@ def _agent_config(plist: Path) -> str | None:
         data = plistlib.loads(plist.read_bytes())
     except (OSError, plistlib.InvalidFileException, ValueError):
         return None
-    argv = [str(a) for a in data.get("ProgramArguments", [])]
+    if not isinstance(data, dict):
+        return None
+    args = data.get("ProgramArguments", [])
+    if not isinstance(args, list):
+        return None
+    argv = [str(a) for a in args]
     for i, arg in enumerate(argv[:-1]):
         if arg == "--config":
             return argv[i + 1]
