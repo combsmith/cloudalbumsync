@@ -124,7 +124,7 @@ def _patch_client(handler: Handler) -> Any:
 
 def _fetch(cfg: AppConfig, handler: Handler) -> tuple[list[dict[str, object]], frozenset[str]]:
     with (
-        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
+        patch("cloudalbumsync.cli.resolve_config_api_key", return_value="tok_ok"),
         _patch_client(handler),
     ):
         return _fetch_bridge_records(cfg)
@@ -281,7 +281,7 @@ def test_membership_error_raises_before_writeback(tmp_path: Path) -> None:
         patch("cloudalbumsync.cli.verify_system_photo_library", return_value=None),
         patch("cloudalbumsync.cli.check_photos_automation_tcc", return_value=None),
         patch("cloudalbumsync.cli.refresh_photos_snapshot", return_value=({}, True, True)),
-        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
+        patch("cloudalbumsync.cli.resolve_config_api_key", return_value="tok_ok"),
         patch("cloudalbumsync.cli.apply_jxa_batches") as jxa,
         patch("cloudalbumsync.cli.run_photokit_removals") as photokit,
         _patch_client(handler),
@@ -298,7 +298,7 @@ def test_run_bridge_phase_warns_about_unverified_albums(tmp_path: Path) -> None:
     with (
         patch("cloudalbumsync.cli.verify_system_photo_library", return_value=None),
         patch("cloudalbumsync.cli.check_photos_automation_tcc", return_value=None),
-        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
+        patch("cloudalbumsync.cli.resolve_config_api_key", return_value="tok_ok"),
         _patch_client(_v3_server(albums, {})),
     ):
         result = _run_bridge_phase(cfg, dry_run=True)

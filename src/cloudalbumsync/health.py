@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import shutil
 import time
@@ -10,15 +11,24 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from . import remote_probe
 from .canary import check_osxphotos_cli, verify_photos_library_schema
 from .config import load_config
-from .exceptions import CanaryFailedError, PauseStateError
+from .credentials import resolve_config_api_key
+from .exceptions import (
+    CanaryFailedError,
+    CloudAlbumSyncError,
+    ImmichApiError,
+    PauseStateError,
+)
 from .immich import (
     NO_LIVE_ASSETS,
     OFFLINE_SPIKE,
     PATH_MISMATCH,
     ImmichCanary,
+    ImmichClient,
     load_immich_canary,
 )
 from .ledger import ProvenanceLedger
@@ -37,7 +47,12 @@ from .remote_probe import Runner
 from .remote_sample import redact_drift
 from .run_gate import ExportHold, load_export_hold
 from .sandbox import sandbox_health_report
-from .sanitizers import redact_literal_tokens, redact_sensitive_text, swiftbar_safe_text
+from .sanitizers import (
+    redact_literal_tokens,
+    redact_sensitive_text,
+    swiftbar_safe_text,
+    terminal_safe_text,
+)
 from .spool import dir_size_bytes
 from .sync_db import SyncStateStore
 from .tcc_identity import (
@@ -328,13 +343,15 @@ def run_doctor(
     *,
     redact: bool = False,
     probe_remote: bool = False,
+    probe_immich: bool = False,
     runner: Runner | None = None,
     identity: IdentityComparison | None = None,
 ) -> dict[str, Any]:
     """Run local diagnostic checks and optionally scrub identifiers/secrets/UUIDs.
 
-    SSH is only started when `probe_remote` is set. The interpreter identity is only compared
-    here, never saved: the read-only MCP server calls this function too.
+    SSH is only started when `probe_remote` is set, and Immich is only contacted when
+    `probe_immich` is set. The interpreter identity is only compared here, never saved: the
+    read-only MCP server calls this function too.
     """
     if identity is None:
         identity = check_identity(config.state_dir)
@@ -353,6 +370,8 @@ def run_doctor(
     checks["tcc_identity"] = doctor_check(identity)
     checks["network_policy"] = network_policy_check(config.state_dir, config.network)
     checks["profile_isolation"] = _isolation_check(config)
+    if probe_immich:
+        checks["immich_account"] = _immich_account_check(config, redact=redact)
     nas_probe = (
         remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
     )
@@ -364,6 +383,71 @@ def run_doctor(
     if redact:
         return dict(_redact_obj(report, _configured_literals(config)))
     return report
+
+
+_UNSENDABLE_HINT = (
+    "The request could not be sent; check immich.url and that the API key has no "
+    "unusual characters."
+)
+
+
+def _immich_account_check(config: AppConfig, *, redact: bool) -> dict[str, str]:
+    """Doctor entry for the Immich account that owns the configured API key."""
+    if config.immich.mode != "immich_api":
+        hint = f"immich.mode is {config.immich.mode}, so no Immich API key is used."
+        return {"state": "not_applicable", "hint": hint}
+    try:
+        api_key = resolve_config_api_key(config)
+    except (CloudAlbumSyncError, OSError, ValueError) as exc:
+        return {"state": "no_key", "hint": f"No usable API key: {terminal_safe_text(exc)}"}
+    if not api_key:
+        hint = "No Immich API key is stored for this configuration; see secrets_file in its config."
+        return {"state": "no_key", "hint": hint}
+    try:
+        with ImmichClient(
+            config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
+        ) as client:
+            user = client.get_current_user()
+    except ImmichApiError as exc:
+        return _immich_account_failure(exc)
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return {"state": "error", "hint": _UNSENDABLE_HINT}
+    digest = hashlib.sha256(user.id.encode("utf-8", "replace")).hexdigest()
+    check = {
+        "state": "ok",
+        "hint": "Check that this account owns the Immich external library of this configuration.",
+        # Hash of the random account id, never of the email, which could be guessed.
+        "fingerprint": digest[:12],
+    }
+    if not redact:
+        for field, value in (("name", user.name), ("email", user.email)):
+            check[field] = terminal_safe_text(value).replace(api_key, "<REDACTED>")
+    return check
+
+
+def _immich_account_failure(exc: ImmichApiError) -> dict[str, str]:
+    """State and fixed hint for a failed request; the error text could quote the API key."""
+    cause = exc.__cause__
+    if exc.status_code == 401:
+        state, hint = "rejected", "Immich rejected the API key (HTTP 401); create a new one."
+    elif exc.status_code == 403:
+        state = "not_permitted"
+        hint = (
+            "The API key lacks the user.read permission (HTTP 403). Syncing does not need it, "
+            "so the key can still work; add user.read to see the account."
+        )
+    elif isinstance(cause, (httpx.LocalProtocolError, httpx.UnsupportedProtocol)):
+        state, hint = "error", _UNSENDABLE_HINT
+    elif isinstance(cause, httpx.TransportError):
+        state = "unreachable"
+        hint = "Could not connect to Immich; check immich.url, the network and the certificate."
+    elif exc.status_code is not None and exc.status_code >= 400:
+        state = "error"
+        hint = f"Immich answered HTTP {exc.status_code}; check immich.url and the server log."
+    else:
+        state = "error"
+        hint = "The answer was not an Immich account; check that immich.url points to Immich."
+    return {"state": state, "hint": hint}
 
 
 def _isolation_check(config: AppConfig) -> dict[str, Any]:

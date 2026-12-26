@@ -223,7 +223,7 @@ def test_cli_immich_api_fetch_and_bridge_disabled(tmp_path: Path) -> None:
     fake_client.get_album.return_value = {"assets": [asset]}
     fake_client.search_external_assets.return_value = AssetPage([asset, albumless], None)
     with (
-        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
+        patch("cloudalbumsync.cli.resolve_config_api_key", return_value="tok_ok"),
         patch("cloudalbumsync.cli.ImmichClient", return_value=fake_client),
     ):
         recs, _unverified = _fetch_bridge_records(cfg)
@@ -234,14 +234,14 @@ def test_cli_immich_api_fetch_and_bridge_disabled(tmp_path: Path) -> None:
     # An asset that left its last album is still enumerated, with an explicit empty album set.
     fake_client.get_album.return_value = {"assets": []}
     with (
-        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
+        patch("cloudalbumsync.cli.resolve_config_api_key", return_value="tok_ok"),
         patch("cloudalbumsync.cli.ImmichClient", return_value=fake_client),
     ):
         recs, _unverified = _fetch_bridge_records(cfg)
     assert recs[0]["albums"] == []
 
     with (
-        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value=None),
+        patch("cloudalbumsync.cli.resolve_config_api_key", return_value=None),
         pytest.raises(CloudAlbumSyncError),
     ):
         _fetch_bridge_records(cfg)

@@ -229,7 +229,7 @@ def _warnings(tmp_path: Path, edit: Callable[[Path], None] | None = None, **immi
     with (
         patch("cloudalbumsync.cli.verify_system_photo_library"),
         patch("cloudalbumsync.cli.check_photos_automation_tcc"),
-        patch("cloudalbumsync.cli.resolve_immich_api_key", return_value="tok_ok"),
+        patch("cloudalbumsync.cli.resolve_config_api_key", return_value="tok_ok"),
         patch("cloudalbumsync.cli.ImmichClient", side_effect=factory),
     ):
         return " ".join(_run_bridge_phase(cfg, dry_run=True).warnings)
