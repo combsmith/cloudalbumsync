@@ -118,10 +118,15 @@ Write down anything that differs. These logs are not redacted, so do not post th
 
    Expected: two `Installed` lines, then `true` for both jobs.
 
-8. Start the scheduled sync once now, so that you can answer any permission request while you are at the Mac. Wait two minutes, then read its logs:
+8. Start the scheduled sync once now, so that you can answer any permission request while you are at the Mac:
 
    ```bash
    launchctl kickstart "gui/$(id -u)/com.combsmith.cloudalbumsync.sync"
+   ```
+
+   Wait two minutes, then read its logs:
+
+   ```bash
    tail -n 40 "$HOME/Library/Application Support/CloudAlbumSync/logs/com.combsmith.cloudalbumsync.sync.out.log"
    tail -n 5 "$HOME/Library/Application Support/CloudAlbumSync/logs/com.combsmith.cloudalbumsync.sync.err.log"
    ```
