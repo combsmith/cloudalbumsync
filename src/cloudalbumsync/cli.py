@@ -117,6 +117,7 @@ from .profiles import (
 from .reconciler import reconcile_operations
 from .remote_probe import load_saved_probe, probe_remote, save_probe
 from .restore_check import render_report
+from .restore_verify import verify_archive
 from .run_gate import (
     AUTOMATIC_HOLD_STATUSES,
     EXPORT_HOLD_FILE,
@@ -271,12 +272,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     restore_p = sub.add_parser(
-        "restore", help="Show what the archive could restore (sandbox data only in this version)."
+        "restore", help="Check what the archive on the NAS could restore; changes nothing."
     )
     restore_p.add_argument(
         "--verify", action="store_true", required=True, help="Compare only; nothing is restored."
     )
-    restore_p.add_argument("--sandbox", action="store_true", help="Use made-up data.")
+    restore_p.add_argument(
+        "--sandbox", action="store_true", help="Use made-up data, without a config file or network."
+    )
     restore_p.add_argument("--json", action="store_true", help="List every missing item as JSON.")
 
     ld = sub.add_parser(
@@ -861,16 +864,14 @@ def _handle_doctor(args: argparse.Namespace) -> None:
         print(f"Note: {problem}", file=sys.stderr)
 
 
-def _handle_restore(args: argparse.Namespace) -> None:
-    if not args.sandbox:
-        raise ConfigError(
-            "This version only supports the sandbox. Run 'cas restore --verify --sandbox'."
-        )
-    report = sandbox_restore_report()
+def _handle_restore(args: argparse.Namespace) -> int:
+    """Print the restore check; return 1 if a checked field has a gap (never for the sandbox)."""
+    report = sandbox_restore_report() if args.sandbox else verify_archive(load_config(args.config))
     if args.json:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     else:
         sys.stdout.write(render_report(report))
+    return 0 if report.sandbox or report.complete else 1
 
 
 _BENIGN_CHECK_STATES = frozenset({"ok", "not_available", "not_applicable"})
@@ -1377,8 +1378,7 @@ def main(argv: list[str] | None = None) -> int:
             _handle_doctor(args)
             return 0
         if args.command == "restore":
-            _handle_restore(args)
-            return 0
+            return _handle_restore(args)
         if args.command == "launchd":
             if args.launchd_cmd == "run-flush":
                 return _run_flush(args, profile)

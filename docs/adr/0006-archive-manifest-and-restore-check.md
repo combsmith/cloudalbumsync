@@ -68,10 +68,11 @@ Each asset has these fields:
 - One item is: for files, one photo with all its recorded files; for keywords, one photo and keyword; for favorites, one photo that is a favorite in Photos; for albums, one photo and album, compared by folders and title.
 - Percentages are rounded down, so 100% means that everything was recovered. A field without items has no percentage.
 - An item that could not be checked is counted as not verified, never as recovered. Unknown metadata recovers nothing, so the albums and favorite of that photo are missing; its keywords can still come from the sidecar. A photo without recorded files is missing.
+- A file that exists but is empty is missing.
 - A photo is missing as soon as one of its files is, even if another file could not be checked.
 - A keyword that was not found is missing if every sidecar of the photo was read or is known to be absent, and not verified otherwise.
 - An album that Photos reports without its folders is not verified, because a title alone does not prove a match.
-- Photos that are not archived yet are shown as a separate count and do not lower a percentage. Extra items in the archive do not lower one either.
+- Photos that are not archived yet are shown as a separate count and do not lower a percentage. Extra items in the archive do not lower one either; the files of photos that left the library are looked up too, and shown as a separate count.
 
 ### 6. Who can read it
 
