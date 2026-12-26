@@ -153,8 +153,8 @@ def _run_watched_attempt(
     """Run one export attempt with `PYTHONUNBUFFERED=1` and zero-progress watchdog.
 
     Returns `(outcome, uuid_or_reason)` where outcome is one of:
-    `ok`, `timeout_cap`, `paused_user`, `paused_power`, `paused_disk_guard`,
-    `stalled_online`, `stalled_offline`, `failed`.
+    `ok`, `timeout_cap`, `paused_user`, `paused_power`, `paused_network`,
+    `paused_disk_guard`, `stalled_online`, `stalled_offline`, `failed`.
     """
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
@@ -363,7 +363,7 @@ def run_spool_export(
     """Execute Phase 1 local spool export with disk guard, dynamic skip list, and watchdog.
 
     `gate` is re-checked on the disk guard interval; a hold stops the export with the
-    gate's status (`paused_user` or `paused_power`).
+    gate's status (`paused_user`, `paused_power` or `paused_network`).
     """
     ok, detail = check_disk_guard(config)
     if not ok:

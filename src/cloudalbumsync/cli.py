@@ -138,7 +138,8 @@ def _build_parser() -> argparse.ArgumentParser:
             p.add_argument(
                 "--ignore-pause",
                 action="store_true",
-                help="Run despite `cas pause` or the power policy; the saved pause is kept.",
+                help="Run despite `cas pause` or the power and network policies; "
+                "the saved pause is kept.",
             )
 
     pause_p = sub.add_parser("pause", help="Save a pause (4 hours unless told otherwise).")
@@ -605,10 +606,17 @@ class _GateCheck:
     def __init__(self, cfg: AppConfig) -> None:
         self._cfg = cfg
         self.last = RunGate(mode="full")
+        self._first = True
 
     def __call__(self) -> RunGate:
+        # Only the check at the start may compile: later ones run while an export is watched.
+        compile_helper, self._first = self._first, False
         self.last = evaluate_run_gate(
-            self._cfg.state_dir, now_ts=time.time(), power=self._cfg.power
+            self._cfg.state_dir,
+            now_ts=time.time(),
+            power=self._cfg.power,
+            network=self._cfg.network,
+            compile_helper=compile_helper,
         )
         return self.last
 

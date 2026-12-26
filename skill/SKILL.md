@@ -39,3 +39,7 @@ Walk the user through each gate in order without asking them to paste API keys o
    - By default (`power.on_battery: flush_only`), `cas sync` on battery skips the export but still runs the transfer and bridge, and `cas export` does nothing. Use `pause` to hold `sync`, `export` and `flush` completely, or `full` to run as on AC power.
    - `power.respect_low_power_mode: true` (default) applies at least `flush_only` in Low Power Mode, even on AC power.
    - Held phases report `paused_power` and exit 0. For a first sync on battery, plug the Mac in or add `--ignore-pause`, which overrides the power settings for that run.
+10. **Hotspots and Low Data Mode:**
+    - By default (`network.on_expensive: flush_only`), exports also wait on a phone hotspot and on networks with Low Data Mode turned on, even on AC power. `pause` and `full` work as for `power.on_battery`; held phases report `paused_network` and exit 0, and `--ignore-pause` overrides the setting for one run.
+    - Ordinary hotel Wi-Fi is not detected. Have the user turn on Low Data Mode for that network (System Settings → Wi-Fi → Details) to hold exports there.
+    - This needs the Xcode Command Line Tools (`xcode-select --install`). If `cas doctor` shows `network_policy` as `not_available`, the setting is not active; the next `cas sync`, `cas export` or `cas flush` compiles the helper once the tools are installed.

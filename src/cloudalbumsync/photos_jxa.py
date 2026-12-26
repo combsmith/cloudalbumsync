@@ -10,7 +10,6 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +25,7 @@ from .ledger import (
     _latest_entries_by_op,
 )
 from .models import AppConfig, LedgerEntry, PhotoSnapshotItem, WritebackOperation
+from .swift_helper import SwiftHelper, compile_swift_helper
 
 SNAPSHOT_FILE = "photos_snapshot.json"
 SNAPSHOT_SHA_FILE = "photos_snapshot.sha256"
@@ -582,59 +582,18 @@ HELPER_INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
+ALBUM_REMOVE_HELPER = SwiftHelper(
+    template="AlbumRemoveHelper",
+    binary_prefix="cas-album-remove",
+    info_plist=HELPER_INFO_PLIST,
+)
+
+
 def compile_album_remove_helper(state_dir: Path) -> Path:
     """Compile the bundled PhotoKit Swift helper into a SHA-keyed 0700 cache dir."""
-    swift_src = (
-        files("cloudalbumsync.templates")
-        .joinpath("AlbumRemoveHelper.swift")
-        .read_text(encoding="utf-8")
+    return compile_swift_helper(
+        state_dir, ALBUM_REMOVE_HELPER, find_swiftc=lambda: resolve_trusted_binary("swiftc")
     )
-    digest = hashlib.sha256(f"{swift_src}\n{HELPER_INFO_PLIST}".encode()).hexdigest()[:12]
-    bin_dir = state_dir.resolve() / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(bin_dir, 0o700)
-    helper_bin = bin_dir / f"cas-album-remove-{digest}"
-    if helper_bin.exists():
-        return helper_bin
-    swiftc = resolve_trusted_binary("swiftc")
-    src_name = f"AlbumRemoveHelper-{digest}.swift"
-    plist_name = f"AlbumRemoveHelper-{digest}.Info.plist"
-    with PinnedDir(bin_dir) as pinned:
-        src_path = pinned.write_atomic(src_name, swift_src, mode=0o600)
-        plist_path = pinned.write_atomic(plist_name, HELPER_INFO_PLIST, mode=0o600)
-        cmd = [swiftc, "-warnings-as-errors", str(src_path)]
-        if sys.platform == "darwin":
-            cmd.extend(
-                [
-                    "-Xlinker",
-                    "-sectcreate",
-                    "-Xlinker",
-                    "__TEXT",
-                    "-Xlinker",
-                    "__info_plist",
-                    "-Xlinker",
-                    str(plist_path),
-                ]
-            )
-        cmd.extend(["-o", str(helper_bin)])
-        try:
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
-        finally:
-            pinned.unlink(src_name, missing_ok=True)
-            pinned.unlink(plist_name, missing_ok=True)
-    if proc.returncode != 0:
-        raise MetadataBridgeError(
-            f"swiftc failed compiling AlbumRemoveHelper: {proc.stderr.strip()[:400]}"
-        )
-    os.chmod(helper_bin, 0o700)
-    return helper_bin
 
 
 def _removal_request(

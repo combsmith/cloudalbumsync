@@ -14,7 +14,7 @@ import yaml
 from cloudalbumsync.cli import _run_bridge_phase, main
 from cloudalbumsync.config import load_config, render_default_config, starter_settings
 from cloudalbumsync.exceptions import ConfigError, SystemLibraryMismatchError, UnsafePathError
-from cloudalbumsync.models import PowerConfig, SpoolRunResult, TransferRunResult
+from cloudalbumsync.models import NetworkConfig, PowerConfig, SpoolRunResult, TransferRunResult
 
 DETECT = "cloudalbumsync.config.detect_system_photo_library"
 
@@ -189,6 +189,43 @@ def test_invalid_on_battery_is_rejected(tmp_path: Path, bad: str) -> None:
 def test_invalid_respect_low_power_mode_is_rejected(tmp_path: Path, bad: str) -> None:
     with pytest.raises(ConfigError, match=r"power\.respect_low_power_mode must be a YAML bool"):
         load_config(_power_cfg(tmp_path.resolve(), f"  respect_low_power_mode: {bad}\n"))
+
+
+# --------------------------------------------------------------------------- network policy
+
+
+def _network_cfg(root: Path, on_expensive: str) -> Path:
+    line = "  on_expensive: flush_only\n"
+    starter = render_default_config()
+    assert starter.count(line) == 1
+    return _write_cfg(
+        root / "network.yaml", starter.replace(line, f"  on_expensive: {on_expensive}\n")
+    )
+
+
+def test_network_section_is_optional_and_defaults_to_flush_only(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    settings = starter_settings()
+    assert settings.pop("network") == {"on_expensive": "flush_only"}
+    assert NetworkConfig() == NetworkConfig(on_expensive="flush_only")
+    assert load_config(_write_cfg(root / "n.yaml", yaml.safe_dump(settings))).network == (
+        NetworkConfig()
+    )
+    settings["network"] = ["full"]
+    with pytest.raises(ConfigError, match="'network' must be a mapping"):
+        load_config(_write_cfg(root / "list.yaml", yaml.safe_dump(settings)))
+
+
+@pytest.mark.parametrize("on_expensive", ["pause", "flush_only", "full"])
+def test_network_setting_is_read(tmp_path: Path, on_expensive: str) -> None:
+    config = load_config(_network_cfg(tmp_path.resolve(), on_expensive))
+    assert config.network.on_expensive == on_expensive
+
+
+@pytest.mark.parametrize("bad", ["on", "off", "null", "1", "[full]", "Full", '"full "', "stop"])
+def test_invalid_on_expensive_is_rejected(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(ConfigError, match=r"network\.on_expensive must be one of"):
+        load_config(_network_cfg(tmp_path.resolve(), bad))
 
 
 # --------------------------------------------------------------------------- write-back default

@@ -193,6 +193,29 @@ A held phase prints the status `paused_power`, and the command exits 0 with no n
 
 `cas launchd install` schedules the export once a day, so a laptop that is always unplugged at that hour would stop backing up new photos. After a hold, `cas status`, SwiftBar, the HTML dashboard and MCP `cas_health_status` therefore start the spool line with a notice such as `exports held since 2026-12-25 (on battery or in Low Power Mode)`, dated in UTC. Once the first held export is 7 days old, the spool layer changes to `warn`. The notice goes away when an export finishes or reaches its runtime limit: run `cas export` on AC power with Low Power Mode off, or `cas export --ignore-pause` at any time.
 
+### Hotspots and Low Data Mode
+
+Exports also wait while macOS marks the current connection as metered, even when the Mac is plugged in, so a scheduled sync does not use up your data plan:
+
+```yaml
+network:
+  on_expensive: flush_only
+```
+
+`on_expensive` takes the same values as `on_battery` above and holds the same phases: `flush_only` (default) downloads nothing but still sends already exported photos to the NAS, `pause` does nothing, and `full` turns the rule off.
+
+| Connection | Held? |
+| --- | --- |
+| Phone hotspot that macOS marks as expensive | Yes |
+| Any network with Low Data Mode turned on | Yes |
+| Ordinary hotel, café or other Wi-Fi | Only if you turn on Low Data Mode for that network |
+
+macOS cannot tell that hotel Wi-Fi is slow or limited. To hold exports there, open System Settings → Wi-Fi, click **Details** next to the network, and turn on **Low Data Mode**.
+
+A held phase prints the status `paused_network` and exits 0 with no notification. Moving to such a connection during an export stops the export within about 30 seconds. If battery and network rules both apply, the strictest wins. `--ignore-pause` overrides this setting too, and `cas transfer`, `cas bridge` and every `--dry-run` are never held. `cas status` shows the same notice as for a power hold, with the reason `on a hotspot or in Low Data Mode`, and warns after 7 days.
+
+The check uses a small Swift helper that `cas sync`, `cas export` or `cas flush` compiles once, so it needs the Xcode Command Line Tools (`xcode-select --install`). Without them, or if the helper fails, exports are not held on metered connections; this check never opens Apple's install dialog. The `network_policy` check in `cas doctor` says when there is no compiled helper. The helper reports only whether the connection is expensive or constrained, never network names or addresses.
+
 ## Read-Only MCP Server
 
 Start the `stdio`-only MCP server (no HTTP listener exposed):
