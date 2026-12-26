@@ -827,9 +827,7 @@ def main(argv: list[str] | None = None) -> int:
             if check_gate is not None:
                 # A pause or power change may have happened while this run waited for its turn.
                 held = check_gate()
-                if held.mode == "pause" or (
-                    held.mode == "flush_only" and args.command == "export"
-                ):
+                if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
                     _print_held_run(args.command, held)
                     return 0
             if args.command == "sync" and held.mode == "flush_only":
