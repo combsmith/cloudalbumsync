@@ -9,9 +9,10 @@ import math
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable, Collection, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 from ._safe_io import PinnedDir
 from .album_paths import has_album_prefix
@@ -99,10 +100,12 @@ from .run_gate import (
     evaluate_run_gate,
     save_export_hold,
 )
+from .sandbox import SANDBOX_STACK_RECORDS, SANDBOX_UNSTACKED_IDS
 from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .schema_fingerprint import render_schema_fingerprint
 from .setup_wizard import FinalChecks, run_setup
 from .spool import run_spool_export
+from .stacks import StackKind, plan_stacks
 from .sync_db import SyncStateStore, load_current_signatures
 from .tcc_identity import BaselineStatus, check_identity, load_baseline, record_baseline
 from .transfer import run_transfer
@@ -111,6 +114,10 @@ _PAUSABLE_COMMANDS = ("sync", "export", "flush")
 # Export results that end a recorded hold: the export made all the progress one run allows.
 _HOLD_CLEARING_STATUSES = frozenset({"ok", "capped_runtime"})
 _BRIDGE_COMMANDS = ("sync", "flush", "bridge")
+_MATCHED_NOTHING_WARNING = (
+    "The Immich scan matched no assets although export.db has entries, so nothing was "
+    "planned; check immich.external_root and that Immich has scanned the library."
+)
 _PROBE_HELP = (
     "Also run a read-only SSH probe of the NAS "
     "(reachability, marker, free space, sample of archived files)."
@@ -172,6 +179,17 @@ def _build_parser() -> argparse.ArgumentParser:
                 "--full-reconcile",
                 action="store_true",
                 help="Reread every Immich album now and apply album removals (immich_api mode).",
+            )
+        if name == "bridge":
+            p.add_argument(
+                "--plan-stacks",
+                action="store_true",
+                help="Only count the photos that Immich shows more than once; changes nothing.",
+            )
+            p.add_argument(
+                "--sandbox",
+                action="store_true",
+                help="With --plan-stacks: use synthetic data, without a config file or network.",
             )
 
     pause_p = sub.add_parser("pause", help="Save a pause (4 hours unless told otherwise).")
@@ -357,10 +375,7 @@ def _bridge_warnings(
             f"skipped album removals for: {names}"
         )
     if matched_nothing:
-        warnings.append(
-            "The Immich scan matched no assets although export.db has entries, so nothing was "
-            "planned; check immich.external_root and that Immich has scanned the library."
-        )
+        warnings.append(_MATCHED_NOTHING_WARNING)
     return tuple(warnings)
 
 
@@ -601,18 +616,26 @@ def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
 
 
 def _iter_external_assets(
-    client: ImmichClient, immich: ImmichConfig, *, updated_since: str | None = None
+    client: ImmichClient,
+    immich: ImmichConfig,
+    *,
+    updated_since: str | None = None,
+    unstacked_only: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    """Page through the external-library assets, all or those updated since a time."""
+    """Page through the external-library assets: all, those updated since a time, or unstacked."""
     token: str | None = None
-    changed_only = {} if updated_since is None else {"updated_since": updated_since}
+    limits: dict[str, Any] = {}
+    if updated_since is not None:
+        limits["updated_since"] = updated_since
+    if unstacked_only:
+        limits["unstacked_only"] = True
     max_pages = math.ceil(MAX_SCAN_ASSETS / immich.page_size)
     for _ in range(max_pages):
         page = client.search_external_assets(
             external_root=immich.external_root,
             token=token,
             size=immich.page_size,
-            **changed_only,
+            **limits,
         )
         yield from page.items
         token = page.next_token
@@ -628,6 +651,86 @@ def _asset_keywords(asset: dict[str, Any]) -> list[str]:
         if isinstance(value, str) and value:
             keywords.add(value)
     return sorted(keywords)
+
+
+def _check_plan_stacks_flags(args: argparse.Namespace) -> None:
+    if args.plan_stacks and (args.dry_run or args.full_reconcile):
+        raise ConfigError("--plan-stacks cannot be combined with --dry-run or --full-reconcile")
+    if args.sandbox and not args.plan_stacks:
+        raise ConfigError("cas bridge --sandbox needs --plan-stacks")
+
+
+def _stack_report(
+    records: Collection[dict[str, Any]],
+    unstacked_ids: Collection[str],
+    *,
+    requests: int = 0,
+    warnings: tuple[str, ...] = (),
+    sandbox: bool = False,
+) -> dict[str, Any]:
+    """Run the stack planner and return counts only: no names, paths, UUIDs or asset IDs."""
+    plan = plan_stacks(records, unstacked_ids)
+    kinds = Counter(group.kind for group in plan.groups)
+    return {
+        "matched_assets": len({rec["asset_id"] for rec in records}),
+        "distinct_photos": len({rec["uuid"] for rec in records}),
+        "multi_asset_photos": plan.multi_asset_photos,
+        "stacks_to_create": {kind: kinds[kind] for kind in get_args(StackKind)},
+        "extra_timeline_items": plan.removable_items,
+        "skipped_photos": {
+            "already_stacked": plan.already_stacked,
+            "mixed_owner": plan.mixed_owner,
+            "mixed_favorite": plan.mixed_favorite,
+        },
+        "immich_requests": requests,
+        "sandbox": sandbox,
+        "warnings": list(warnings),
+    }
+
+
+def _plan_library_stacks(config: AppConfig) -> dict[str, Any]:
+    """Count duplicate timeline items in the external library without changing anything.
+
+    Takes no lock and never opens the Photos library, so it also works with write-back off.
+    """
+    if config.immich.mode != "immich_api":
+        raise ConfigError(
+            f"--plan-stacks needs immich.mode immich_api, but it is {config.immich.mode}"
+        )
+    export_db = config.state_dir / "export.db"
+    if not export_db.exists():
+        raise CloudAlbumSyncError(f"export.db not found at {export_db}; run 'cas sync' first.")
+    api_key = resolve_config_api_key(config)
+    if not api_key:
+        raise CloudAlbumSyncError("Immich API key not configured.")
+    index = ExportDbPathIndex.from_export_db_copy(export_db, config.spool.dir)
+    with ImmichClient(
+        config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
+    ) as client:
+        if not client.supports_unstacked_filter:
+            # Checked before the full scan: such a server would report stacked photos as new.
+            raise ImmichApiError(
+                "--plan-stacks needs an Immich server that can filter out stacked assets; "
+                "this one cannot, or its version is unknown."
+            )
+        found = (
+            _bridge_record(asset, index, config, {})
+            for asset in _iter_external_assets(client, config.immich)
+        )
+        records = [rec for rec in found if rec is not None]
+        # Read last: an asset that is missing here counts as already stacked, the safe side.
+        unstacked_ids = {
+            str(asset.get("id", ""))
+            for asset in _iter_external_assets(client, config.immich, unstacked_only=True)
+        }
+        requests = client.stats.requests
+    matched_nothing = not records and not index.is_empty
+    return _stack_report(
+        records,
+        unstacked_ids,
+        requests=requests,
+        warnings=(_MATCHED_NOTHING_WARNING,) if matched_nothing else (),
+    )
 
 
 def _handle_status(args: argparse.Namespace) -> None:
@@ -1092,9 +1195,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "resume":
             _handle_resume(args)
             return 0
+        if args.command == "bridge":
+            _check_plan_stacks_flags(args)
+            if args.sandbox:
+                report = _stack_report(SANDBOX_STACK_RECORDS, SANDBOX_UNSTACKED_IDS, sandbox=True)
+                _print_phase("stack_plan", report)
+                return 0
 
         cfg = load_config(args.config)
         _require_isolated_profile(cfg)
+        if getattr(args, "plan_stacks", False):
+            _print_phase("stack_plan", _plan_library_stacks(cfg))
+            return 0
         check_gate = _GateCheck(cfg) if _gate_applies(args) else None
         held = check_gate() if check_gate is not None else RunGate(mode="full")
         if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
@@ -1114,9 +1226,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except CloudAlbumSyncError as exc:
         msg = redact_sensitive_text(str(exc))
-        if args.command in ("sync", "export", "transfer", "flush", "bridge") and not getattr(
-            args, "dry_run", False
-        ):
+        # A dry run, a report and the sandbox have a reader in front of them.
+        silent = any(getattr(args, name, False) for name in ("dry_run", "plan_stacks", "sandbox"))
+        if args.command in ("sync", "export", "transfer", "flush", "bridge") and not silent:
             send_notification("CloudAlbumSync", f"{args.command} failed: {msg[:160]}")
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

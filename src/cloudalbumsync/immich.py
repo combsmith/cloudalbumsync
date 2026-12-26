@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sqlite3
+import tempfile
 import time
 import unicodedata
 from dataclasses import asdict, dataclass
@@ -27,6 +29,7 @@ _STRUCTURED_SEARCH_VERSION = (3, 2, 0)  # first release with the `filter` + `cur
 _RETRYABLE_STATUS = frozenset({429, *range(500, 600)})
 _MAX_ATTEMPTS = 3
 _BACKOFF_STEP_SECONDS = 0.5
+_COPY_ATTEMPTS = 3
 # Total sleep allowed per request. Kept short: the next scheduled `cas flush` retries anyway.
 MAX_RETRY_WAIT_SECONDS = 10.0
 
@@ -76,6 +79,12 @@ def _server_path_prefix(external_root: str) -> str | None:
     return f"{root}/"
 
 
+def _file_stamps(paths: tuple[Path, ...]) -> list[tuple[int, int, int] | None]:
+    """Return what changes when a file is written or replaced; None for a missing file."""
+    stats = [path.stat() if path.exists() else None for path in paths]
+    return [st and (st.st_ino, st.st_size, st.st_mtime_ns) for st in stats]
+
+
 class ExportDbPathIndex:
     """O(1) path -> Apple Photos UUID mapper built from `osxphotos` `export.db`."""
 
@@ -120,6 +129,33 @@ class ExportDbPathIndex:
                 rel = p.as_posix().lstrip("/")
             mapping[normalize_nfc_relpath(rel)] = uid
         return cls(mapping)
+
+    @classmethod
+    def from_export_db_copy(cls, export_db_path: Path, spool_dir: Path) -> ExportDbPathIndex:
+        """Like `from_export_db`, but leave the folder of `export.db` untouched.
+
+        SQLite creates `-wal` and `-shm` files next to a WAL database even when it only reads it,
+        so this reads a private temporary copy.
+        """
+        sources = (export_db_path, export_db_path.with_name(f"{export_db_path.name}-wal"))
+        try:
+            for _ in range(_COPY_ATTEMPTS):
+                with tempfile.TemporaryDirectory(prefix="cas-export-db-") as tmp:
+                    before = _file_stamps(sources)
+                    for source in sources:
+                        if source.exists():
+                            shutil.copyfile(source, Path(tmp) / source.name)
+                    if _file_stamps(sources) == before:
+                        return cls.from_export_db(Path(tmp) / export_db_path.name, spool_dir)
+        except OSError as exc:
+            raise ImmichApiError(f"Cannot read export.db at {export_db_path}: {exc}") from exc
+        except ImmichApiError as exc:  # name the real file, not the deleted copy
+            raise ImmichApiError(
+                f"Cannot read export.db at {export_db_path}: {exc.__cause__}"
+            ) from exc
+        raise ImmichApiError(
+            f"export.db at {export_db_path} changed while it was read; try again after the export"
+        )
 
     def resolve(self, original_path: str, external_root: str) -> str | None:
         rel = strip_external_root(original_path, external_root)
@@ -336,6 +372,15 @@ class ImmichClient:
         version = self.server_version
         return version is not None and version >= _STRUCTURED_SEARCH_VERSION
 
+    @property
+    def supports_unstacked_filter(self) -> bool:
+        """Whether `withStacked: false` really leaves out stacked assets.
+
+        The flat search of older servers (2.0.0 and before 3.2.0) accepts the field but never
+        applies it, so only the structured search is trusted. An unknown version is not.
+        """
+        return self._structured_search
+
     def _search_body(
         self,
         *,
@@ -344,10 +389,18 @@ class ImmichClient:
         path_prefix: str | None = None,
         album_id: str | None = None,
         updated_since: str | None = None,
+        unstacked_only: bool = False,
     ) -> dict[str, Any]:
         """Build a search body in the server's shape; Immich rejects a mix of the two."""
+        if unstacked_only and not self.supports_unstacked_filter:
+            raise ImmichApiError(
+                "This Immich server does not support filtering out stacked assets "
+                f"(needs {'.'.join(map(str, _STRUCTURED_SEARCH_VERSION))} or newer)"
+            )
+        # A top-level field in both shapes. Leaving it out returns stacked assets too.
+        stacks = {"withStacked": False} if unstacked_only else {}
         if not self._structured_search:
-            flat: dict[str, Any] = {"page": int(token or 1), "size": size}
+            flat: dict[str, Any] = {"page": int(token or 1), "size": size, **stacks}
             if path_prefix is not None:
                 flat["originalPath"] = path_prefix
             if album_id is not None:
@@ -363,7 +416,7 @@ class ImmichClient:
             tree["albumIds"] = {"any": [album_id]}
         if updated_since is not None:
             tree["updatedAt"] = {"gte": updated_since}
-        body: dict[str, Any] = {"filter": tree, "size": size}
+        body: dict[str, Any] = {"filter": tree, "size": size, **stacks}
         if token is not None:
             body["cursor"] = token
         return body
@@ -387,18 +440,21 @@ class ImmichClient:
         token: str | None = None,
         size: int = 100,
         updated_since: str | None = None,
+        unstacked_only: bool = False,
     ) -> AssetPage:
         """Return one page of the timeline, filtered by the server to roughly `external_root`.
 
         The filter can return assets outside the root, so callers must still check each path.
         Pass `next_token` of the previous page as `token` to get the following one.
         `updated_since` limits the search to assets whose `updatedAt` is that time or later.
+        `unstacked_only` limits it to assets that are in no Immich stack.
         """
         body = self._search_body(
             size=size,
             token=token,
             path_prefix=_server_path_prefix(external_root),
             updated_since=updated_since,
+            unstacked_only=unstacked_only,
         )
         data = self._request_json("POST", _SEARCH_PATH, json_body=body)
         assets = data.get("assets") if isinstance(data, dict) else None
