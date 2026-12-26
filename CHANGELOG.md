@@ -60,6 +60,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added the versioned `cas-manifest.json` format (ADR-0006) with a strict reader and writer (`archive_manifest.py`). It will let the NAS archive keep albums, keywords and favorites; nothing writes or uploads the file yet (#129).
 - The Photos snapshot now records two more fields for the planned album mirror: `user_albums` (Photos album id, folder names, title and whether it is an iCloud Shared Album) and `hidden`. The new `load_mirror_snapshot` reads them and returns `None` for a snapshot saved by an earlier version. Existing fields, write-back and skip lists are unchanged (#154).
 - Added the optional `forward_mirror` config section with `album_prefix` (default `Photos/`), which reserves an Immich album prefix for a planned mirror of Photos albums to Immich. Nothing is mirrored yet. With the section present, the bridge no longer reads Immich albums under that prefix, and a prefix that overlaps `photos.managed_album_prefixes` or an unknown key in the section is a config error. Configs without the section are unaffected. ADR-0007 (proposed) records which direction owns which albums (#153).
+- Added `heartbeat.py`, the building block for opt-in heartbeat pings: it builds a payload of a status, fixed reason codes and the version, without error text, names or paths, and sends it to Healthchecks. No command sends a ping yet (#138).
 
 ### Changed
 
