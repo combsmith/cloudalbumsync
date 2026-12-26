@@ -918,7 +918,7 @@ def main(argv: list[str] | None = None) -> int:
             emit=_print_phase,
             gate=check_gate,
             held=held,
-            full_reconcile=args.full_reconcile,
+            full_reconcile=getattr(args, "full_reconcile", False),
         ):
             print("ERROR: export attempts exhausted", file=sys.stderr)
             return 1
