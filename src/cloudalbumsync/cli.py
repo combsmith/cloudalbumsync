@@ -765,7 +765,7 @@ def _shared_turn(args: argparse.Namespace, cfg: AppConfig, lock: RunLock) -> Ite
     slot = RunSlot(profile=config_label(cfg.profile, cfg.config_path), command=args.command)
     if not slot.acquire(wait=args.command != "flush"):
         busy = RunGate(mode="pause", status="skipped_busy", detail=f"running: {slot.holder}")
-        _print_held_run(args.command, busy)
+        _report_held_run(cfg, args.command, busy)
         yield False
         return
     try:
@@ -828,7 +828,7 @@ def main(argv: list[str] | None = None) -> int:
                 # A pause or power change may have happened while this run waited for its turn.
                 held = check_gate()
                 if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
-                    _print_held_run(args.command, held)
+                    _report_held_run(cfg, args.command, held)
                     return 0
             if args.command == "sync" and held.mode == "flush_only":
                 _report_held_run(cfg, args.command, held)  # then continue exactly like `cas flush`
