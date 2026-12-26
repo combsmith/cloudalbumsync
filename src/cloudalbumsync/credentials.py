@@ -13,6 +13,7 @@ from .exceptions import CredentialError, UnsafePathError
 
 ENV_API_KEY = "CLOUDALBUMSYNC_IMMICH_API_KEY"
 DEFAULT_KEYCHAIN_SERVICE = "cloudalbumsync"
+DEFAULT_SECRETS_HINT = "~/.config/cloudalbumsync/secrets.env"
 ERR_SEC_INTERACTION_NOT_ALLOWED = 36
 
 try:
@@ -145,7 +146,13 @@ def verify_owner_only_file_parent(directory: Path) -> None:
         raise UnsafePathError(f"Refusing group/world-writable helper directory: {directory}")
 
 
-def _read_macos_keychain(service: str, account: str, timeout: float = 5.0) -> str | None:
+def _read_macos_keychain(
+    service: str,
+    account: str,
+    timeout: float = 5.0,
+    *,
+    secrets_hint: str = DEFAULT_SECRETS_HINT,
+) -> str | None:
     if sys.platform != "darwin":
         return None
     try:
@@ -162,15 +169,14 @@ def _read_macos_keychain(service: str, account: str, timeout: float = 5.0) -> st
     except subprocess.TimeoutExpired as exc:
         raise CredentialError(
             "macOS Keychain lookup timed out (keychain may be locked under launchd). "
-            "Store the API key in ~/.config/cloudalbumsync/secrets.env (mode 0600) instead."
+            f"Store the API key in {secrets_hint} (mode 0600) instead."
         ) from exc
     except (UnsafePathError, OSError):
         return None
     if proc.returncode == ERR_SEC_INTERACTION_NOT_ALLOWED:
         raise CredentialError(
             "macOS Keychain is locked (errSecInteractionNotAllowed, exit 36). "
-            "For unattended launchd runs, use a mode 0600 secrets file at "
-            "~/.config/cloudalbumsync/secrets.env."
+            f"For unattended launchd runs, use a mode 0600 secrets file at {secrets_hint}."
         )
     if proc.returncode != 0:
         return None
@@ -188,6 +194,24 @@ def _read_keyring(service: str, account: str) -> str | None:
         return None
 
 
+def _secrets_hint(secrets_file: Path | None, profile: str | None) -> str:
+    """Where to store the key: a named profile's own file, never the default profile's."""
+    if profile is None:
+        return DEFAULT_SECRETS_HINT
+    return str(secrets_file) if secrets_file else "the file set as secrets_file in its config"
+
+
+def _refuse_environment_key(profile: str, hint: str, account: str) -> None:
+    """Fail when the environment holds a key that a named profile must not use."""
+    if not os.environ.get(ENV_API_KEY, "").strip():
+        return
+    raise CredentialError(
+        f"Profile {profile!r} has no Immich API key of its own, and {ENV_API_KEY} is not used "
+        f"for named profiles. Store this profile's key in {hint} (mode 0600), or in the macOS "
+        f"Keychain (service {DEFAULT_KEYCHAIN_SERVICE!r}, account {account!r})."
+    )
+
+
 def resolve_immich_api_key(
     *,
     secrets_file: Path | None = None,
@@ -195,12 +219,19 @@ def resolve_immich_api_key(
     keychain_service: str = DEFAULT_KEYCHAIN_SERVICE,
     keychain_account: str = "immich",
     use_keyring: bool = True,
+    profile: str | None = None,
 ) -> str | None:
-    """Resolve Immich API key: env -> 0600 secrets file -> helper -> macOS Keychain -> keyring."""
-    env_val = os.environ.get(ENV_API_KEY, "").strip()
-    if env_val:
-        return env_val
+    """Resolve Immich API key: env -> 0600 secrets file -> helper -> macOS Keychain -> keyring.
 
+    A named `profile` never uses the environment variable, which may hold another person's key;
+    if it has no key of its own while the variable is set, `CredentialError` is raised.
+    """
+    if profile is None:
+        env_val = os.environ.get(ENV_API_KEY, "").strip()
+        if env_val:
+            return env_val
+
+    hint = _secrets_hint(secrets_file, profile)
     if secrets_file is not None:
         file_val = _read_secrets_file(secrets_file)
         if file_val:
@@ -209,9 +240,13 @@ def resolve_immich_api_key(
     if credential_helper.strip():
         return _run_credential_helper(credential_helper)
 
-    if use_keyring:
-        kc_val = _read_macos_keychain(keychain_service, keychain_account)
-        if kc_val:
-            return kc_val
-        return _read_keyring(keychain_service, keychain_account)
+    # A blank account could match another profile's Keychain item.
+    if use_keyring and (profile is None or keychain_account):
+        stored = _read_macos_keychain(
+            keychain_service, keychain_account, secrets_hint=hint
+        ) or _read_keyring(keychain_service, keychain_account)
+        if stored:
+            return stored
+    if profile is not None:
+        _refuse_environment_key(profile, hint, keychain_account)
     return None
