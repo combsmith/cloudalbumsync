@@ -8,3 +8,4 @@
 | [ADR-0004](0004-macos-testing-and-hardware-gating-strategy.md) | Four-Tier macOS Testing and Single-Mac Hardware Gating Strategy | Accepted |
 | [ADR-0005](0005-incremental-immich-polling.md) | Incremental Immich Polling with a Server-Side Watermark and Full-Sweep-Only Removals | Accepted |
 | [ADR-0006](0006-archive-manifest-and-restore-check.md) | Archive Manifest and Restore Check | Accepted |
+| [ADR-0007](0007-forward-album-mirror.md) | Forward Album Mirror from Photos to Immich and Album Ownership by Prefix | Proposed |

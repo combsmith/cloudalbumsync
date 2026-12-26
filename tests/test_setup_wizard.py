@@ -46,7 +46,13 @@ from cloudalbumsync.exceptions import (
     UnsafePathError,
 )
 from cloudalbumsync.launchd import FLUSH_LABEL, SYNC_LABEL
-from cloudalbumsync.models import AppConfig, BridgeRunResult, SpoolRunResult, TransferRunResult
+from cloudalbumsync.models import (
+    AppConfig,
+    BridgeRunResult,
+    ForwardMirrorConfig,
+    SpoolRunResult,
+    TransferRunResult,
+)
 from cloudalbumsync.setup_wizard import FinalChecks, SetupCancelledError, SetupIO, run_setup
 from cloudalbumsync.tcc_identity import (
     BaselineStatus,
@@ -329,6 +335,17 @@ def test_existing_config_values_become_defaults(tmp_path: Path) -> None:
     assert run_setup(p["config"], io=s.io()) == 0
     assert any("[nas.lan.test]" in pr for pr in s.prompts)
     assert load_config(p["config"]).nas.port == 2222
+
+
+def test_setup_keeps_a_forward_mirror_section_but_never_adds_one(tmp_path: Path) -> None:
+    p = _paths(tmp_path)
+    run_setup(p["config"], io=Scripted(_good_answers(p), [SENTINEL]).io())
+    written = yaml.safe_load(p["config"].read_text(encoding="utf-8"))
+    assert "forward_mirror" not in written
+    written["forward_mirror"] = {"album_prefix": "Mac/"}
+    p["config"].write_text(yaml.safe_dump(written), encoding="utf-8")
+    assert run_setup(p["config"], io=Scripted(["y", *([""] * 9), "y", "n"]).io()) == 0
+    assert load_config(p["config"]).forward_mirror == ForwardMirrorConfig("Mac/")
 
 
 def test_setup_does_not_write_explicit_writeback(tmp_path: Path) -> None:

@@ -32,6 +32,7 @@ from cloudalbumsync.ledger import ProvenanceLedger
 from cloudalbumsync.models import (
     AppConfig,
     BridgeRunResult,
+    ForwardMirrorConfig,
     ImmichConfig,
     LedgerEntry,
     NasConfig,
@@ -258,6 +259,7 @@ def test_fingerprint_covers_the_settings_that_shape_a_sweep(tmp_path: Path) -> N
     ]
     assert len({base, *map(config_fingerprint, changed)}) == len(changed) + 1
     assert config_fingerprint(replace(cfg, immich=replace(immich, page_size=5))) == base
+    assert config_fingerprint(replace(cfg, forward_mirror=ForwardMirrorConfig())) == base
     assert BASE_URL not in base
 
 

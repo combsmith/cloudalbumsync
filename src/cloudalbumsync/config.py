@@ -20,10 +20,12 @@ from ._safe_io import (
     validate_ssh_user,
     verify_owner_only_file,
 )
+from .album_paths import has_album_prefix
 from .canary import detect_system_photo_library
 from .exceptions import ConfigError
 from .models import (
     AppConfig,
+    ForwardMirrorConfig,
     HoldPolicy,
     ImmichConfig,
     NasConfig,
@@ -57,6 +59,7 @@ PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
 NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
 MAX_IMMICH_PAGE_SIZE = 1000  # Immich rejects larger search pages
 DEFAULT_FULL_RECONCILE_INTERVAL_HOURS = 24
+FORWARD_MIRROR_KEYS = frozenset({"album_prefix"})
 _paths_overlap = paths_overlap
 
 
@@ -280,6 +283,37 @@ def _parse_network(raw: dict[str, Any]) -> NetworkConfig:
     )
 
 
+def _parse_forward_mirror(
+    raw: dict[str, Any], managed_prefixes: tuple[str, ...]
+) -> ForwardMirrorConfig | None:
+    """Return the `forward_mirror` settings, or None when the config has no such section."""
+    if "forward_mirror" not in raw:
+        return None
+    section = _as_dict(raw, "forward_mirror")
+    # Unlike in other sections, a misspelled key is an error: these settings are a safety boundary.
+    unknown = sorted(str(key) for key in section if key not in FORWARD_MIRROR_KEYS)
+    if unknown:
+        raise ConfigError(f"Unknown keys in config section 'forward_mirror': {', '.join(unknown)}")
+    prefix = section.get("album_prefix", ForwardMirrorConfig.album_prefix)
+    if not isinstance(prefix, str) or not prefix.endswith("/"):
+        raise ConfigError(
+            "forward_mirror.album_prefix must be a non-empty string that ends in '/', "
+            f"got {prefix!r}"
+        )
+    _check_prefixes_disjoint(prefix, managed_prefixes)
+    return ForwardMirrorConfig(album_prefix=prefix)
+
+
+def _check_prefixes_disjoint(forward: str, managed_prefixes: tuple[str, ...]) -> None:
+    for managed in managed_prefixes:
+        if has_album_prefix(forward, managed) or has_album_prefix(managed, forward):
+            raise ConfigError(
+                f"forward_mirror.album_prefix ({forward!r}) and photos.managed_album_prefixes "
+                f"({managed!r}) must not overlap, so that the forward mirror and the bridge "
+                "never write to the same album"
+            )
+
+
 def profile_init_command(profile: str | None) -> str:
     """Return the `cas init` command line that creates this profile's config."""
     return "cas init" if profile is None else f"cas --profile {profile} init"
@@ -379,6 +413,7 @@ def _build_config(raw: dict[str, Any], cfg_path: Path, profile: str | None) -> A
         profile=profile,
         power=_parse_power(_as_dict(raw, "power")),
         network=_parse_network(_as_dict(raw, "network")),
+        forward_mirror=_parse_forward_mirror(raw, photos.managed_album_prefixes),
     )
 
 
@@ -441,6 +476,12 @@ photos:
   # ("Immich/Travel/2026-Alps" becomes album "2026-Alps" in folder "Immich" > "Travel").
   # Existing flat albums are reused where they are, never moved.
   nested_album_folders: false
+
+# Reserves an Immich album prefix for the planned mirror of your own Photos albums to Immich.
+# Nothing is mirrored yet; the bridge only stops reading Immich albums under this prefix.
+# It must end in "/" and must not overlap photos.managed_album_prefixes.
+# forward_mirror:
+#   album_prefix: "Photos/"
 
 network:
   # What sync, export and flush do on a connection that macOS marks as metered: a phone hotspot,

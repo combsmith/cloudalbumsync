@@ -10,7 +10,7 @@ This file is the single source of project-specific agent instructions, complemen
 - Read [docs/developer-quick-reference.md](docs/developer-quick-reference.md) before running local commands, editing modules, or regenerating dependency locks.
 - Read [docs/claude-code-settings.md](docs/claude-code-settings.md) before modifying `.claude/settings.json`.
 - Read [docs/beta-soak-checklist.md](docs/beta-soak-checklist.md) before changing `cas` commands, status names or the canary message that beta testers are told to expect.
-- Read [docs/adr/README.md](docs/adr/README.md) before changing spool pruning, dynamic skip-list logic, two-phase ledger confirmation, the JXA/PhotoKit bridge, incremental Immich polling (ADR-0005), or macOS test/hardware gating (ADR-0004).
+- Read [docs/adr/README.md](docs/adr/README.md) before changing spool pruning, dynamic skip-list logic, two-phase ledger confirmation, the JXA/PhotoKit bridge, incremental Immich polling (ADR-0005), album ownership or the `forward_mirror` settings ([ADR-0007](docs/adr/0007-forward-album-mirror.md)), or macOS test/hardware gating (ADR-0004).
 
 ## Project Overview & Architecture
 
