@@ -28,6 +28,7 @@ from ._safe_io import (
 )
 from .archive_manifest import (
     MANIFEST_NAME,
+    MAX_MANIFEST_BYTES,
     ArchiveManifest,
     build_manifest,
     content_digest,
@@ -117,6 +118,7 @@ def build_rsync_cmd(
     remote_dest: str,
     *,
     whole_file: bool = False,
+    ignore_times: bool = False,
 ) -> list[str]:
     """Build an openrsync-compatible command (no GNU `--info` or `--no-perms` flags)."""
     rsync_bin = resolve_trusted_binary("rsync")
@@ -128,6 +130,8 @@ def build_rsync_cmd(
     flags = (
         ["-a", "--whole-file"] if whole_file else ["-a", "--stats", "--partial", *RSYNC_EXCLUDES]
     )
+    if ignore_times:
+        flags.append("--ignore-times")
     src = f"{src_dir}/" if src_dir.is_dir() else str(src_dir)
     cmd = [rsync_bin, *flags, "-e", rsh, "--", src, f"{user}@{host}:{dest_path}"]
     if whole_file and sys.platform == "darwin":
@@ -816,7 +820,9 @@ def read_remote_manifest(
     """Read and check the manifest on the NAS over hardened SSH, without changing anything."""
     try:
         res = runner(
-            build_ssh_cmd(config, ["cat", remote_manifest_path(config)]),
+            build_ssh_cmd(
+                config, ["head", "-c", str(MAX_MANIFEST_BYTES + 1), remote_manifest_path(config)]
+            ),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -938,7 +944,8 @@ def _read_uploaded_digest(state: PinnedDir, destination: str) -> str | None:
         return None
     if not isinstance(raw, dict) or raw.get("destination") != destination:
         return None
-    return str(raw.get("digest", ""))
+    digest = raw.get("digest")
+    return digest if isinstance(digest, str) else None
 
 
 def _save_uploaded_digest(state: PinnedDir, destination: str, digest: str) -> None:
@@ -953,7 +960,9 @@ def _upload_manifest(
     source = config.state_dir / MANIFEST_NAME
     try:
         res = runner(
-            build_rsync_cmd(config, source, remote_manifest_path(config), whole_file=True),
+            build_rsync_cmd(
+                config, source, remote_manifest_path(config), whole_file=True, ignore_times=True
+            ),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

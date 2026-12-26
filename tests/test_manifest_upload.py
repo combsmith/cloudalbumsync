@@ -19,6 +19,7 @@ from cloudalbumsync._safe_io import PinnedDir
 from cloudalbumsync.album_paths import AlbumPath
 from cloudalbumsync.archive_manifest import (
     MANIFEST_NAME,
+    MAX_MANIFEST_BYTES,
     ArchiveManifest,
     AssetMetadata,
     ManifestAsset,
@@ -68,8 +69,9 @@ class ManifestNas(FakeNas):
         self.cat_kwargs: dict[str, Any] = {}
 
     def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        is_rsync = cmd[0].endswith("rsync")
-        argv = cmd if is_rsync else shlex.split(cmd[-1])
+        stripped = cmd[2:] if cmd[0].endswith("caffeinate") else cmd
+        is_rsync = stripped[0].endswith("rsync")
+        argv = stripped if is_rsync else shlex.split(cmd[-1])
         if not argv[-1].endswith(MANIFEST_NAME):
             if is_rsync:
                 self.steps.append("rsync")
@@ -83,6 +85,7 @@ class ManifestNas(FakeNas):
         path = argv[-1].partition(":")[2] if is_rsync else argv[-1]
         if step == "upload":
             assert "--inplace" not in argv
+            assert "--ignore-times" in argv
             local = Path(argv[-2])
             self.files[path] = local.read_bytes()
             self.modes[path] = stat.S_IMODE(local.stat().st_mode)
@@ -90,11 +93,12 @@ class ManifestNas(FakeNas):
         if step == "test":
             assert argv == ["test", "-s", path]
             return _proc(0 if self.files.get(path) else 1)
-        assert argv == ["cat", path]
+        assert argv == ["head", "-c", str(MAX_MANIFEST_BYTES + 1), path]
+        limit = int(argv[2])
         self.cat_kwargs = kwargs
         if path not in self.files:
-            return _proc(1, err="cat: No such file or directory")
-        return _proc(0, self.files[path].decode(kwargs["encoding"], kwargs["errors"]))
+            return _proc(1, err="head: No such file or directory")
+        return _proc(0, self.files[path][:limit].decode(kwargs["encoding"], kwargs["errors"]))
 
     @property
     def manifest(self) -> ArchiveManifest:
@@ -314,7 +318,7 @@ def test_lost_state_dir_keeps_the_entries_on_the_nas(mac: Mac) -> None:
     mac.nas.files[REMOTE] = _remote(U1, U2, U3)
     mac.snapshot({U1: {}, U2: {"keywords": ["now"]}})
     res = mac.run()
-    assert (res.manifest_status, mac.nas.steps) == ("ok", ["test", "cat", "upload"])
+    assert (res.manifest_status, mac.nas.steps) == ("ok", ["test", "head", "upload"])
     assert mac.nas.cat_kwargs["timeout"] == MANIFEST_READ_TIMEOUT_SECONDS > 20
     assert mac.nas.asset(U1).metadata_sig == "sig"  # archived again
     assert mac.nas.asset(U2).relpaths == (f"old/{U2[:8]}.heic",)
@@ -329,7 +333,7 @@ def test_lost_state_dir_with_equal_content_uploads_nothing(mac: Mac) -> None:
     mac.lose_state()
     mac.synced(U1)
     mac.snapshot({U1: {"album_paths": [[ALBUM]], "keywords": ["dog"], "favorite": True}})
-    assert (mac.run().manifest_status, mac.nas.steps) == ("unchanged", ["test", "cat"])
+    assert (mac.run().manifest_status, mac.nas.steps) == ("unchanged", ["test", "head"])
     assert mac.local().read_bytes() == before
     assert (mac.run().manifest_status, mac.nas.steps) == ("unchanged", ["test"])
 
@@ -360,9 +364,9 @@ def test_untrusted_manifest_on_the_nas_is_kept(mac: Mac, content: bytes, reason:
 
 def test_unreadable_manifest_on_the_nas_is_kept(mac: Mac) -> None:
     mac.nas.files[REMOTE] = _remote(U3)
-    mac.nas.broken["cat"] = _proc(1, err="cat: Permission denied")
+    mac.nas.broken["head"] = _proc(1, err="head: Permission denied")
     res = mac.run()
-    assert (res.manifest_status, mac.nas.steps) == ("skipped_untrusted_remote", ["test", "cat"])
+    assert (res.manifest_status, mac.nas.steps) == ("skipped_untrusted_remote", ["test", "head"])
     assert "cannot be read" in res.warnings[0]
 
 
@@ -380,7 +384,7 @@ def test_unusable_local_copy_is_ignored(mac: Mac, spoil: Any) -> None:
     with PinnedDir(mac.cfg.state_dir) as state:
         spoil(state)
     mac.nas.files[REMOTE] = _remote(U2)
-    assert (mac.run().manifest_status, mac.nas.steps) == ("ok", ["test", "cat", "upload"])
+    assert (mac.run().manifest_status, mac.nas.steps) == ("ok", ["test", "head", "upload"])
     assert [a.uuid for a in mac.nas.manifest.assets] == [U1, U2]
 
 
@@ -388,13 +392,22 @@ def test_unusable_local_copy_is_ignored(mac: Mac, spoil: Any) -> None:
 def test_damaged_upload_record_makes_the_next_run_read_the_nas(mac: Mac, record: str) -> None:
     mac.run()
     mac.local(MANIFEST_UPLOAD_FILE).write_text(record, "utf-8")
-    assert (mac.run().manifest_status, mac.nas.steps) == ("unchanged", ["test", "cat"])
+    assert (mac.run().manifest_status, mac.nas.steps) == ("unchanged", ["test", "head"])
+
+
+@pytest.mark.parametrize("digest", [123, None, ["abc"]])
+def test_non_string_digest_in_upload_record_reads_the_nas(mac: Mac, digest: Any) -> None:
+    mac.run()
+    record = json.loads(mac.local(MANIFEST_UPLOAD_FILE).read_text("utf-8"))
+    record["digest"] = digest
+    mac.local(MANIFEST_UPLOAD_FILE).write_text(json.dumps(record), "utf-8")
+    assert (mac.run().manifest_status, mac.nas.steps) == ("unchanged", ["test", "head"])
 
 
 # --- failures ----------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("step", ["test", "cat", "upload"])
+@pytest.mark.parametrize("step", ["test", "head", "upload"])
 @pytest.mark.parametrize(
     "answer",
     [
@@ -486,19 +499,32 @@ def test_dry_run_writes_nothing(mac: Mac, with_spool: bool) -> None:
 @pytest.mark.parametrize(
     ("answer", "state"),
     [
-        (_proc(1, err="cat: No such file or directory"), "missing"),
+        (_proc(1, err="head: No such file or directory"), "missing"),
         (_proc(0, ""), "missing"),
         (_proc(1), "unreadable"),
         (_proc(255), "unreachable"),
         (subprocess.TimeoutExpired("ssh", 1), "unreachable"),
+        (OSError("ssh not found"), "unreachable"),
         (_proc(0, _remote(U3).decode()), "present"),
     ],
 )
 def test_read_remote_manifest_states(
     mac: Mac, answer: subprocess.CompletedProcess[str] | Exception, state: str
 ) -> None:
-    mac.nas.broken["cat"] = answer
+    mac.nas.broken["head"] = answer
     with patch(TRUSTED, side_effect=lambda n: f"/usr/bin/{n}"):
         result = read_remote_manifest(mac.cfg, runner=mac.nas)
     assert result.state == state
     assert (result.manifest is not None) is (state == "present")
+
+
+def test_oversized_remote_manifest_is_rejected(mac: Mac) -> None:
+    with (
+        patch("cloudalbumsync.archive_manifest.MAX_MANIFEST_BYTES", 10),
+        patch("cloudalbumsync.transfer.MAX_MANIFEST_BYTES", 10),
+    ):
+        mac.nas.files[REMOTE] = b"x" * 100
+        with patch(TRUSTED, side_effect=lambda n: f"/usr/bin/{n}"):
+            result = read_remote_manifest(mac.cfg, runner=mac.nas)
+    assert result.state == "damaged"
+    assert result.manifest is None
