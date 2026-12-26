@@ -18,6 +18,7 @@ from time import sleep
 from typing import Any
 from xml.parsers.expat import ExpatError
 
+from . import config as _config_mod
 from ._safe_io import PinnedDir, resolve_trusted_binary
 from .exceptions import UnsafePathError
 from .profiles import is_valid_profile_name
@@ -120,6 +121,17 @@ def _resolve_cas_binary() -> str:
         return str(Path(sys.executable).resolve())
 
 
+def cas_command_prefix(cas_binary: str | None = None) -> list[str]:
+    """Return the argv start that runs `cas`, by default from the trusted resolver.
+
+    When no trusted `cas` program exists this is the Python interpreter, which needs `-m`.
+    """
+    binary = cas_binary or _resolve_cas_binary()
+    if binary == str(Path(sys.executable).resolve()):
+        return [binary, "-m", "cloudalbumsync"]
+    return [binary]
+
+
 def build_plist_dict(
     label: str,
     program_args: list[str],
@@ -160,12 +172,7 @@ def render_launchd_plists(
 
     A named profile is started with `--profile`; `config_path` is used only without one.
     """
-    binary = cas_binary or _resolve_cas_binary()
-    args_prefix = (
-        [binary, "-m", "cloudalbumsync"]
-        if binary == str(Path(sys.executable).resolve())
-        else [binary]
-    )
+    args_prefix = cas_command_prefix(cas_binary)
     if profile is not None:
         args_prefix = [*args_prefix, "--profile", profile]
     elif config_path is not None:
@@ -362,6 +369,55 @@ def _load_agent(label: str, plist: Path) -> bool:
     if not _bootout(launchctl, label):
         return False
     return _launchctl_ok(launchctl, "bootstrap", _gui_domain(), str(plist))
+
+
+def _agent_config(plist: Path) -> str | None:
+    """Return the `--config` value the installed flush plist passes, or None when it has none."""
+    try:
+        data = plistlib.loads(plist.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError, ExpatError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    args = data.get("ProgramArguments", [])
+    if not isinstance(args, list):
+        return None
+    argv = [str(a) for a in args]
+    for i, arg in enumerate(argv[:-1]):
+        if arg == "--config":
+            return argv[i + 1]
+    return None
+
+
+def _default_agent_matches(config_path: Path | None) -> bool:
+    """Tell whether the installed default flush agent runs the wanted config (None: the default)."""
+    installed = _agent_config(LAUNCH_AGENTS_DIR / f"{FLUSH_LABEL}.plist")
+    if config_path is not None:
+        return installed is not None and Path(installed) == config_path.resolve()
+    return installed is None or Path(installed) == _config_mod.DEFAULT_CONFIG_PATH.resolve()
+
+
+def start_flush_agent(config_path: Path | None = None, profile: str | None = None) -> bool:
+    """Ask launchd to start the flush LaunchAgent; False when it is not loaded.
+
+    Without a profile, the default agent is started only if it was installed for `config_path`
+    (or the default config when None); otherwise False, so the caller flushes the requested
+    configuration itself.
+
+    The agent runs with its own privacy grants, whichever app asked for the flush. `kickstart`
+    returns at once, so True means started, not finished.
+    """
+    if sys.platform != "darwin":
+        return False
+    # A profile has its own agent, named for it, so only the default agent needs this check.
+    if profile is None and not _default_agent_matches(config_path):
+        return False
+    try:
+        launchctl = resolve_trusted_binary("launchctl")
+    except UnsafePathError:
+        return False
+    _, flush_label = agent_labels(profile)
+    return _launchctl_ok(launchctl, "kickstart", f"{_gui_domain()}/{flush_label}")
 
 
 def _unload_agent(label: str) -> bool:

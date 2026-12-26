@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import html
+import re
 import shutil
+import subprocess
+import sys
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, replace
 from importlib.resources import files
 from pathlib import Path
@@ -14,6 +18,7 @@ from typing import Any
 import httpx
 
 from . import remote_probe
+from ._safe_io import PinnedDir, resolve_trusted_binary
 from .canary import check_osxphotos_cli, verify_photos_library_schema
 from .config import load_config
 from .credentials import resolve_config_api_key
@@ -22,6 +27,7 @@ from .exceptions import (
     CloudAlbumSyncError,
     ImmichApiError,
     PauseStateError,
+    UnsafePathError,
 )
 from .immich import (
     NO_LIVE_ASSETS,
@@ -65,6 +71,14 @@ from .tcc_identity import (
 from .transfer import LAST_BACKUP_STAMP
 
 LAST_PROBE_CHECK = "last_nas_probe"
+DASHBOARD_FILE = "dashboard.html"
+# SwiftBar passes the program path to a login shell and quotes it only when it has a space.
+_SHELL_SAFE_PATH_RE = re.compile(r"[A-Za-z0-9._/+@-]+")
+_UNSAFE_PATH_NOTE = "Actions unavailable: unsupported characters in the path of the cas program"
+_FLUSH_ACTION = ("Flush Now", ("launchd", "run-flush"))
+_PAUSE_ACTION = ("Pause 4 Hours", ("pause", "--hours", "4"))
+_RESUME_ACTION = ("Resume", ("resume",))
+_DASHBOARD_ACTION = ("Open Dashboard", ("dashboard",))
 
 
 def evaluate_health(
@@ -526,15 +540,36 @@ def _redact_obj(value: Any, literals: dict[str, str]) -> Any:
     return value
 
 
-def render_swiftbar(report: HealthReport) -> str:
-    """Render SwiftBar menu output with `|` and control characters neutralized."""
+def render_swiftbar(report: HealthReport, *, action_prefix: Sequence[str] | None = None) -> str:
+    """Render SwiftBar menu output with `|` and control characters neutralized.
+
+    `action_prefix` is the argv start that runs `cas`; without it the menu has no actions.
+    """
     badge = "CAS OK" if report.overall == "ok" else "CAS !"
     lines = [badge, "---"]
     for layer in report.layers:
         icon = "OK" if layer.status == "ok" else "WARN"
         summary = swiftbar_safe_text(layer.summary)
         lines.append(f"[{icon}] {swiftbar_safe_text(layer.layer.title())}: {summary}")
+    if action_prefix is not None:
+        # An invalid pause file (`error`) holds nothing, so only a saved end time counts.
+        paused = "paused_until" in report.checks.get("pause", {})
+        lines += ["---", *_swiftbar_actions(action_prefix, paused=paused)]
     return "\n".join(lines) + "\n"
+
+
+def _swiftbar_actions(prefix: Sequence[str], *, paused: bool) -> list[str]:
+    """Action lines built only from fixed text and the checked program path."""
+    program, *module_args = prefix
+    if not _SHELL_SAFE_PATH_RE.fullmatch(program):
+        return [_UNSAFE_PATH_NOTE]
+    # A paused flush does nothing, so it is not offered.
+    first = (_RESUME_ACTION,) if paused else (_FLUSH_ACTION, _PAUSE_ACTION)
+    lines = []
+    for title, args in (*first, _DASHBOARD_ACTION):
+        params = " ".join(f"param{i}={arg}" for i, arg in enumerate((*module_args, *args), start=1))
+        lines.append(f"{title} | bash={program} {params} terminal=false refresh=true")
+    return lines
 
 
 def render_dashboard_html(report: HealthReport) -> str:
@@ -558,3 +593,32 @@ def render_dashboard_html(report: HealthReport) -> str:
         .replace("{{MODE_LABEL}}", "SANDBOX DEMO" if report.sandbox else "LIVE STATUS")
         .replace("{{ROWS}}", "\n".join(rows))
     )
+
+
+def write_dashboard(config: AppConfig) -> Path:
+    """Write the current HTML dashboard to `state_dir` (mode 0600) and return its path."""
+    page = render_dashboard_html(evaluate_health(config))
+    try:
+        with PinnedDir(config.state_dir, create=True) as pinned:
+            return pinned.write_atomic(DASHBOARD_FILE, page, mode=0o600)
+    except OSError as exc:
+        raise CloudAlbumSyncError(f"Cannot write {DASHBOARD_FILE}: {exc}") from exc
+
+
+def open_dashboard(path: Path) -> bool:
+    """Open the dashboard in the default browser; False off macOS, where nothing is opened."""
+    if sys.platform != "darwin":
+        return False
+    failure = f"Cannot open the dashboard at {path}"
+    try:
+        res = subprocess.run(
+            [resolve_trusted_binary("open"), str(path)],
+            check=False,
+            timeout=15,
+            capture_output=True,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnsafePathError) as exc:
+        raise CloudAlbumSyncError(failure) from exc
+    if res.returncode != 0:
+        raise CloudAlbumSyncError(failure)
+    return True

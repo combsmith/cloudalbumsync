@@ -130,11 +130,13 @@
 | `cas resume` | Clear the saved pause |
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
 | `cas status [--json \| --swiftbar \| --html PATH] [--sandbox] [--probe-remote]` | Render four-layer health status |
+| `cas dashboard` | Write the HTML dashboard to `dashboard.html` in `state_dir` (mode `0600`) and open it in the default browser; off macOS, print its path |
 | `cas doctor [--redact] [--json] [--probe-remote]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity, profiles that share paths) and show a fix for each NAS or Immich finding |
 | `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only |
 | `cas doctor --schema-fingerprint` | Print only the layout of your Photos database as JSON, safe to post in public (see [below](#sharing-your-photos-database-layout)) |
 | `cas launchd {render,install,uninstall,status}` | Manage the `Aqua` LaunchAgents of the default configuration, or of one profile with `--profile`; `install` also records the Python binary that holds your privacy grants |
 | `cas launchd {uninstall,status} --all` | Do this for the default configuration and every named profile, including profiles whose file was deleted |
+| `cas launchd run-flush` | Start the installed flush LaunchAgent now, or run `cas flush` directly if that agent is not loaded |
 
 ### TCC drift warning after an upgrade
 
@@ -144,6 +146,22 @@ macOS ties the Full Disk Access and Automation grants to the Python binary. When
 2. In System Settings → Privacy & Security, allow each one under Full Disk Access, and allow it to control Photos under Automation.
 3. Run `cas launchd install` again to record the new binary. Only this step clears the warning.
 4. For a named profile, run `cas --profile NAME launchd install` instead.
+
+## SwiftBar Menu
+
+With the bundled `swiftbar.15m.sh` plugin, the menu shows the four health layers and these actions:
+
+| Action | Runs | Shown |
+| --- | --- | --- |
+| Flush Now | `cas launchd run-flush` | When no `cas pause` is active |
+| Pause 4 Hours | `cas pause --hours 4` | When no `cas pause` is active |
+| Resume | `cas resume` | While a `cas pause` is active |
+| Open Dashboard | `cas dashboard` | Always |
+
+- **Flush Now** starts the flush LaunchAgent, which has its own privacy grants, so SwiftBar itself needs no Full Disk Access. Run `cas launchd install` first: without the agent, the flush runs under SwiftBar and macOS can refuse it access to Photos. The action only starts the flush; the menu does not show when it finishes.
+- Flush Now follows the [battery](#battery-and-low-power-mode) and [hotspot](#hotspots-and-low-data-mode) rules. With `power.on_battery: pause`, for example, it does nothing on battery.
+- The plugin and its actions use the default config file. `cas status --swiftbar` shows no actions with `--config`, `--profile` or `--sandbox`.
+- If the path of the `cas` program contains anything other than letters, digits and `. _ / + @ -`, the menu shows a one-line explanation instead of the actions.
 
 ## Full Sweeps and Incremental Ticks
 

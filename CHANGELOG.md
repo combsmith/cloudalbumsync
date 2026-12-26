@@ -47,6 +47,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README and onboarding skill sections on `--probe-remote` and on what `:ro` and `:rw` Immich mounts each cost (#37).
 
 - `cas --profile <name> launchd install` now schedules a named profile with its own LaunchAgents (`com.combsmith.cloudalbumsync.<name>.sync` and `.flush`), logs and fixed daily time between 02:30 and 05:59. `launchd uninstall` and `launchd status` act on the selected profile even when its config is missing or invalid, and `--all` covers the default configuration and every profile. Labels and schedule of the default configuration are unchanged (#70).
+- The SwiftBar menu now ends with the actions `Flush Now`, `Pause 4 Hours` and `Open Dashboard`; while a pause is active, `Resume` replaces the first two. They use the default config, so `cas status --swiftbar` shows none with `--config`, `--profile` or `--sandbox` (#55).
+- Added `cas launchd run-flush`, which starts the installed flush LaunchAgent, or flushes directly if it is not loaded or was installed for a different configuration (a direct flush runs as the caller and may have different macOS privacy grants), and `cas dashboard`, which writes the HTML dashboard to `dashboard.html` in `state_dir` (mode `0600`) and opens it in the default browser on macOS; elsewhere it only prints the file path (#55). When no trusted `cas` program is found, the SwiftBar menu shows no actions.
 
 - Test corpus of real Photos database layouts from macOS 15.4 to 27.2 (`tests/fixtures/photos_schemas/`): the canary is checked against each one, and `scripts/photos_schema_fixture.py` turns a shared fingerprint or a local `Photos.sqlite` into a new fixture (#81).
 
