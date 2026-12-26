@@ -791,7 +791,7 @@ def _handle_launchd(args: argparse.Namespace, profile: str | None) -> None:
 
 def _run_flush(args: argparse.Namespace, profile: str | None) -> int:
     """Start the flush LaunchAgent, or run `cas flush` here when launchd cannot start it."""
-    if start_flush_agent(profile):
+    if start_flush_agent(None if args.config is None else Path(args.config), profile):
         print("Started the flush LaunchAgent; it continues in the background.")
         return 0
     selector = [] if args.config is None else [f"--config={args.config}"]

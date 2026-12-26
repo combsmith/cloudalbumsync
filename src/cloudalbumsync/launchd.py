@@ -370,14 +370,35 @@ def _load_agent(label: str, plist: Path) -> bool:
     return _launchctl_ok(launchctl, "bootstrap", _gui_domain(), str(plist))
 
 
-def start_flush_agent(profile: str | None = None) -> bool:
+def _agent_config(plist: Path) -> str | None:
+    """Return the `--config` value the installed flush plist passes, or None when it has none."""
+    try:
+        data = plistlib.loads(plist.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return None
+    argv = [str(a) for a in data.get("ProgramArguments", [])]
+    for i, arg in enumerate(argv[:-1]):
+        if arg == "--config":
+            return argv[i + 1]
+    return None
+
+
+def start_flush_agent(config_path: Path | None = None, profile: str | None = None) -> bool:
     """Ask launchd to start the flush LaunchAgent; False when it is not loaded.
+
+    When `config_path` is given without a profile, the default agent is started only if it was installed for that same
+    configuration; otherwise False, so the caller flushes the requested configuration itself.
 
     The agent runs with its own privacy grants, whichever app asked for the flush. `kickstart`
     returns at once, so True means started, not finished.
     """
     if sys.platform != "darwin":
         return False
+    # A profile has its own agent, named for it, so only the default agent needs this check.
+    if config_path is not None and profile is None:
+        installed = _agent_config(LAUNCH_AGENTS_DIR / f"{FLUSH_LABEL}.plist")
+        if installed is None or Path(installed) != config_path.resolve():
+            return False
     try:
         launchctl = resolve_trusted_binary("launchctl")
     except UnsafePathError:

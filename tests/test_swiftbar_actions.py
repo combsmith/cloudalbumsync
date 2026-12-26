@@ -323,3 +323,25 @@ def test_dashboard_reports_a_write_failure(capsys: pytest.CaptureFixture[str]) -
     assert code == 1
     run.assert_not_called()
     assert DASHBOARD_FILE in capsys.readouterr().err
+
+
+def test_flush_agent_requires_matching_config(tmp_path: Path) -> None:
+    import plistlib
+
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    other = tmp_path / "other.yaml"
+    mine = tmp_path / "mine.yaml"
+    (agents / f"{FLUSH_LABEL}.plist").write_bytes(
+        plistlib.dumps({"ProgramArguments": ["cas", "--config", str(other.resolve()), "flush"]})
+    )
+    with (
+        patch("cloudalbumsync.launchd.LAUNCH_AGENTS_DIR", agents),
+        patch("cloudalbumsync.launchd.sys.platform", "darwin"),
+        patch("cloudalbumsync.launchd.os.getuid", return_value=501),
+        patch("cloudalbumsync.launchd.resolve_trusted_binary", return_value="/bin/launchctl"),
+        patch("cloudalbumsync.launchd.subprocess.run", return_value=_completed(0)) as run,
+    ):
+        assert start_flush_agent(mine) is False
+        run.assert_not_called()
+        assert start_flush_agent(other) is True
