@@ -826,7 +826,7 @@ def read_remote_manifest(
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         return RemoteManifest("unreachable")
     if res.returncode == SSH_CONNECTION_FAILED_EXIT:
         return RemoteManifest("unreachable")
