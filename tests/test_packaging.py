@@ -8,6 +8,7 @@ import sys
 import tomllib
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT_PATH = ROOT / "pyproject.toml"
 README_PATH = ROOT / "README.md"
 PUBLISH_WORKFLOW = ROOT / ".github" / "workflows" / "publish.yml"
+TAP_CREDENTIAL = "HOMEBREW_TAP_GITHUB_TOKEN"
 
 
 def test_pyproject_metadata_and_mcp_security_floor() -> None:
@@ -57,6 +59,126 @@ def test_publish_workflow_sha_pinned_and_oidc_isolated() -> None:
         if stripped.startswith("uses:"):
             ref = stripped.split("@", 1)[1].split()[0]
             assert re.fullmatch(r"[0-9a-f]{40}", ref), f"Action not SHA-pinned: {line}"
+
+
+def _publish_jobs() -> dict[str, Any]:
+    data = yaml.safe_load(PUBLISH_WORKFLOW.read_text(encoding="utf-8"))
+    assert data["permissions"] == {}
+    jobs = data["jobs"]
+    assert isinstance(jobs, dict)
+    return jobs
+
+
+def test_every_publish_job_declares_its_permissions() -> None:
+    for job_id, job in _publish_jobs().items():
+        assert job.get("permissions"), f"{job_id} must declare permissions"
+
+
+def test_tap_job_runs_after_publish_and_cannot_block_the_release() -> None:
+    jobs = _publish_jobs()
+    job = jobs["homebrew-tap"]
+    assert set(job["needs"]) == {"build", "publish"}
+    assert "needs.publish.result == 'success'" in job["if"]
+    assert "github.event_name == 'workflow_dispatch' && inputs.dry_run" in job["if"]
+    assert job["runs-on"] == "macos-latest"
+    assert job["timeout-minutes"] > 0
+    assert "environment" not in job
+    for other in jobs.values():
+        assert "homebrew-tap" not in other.get("needs", [])
+
+
+def test_tap_job_is_hardened() -> None:
+    job = _publish_jobs()["homebrew-tap"]
+    assert job["permissions"] == {"contents": "read"}
+    for step in job["steps"]:
+        if "uses" in step:
+            assert re.fullmatch(r"[\w/-]+@[0-9a-f]{40}", step["uses"])
+        assert "${{" not in step.get("run", "")
+        if step.get("uses", "").startswith("actions/checkout@"):
+            assert step["with"]["persist-credentials"] is False
+
+
+def test_tap_credential_reaches_only_the_pull_request_step() -> None:
+    jobs = _publish_jobs()
+    steps = jobs["homebrew-tap"]["steps"]
+    gate, pull_request = steps[0], steps[-1]
+    # The first step learns only whether the credential exists, never its value.
+    assert gate["env"]["TAP_CREDENTIAL_SET"] == f"${{{{ secrets.{TAP_CREDENTIAL} != '' }}}}"
+    assert pull_request["env"] == {"GH_TOKEN": f"${{{{ secrets.{TAP_CREDENTIAL} }}}}"}
+    assert "open-pr" in pull_request["run"]
+    assert str(jobs).count(f"secrets.{TAP_CREDENTIAL}") == 2
+    assert str(jobs).count("secrets.") == 2
+
+
+def _run_tap_gate(tmp_path: Path, *, dry_run: str, credential_set: str) -> tuple[str, str]:
+    gate = _publish_jobs()["homebrew-tap"]["steps"][0]
+    output = tmp_path / "output"
+    output.touch()
+    proc = subprocess.run(
+        ["bash", "-e", "-c", gate["run"]],
+        env={
+            "DRY_RUN": dry_run,
+            "TAP_CREDENTIAL_SET": credential_set,
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return output.read_text(encoding="utf-8").strip(), proc.stdout
+
+
+def test_tap_job_skips_with_a_notice_without_the_credential(tmp_path: Path) -> None:
+    output, stdout = _run_tap_gate(tmp_path, dry_run="false", credential_set="false")
+    assert output == "proceed=false"
+    assert "::notice" in stdout
+    assert TAP_CREDENTIAL in stdout
+    for step in _publish_jobs()["homebrew-tap"]["steps"][1:]:
+        assert "steps.gate.outputs.proceed == 'true'" in step["if"], step["name"]
+
+
+def test_tap_job_proceeds_with_the_credential_or_a_dry_run(tmp_path: Path) -> None:
+    for dry_run, credential_set in (("false", "true"), ("true", "false")):
+        case = tmp_path / dry_run
+        case.mkdir()
+        output, _ = _run_tap_gate(case, dry_run=dry_run, credential_set=credential_set)
+        assert output == "proceed=true"
+
+
+def test_tap_job_audits_before_the_pull_request_and_dry_run_opens_none() -> None:
+    steps = _publish_jobs()["homebrew-tap"]["steps"]
+    script = "\n".join(step.get("run", "") for step in steps)
+    order = [
+        script.index(command)
+        for command in (
+            "--source local",
+            "brew update-python-resources",
+            '--source "${FINAL_SOURCE}"',
+            "brew audit --strict",
+            "diff -u",
+            "open-pr",
+        )
+    ]
+    assert order == sorted(order)
+    assert "env.DRY_RUN != 'true'" in steps[-1]["if"]
+    sources = [
+        step["env"]["FINAL_SOURCE"] for step in steps if "FINAL_SOURCE" in step.get("env", {})
+    ]
+    assert sources == ["${{ env.DRY_RUN == 'true' && 'computed' || 'pypi' }}"]
+
+
+def test_developer_reference_describes_the_tap_release() -> None:
+    text = (ROOT / "docs" / "developer-quick-reference.md").read_text(encoding="utf-8")
+    for expected in (
+        TAP_CREDENTIAL,
+        "combsmith/homebrew-tap",
+        "Contents: read and write",
+        "Pull requests: read and write",
+        "brew update-python-resources",
+        "brew install combsmith/tap/cloudalbumsync",
+        "Re-run failed jobs",
+    ):
+        assert expected in text
 
 
 def test_built_wheel_includes_templates_and_py_typed(tmp_path: Path) -> None:
