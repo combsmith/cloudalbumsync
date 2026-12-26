@@ -27,6 +27,7 @@ from .canary import (
 )
 from .config import (
     DEFAULT_CONFIG_PATH,
+    forward_mirror_settings,
     load_config,
     profile_init_command,
     render_default_config,
@@ -39,6 +40,12 @@ from .exceptions import (
     ImmichApiError,
     LockHeldError,
     UnsafePathError,
+)
+from .forward_mirror import (
+    FORWARD_MIRROR_FILE,
+    load_mirror_inputs,
+    plan_mirror,
+    save_mirror_summary,
 )
 from .health import (
     LAST_PROBE_CHECK,
@@ -67,6 +74,7 @@ from .immich import (
     ExportDbPathIndex,
     ImmichClient,
     ImmichRequestStats,
+    fetch_album_assets,
     read_jsonl_queue,
     record_immich_canary,
     strip_external_root,
@@ -210,6 +218,12 @@ def _build_parser() -> argparse.ArgumentParser:
                 "--sandbox",
                 action="store_true",
                 help="With --plan-stacks: use synthetic data, without a config file or network.",
+            )
+            p.add_argument(
+                "--forward-albums",
+                action="store_true",
+                help="Show which Immich albums a mirror of your Photos albums would create and "
+                "fill, instead of running the bridge (only with --dry-run).",
             )
 
     pause_p = sub.add_parser("pause", help="Save a pause (4 hours unless told otherwise).")
@@ -602,7 +616,7 @@ def _album_membership(
         if entry is not None:
             asset_ids = entry.asset_ids
         else:
-            assets, verified, use_search = _fetch_album(
+            assets, verified, use_search = fetch_album_assets(
                 client, album, use_search=use_search, page_size=page_size
             )
             cache.note_added(album_id, assets)
@@ -616,32 +630,6 @@ def _album_membership(
         for asset_id in asset_ids:
             membership.setdefault(asset_id, set()).add(album_name)
     return membership, frozenset(unverified)
-
-
-def _fetch_album(
-    client: ImmichClient, album: dict[str, Any], *, use_search: bool, page_size: int
-) -> tuple[list[dict[str, Any]], bool, bool]:
-    """Return (assets, membership is verified, whether to use search from now on)."""
-    album_id = str(album.get("id", ""))
-    assets: Any = None
-    if not use_search:
-        detail = client.get_album(album_id)
-        use_search = "assets" not in detail
-        assets = detail.get("assets")
-    if isinstance(assets, list):
-        return assets, True, use_search
-    assets = client.search_album_assets(album_id, size=page_size)
-    asset_count, has_valid_count = _asset_count(album)
-    found = len({asset["id"] for asset in assets})
-    return assets, has_valid_count and found >= asset_count, use_search
-
-
-def _asset_count(album: dict[str, Any]) -> tuple[int, bool]:
-    """Return (count, is_valid); is_valid means assetCount was present and an integer."""
-    count = album.get("assetCount")
-    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
-        return count, True
-    return 0, False
 
 
 def _iter_external_assets(
@@ -683,6 +671,8 @@ def _asset_keywords(asset: dict[str, Any]) -> list[str]:
 
 
 def _check_plan_stacks_flags(args: argparse.Namespace) -> None:
+    if args.plan_stacks and args.forward_albums:
+        raise ConfigError("--plan-stacks cannot be combined with --forward-albums")
     if args.plan_stacks and (args.dry_run or args.full_reconcile):
         raise ConfigError("--plan-stacks cannot be combined with --dry-run or --full-reconcile")
     if args.sandbox and not args.plan_stacks:
@@ -1271,6 +1261,42 @@ def _run_phases(
     return True
 
 
+def _check_forward_albums_args(args: argparse.Namespace) -> None:
+    if not args.dry_run:
+        raise ConfigError(
+            "Writing Photos albums to Immich is not available yet. Add --dry-run to see what "
+            "--forward-albums would do."
+        )
+    if args.full_reconcile:
+        raise ConfigError("--forward-albums cannot be combined with --full-reconcile.")
+
+
+def _handle_forward_albums(cfg: AppConfig) -> None:
+    """Print the plan of the album mirror and save its counts.
+
+    Takes no run lock and opens no state store, because both create files in `state_dir`.
+    """
+    if cfg.immich.mode != "immich_api":
+        raise ConfigError(
+            f"--forward-albums needs immich.mode 'immich_api', but it is {cfg.immich.mode!r}."
+        )
+    settings = forward_mirror_settings(cfg)
+    now = time.time()
+    inputs = load_mirror_inputs(cfg, settings.album_prefix, now_ts=now)
+    api_key = resolve_config_api_key(cfg)
+    if not api_key:
+        raise CloudAlbumSyncError("Immich API key not configured.")
+    with ImmichClient(
+        cfg.immich.url, api_key, timeout_seconds=cfg.immich.request_timeout_seconds
+    ) as client:
+        result = plan_mirror(inputs, client, _iter_external_assets(client, cfg.immich), now_ts=now)
+    _print_phase("forward_mirror", result.to_dict())
+    try:
+        save_mirror_summary(cfg.state_dir, result)
+    except (OSError, UnsafePathError) as exc:
+        print(f"WARNING: cannot save {FORWARD_MIRROR_FILE}: {exc}", file=sys.stderr)
+
+
 def _dry_run_phases(cfg: AppConfig) -> dict[str, dict[str, Any]]:
     """Run the equivalent of `cas sync --dry-run` and return each phase result by name."""
     phases: dict[str, dict[str, Any]] = {}
@@ -1288,6 +1314,9 @@ def _run_command(cfg: AppConfig, args: argparse.Namespace, heartbeats: _RunHeart
     _require_isolated_profile(cfg)
     if getattr(args, "plan_stacks", False):
         _print_phase("stack_plan", _plan_library_stacks(cfg))
+        return 0
+    if getattr(args, "forward_albums", False):
+        _handle_forward_albums(cfg)
         return 0
     check_gate = _GateCheck(cfg) if _gate_applies(args) else None
     held = check_gate() if check_gate is not None else RunGate(mode="full")
@@ -1372,6 +1401,8 @@ def main(argv: list[str] | None = None) -> int:
                 _print_phase("stack_plan", report)
                 return 0
 
+        if getattr(args, "forward_albums", False):
+            _check_forward_albums_args(args)
         return _run_monitored(load_config(args.config), args)
     except CloudAlbumSyncError as exc:
         msg = redact_sensitive_text(str(exc))
