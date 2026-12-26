@@ -376,6 +376,10 @@ CloudAlbumSync is open source under the MIT license and free for the community. 
 
 Apple, macOS, Photos, and iCloud are trademarks or service marks of Apple Inc., registered in the U.S. and other countries and regions. CloudAlbumSync is an independent open-source software project by CombSmith LLC and is not affiliated with, endorsed by, or sponsored by Apple Inc.
 
+## Beta Testing
+
+Help test CloudAlbumSync on a second Mac or a disposable setup: the [seven-night beta soak checklist](docs/beta-soak-checklist.md) gives the exact commands, the expected results, and how to report back without sharing private data.
+
 ## Contributing
 
 See the [Contributing Guide](https://github.com/combsmith/.github/blob/main/CONTRIBUTING.md), [Security Policy](https://github.com/combsmith/.github/blob/main/SECURITY.md), and [Architecture Decision Records](docs/adr/README.md).
