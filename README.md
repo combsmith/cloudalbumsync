@@ -24,6 +24,7 @@
   │  • BatchMode + StrictHostKeyChecking + .cas-library.json │
   │  • Skip-list-before-prune invariant + pre-manifest     │
   │  • Post-prune sqlite3.backup() DR snapshot             │
+  │  • cas-manifest.json: albums, keywords, favorites      │
   └──────────────────────────┬─────────────────────────────┘
                              ▼
   ┌────────────────────────────────────────────────────────┐
@@ -304,6 +305,22 @@ These folders remain. The spool can hold photos that are not on your NAS yet, so
 - `cas doctor` lists a fix under `hints` for each problem the probe or the Immich check found.
 - Each probe saves its states, counts and check time in `remote_probe.json` in `state_dir` (mode `0600`). The file holds no file names, host, user or remote path.
 - Without the flag, `cas doctor` and the MCP tool `cas_doctor_report` start no SSH. They show the last saved result and its age as `last_nas_probe`. It is history, so it never changes a layer status.
+
+## Album List on the NAS
+
+After each successful `cas sync`, `cas transfer` or `cas flush`, CloudAlbumSync keeps `cas-manifest.json` up to date in `nas.remote_path`, next to `.cas-library.json`. It lists every archived photo with its files, albums (with their folders), keywords and favorite flag, so this organization is not lost with your Mac and Immich. No command restores it to a Photos library yet; the [format](docs/adr/0006-archive-manifest-and-restore-check.md) is documented JSON.
+
+- The file is uploaded only when its content changed, or when it is missing or empty on the NAS. Changes made in Photos appear after the next `cas sync` or snapshot refresh.
+- A photo you delete from Photos stays listed with its last known albums, keywords and favorite flag, and is marked as no longer in the library.
+- It holds album names, keywords and file names and is not encrypted. The file on the NAS and the local copy in `state_dir` have mode `0600`.
+- The `transfer` result shows `manifest_status`: `ok` (uploaded), `unchanged`, `dry_run`, or one of these:
+
+| `manifest_status` | Meaning |
+| --- | --- |
+| `failed` | The update failed. The photos were still transferred, and the next run tries again. |
+| `skipped_no_snapshot` | There is no usable Photos snapshot yet. `cas sync` creates one. |
+| `skipped_outdated_snapshot` | The snapshot does not hold album folders, usually because an older version saved it. `cas sync` replaces it. |
+| `skipped_untrusted_remote` | There was no matching local copy, and the file on the NAS is damaged, unreadable, from a newer version or from another library. It was not replaced. Follow the warning: update CloudAlbumSync, or delete the file on the NAS and sync again. |
 
 ## Read-Only or Read-Write Mount
 

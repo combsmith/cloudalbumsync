@@ -50,7 +50,8 @@ Each asset has these fields:
 - After each successful transfer, including one with an empty spool, and after the skip list, the file records and pruning (ADR-0001). A manifest problem never fails a transfer, blocks pruning or changes the skip list.
 - Only when the content digest changed, or the file is missing or empty on the NAS. An old `generated_at` therefore means that nothing changed, not that the archive is out of date.
 - It lists every asset in `synced_assets`. A photo that left the library stays listed with `in_library: false` and its last known metadata, because its files stay on the NAS.
-- A manifest on the NAS that is damaged, from a newer version or from another library is never overwritten.
+- A run without a local copy of the last manifest, or without a record of an upload to this NAS folder, reads the manifest on the NAS first and keeps its entries. If that file is damaged, unreadable, from a newer version or from another library, it is not overwritten. Other runs only check that the file exists and is not empty, because reading it every time would be slow.
+- A photo that is in neither the snapshot nor an earlier manifest has unknown metadata. It counts as still in the library only if it was archived after the snapshot was saved.
 
 ### 4. Where each field is recovered from
 

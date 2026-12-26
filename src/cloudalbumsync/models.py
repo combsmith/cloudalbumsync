@@ -322,6 +322,7 @@ class TransferRunResult:
     files_kept_changed: int = 0
     synced_uuids_updated: int = 0
     db_backup_status: str = "skipped"
+    manifest_status: str = "skipped"
     warnings: tuple[str, ...] = ()
     detail: str = ""
 

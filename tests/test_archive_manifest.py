@@ -22,9 +22,11 @@ from cloudalbumsync.archive_manifest import (
     ArchiveManifest,
     AssetMetadata,
     ManifestAsset,
+    build_manifest,
     content_digest,
     decode_manifest,
     encode_manifest,
+    merge_manifests,
     read_manifest,
     write_manifest,
 )
@@ -34,6 +36,7 @@ from cloudalbumsync.exceptions import (
     ArchiveManifestVersionError,
     CloudAlbumSyncError,
 )
+from cloudalbumsync.models import PhotoSnapshotItem, SyncedAssetRecord
 
 LIBRARY = "AAAAAAAA-0000-4000-8000-000000000000"
 U1 = "00000000-0000-4000-8000-000000000001"
@@ -374,3 +377,66 @@ def test_oversized_local_file_is_rejected(tmp_path: Path) -> None:
 def test_missing_local_file_is_not_reported_as_damaged(tmp_path: Path) -> None:
     with PinnedDir(tmp_path) as directory, pytest.raises(FileNotFoundError):
         read_manifest(directory)
+
+
+# --- building and merging (#131) ---------------------------------------------------------------
+
+SNAPSHOT_TS = 1000.0
+
+
+def build(
+    *synced: SyncedAssetRecord,
+    snapshot: dict[str, PhotoSnapshotItem] | None = None,
+    previous: ArchiveManifest | None = None,
+) -> dict[str, ManifestAsset]:
+    built = build_manifest(
+        library_uuid=LIBRARY,
+        generated_at=NOW,
+        synced=synced,
+        snapshot=snapshot or {},
+        snapshot_ts=SNAPSHOT_TS,
+        previous=previous,
+    )
+    assert round_trip(built).library_uuid == LIBRARY
+    return {a.uuid: a for a in built.assets}
+
+
+def record(uuid: str = U1, *, synced_at: float = SNAPSHOT_TS - 1) -> SyncedAssetRecord:
+    return SyncedAssetRecord(uuid, 2.0, "new", ("new.heic",), synced_at)
+
+
+def test_build_takes_files_from_the_record_and_metadata_from_the_snapshot() -> None:
+    item = PhotoSnapshotItem(
+        uuid=U1,
+        original_filename="",
+        date="",
+        keywords=("snow",),
+        favorite=True,
+        album_paths=(("Immich", "Travel", "2026-Alps"), ("Pets",)),
+    )
+    built = build(record(), snapshot={U1: item}, previous=manifest(asset(in_library=False)))
+    metadata = AssetMetadata(albums=(ALPS, PETS), keywords=("snow",), favorite=True)
+    assert built == {U1: ManifestAsset(U1, ("new.heic",), 2.0, "new", metadata)}
+
+
+def test_build_marks_a_photo_missing_from_a_later_snapshot_as_gone() -> None:
+    known = asset().metadata
+    gone = build(record(), previous=manifest(asset(), asset(U2)))
+    assert [(a.metadata, a.in_library) for a in gone.values()] == [(known, False)] * 2
+    # Archived before the snapshot and never seen: it left the library before the upgrade.
+    assert not build(record())[U1].in_library
+
+
+@pytest.mark.parametrize("previous", [None, manifest(asset(metadata=None))])
+def test_build_keeps_a_photo_added_after_the_snapshot_in_the_library(
+    previous: ArchiveManifest | None,
+) -> None:
+    built = build(record(synced_at=SNAPSHOT_TS), previous=previous)[U1]
+    assert (built.metadata, built.in_library) == (None, True)
+
+
+def test_merge_prefers_the_first_manifest_but_keeps_known_metadata() -> None:
+    first = manifest(asset(U1, metadata=None, metadata_sig="first"))
+    second = manifest(asset(U1, metadata_sig="second"), asset(U2))
+    merged = {a.uuid: a for a in merge_manifests(first, second).assets}
+    assert merged == {U1: asset(U1, metadata_sig="first"), U2: asset(U2)}
