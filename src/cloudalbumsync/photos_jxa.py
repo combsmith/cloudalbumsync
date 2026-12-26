@@ -38,6 +38,7 @@ from .swift_helper import SwiftHelper, compile_swift_helper
 
 SNAPSHOT_FILE = "photos_snapshot.json"
 SNAPSHOT_SHA_FILE = "photos_snapshot.sha256"
+SNAPSHOT_TIMEOUT_SECONDS = 1800.0
 
 # `AlbumRemoveHelper.swift` exits 2 (bad request) and 3 (no permission) before any change.
 HELPER_UNCHANGED_EXIT_CODES = frozenset({2, 3})
@@ -330,7 +331,9 @@ def resolve_osxphotos_python(osxphotos_bin: str) -> str:
 
 
 def _run_snapshot_script(
-    config: AppConfig, runner: Callable[..., subprocess.CompletedProcess[str]]
+    config: AppConfig,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    timeout: float = SNAPSHOT_TIMEOUT_SECONDS,
 ) -> str:
     """Read the live Photos library through `osxphotos` and return the snapshot JSON."""
     osxphotos_bin = resolve_trusted_binary("osxphotos")
@@ -340,7 +343,7 @@ def _run_snapshot_script(
         with contextlib.suppress(UnsafePathError):
             cmd = [resolve_trusted_binary("caffeinate"), "-i", *cmd]
     proc = runner(
-        cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800, check=False
+        cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, check=False
     )
     if proc.returncode != 0:
         raise MetadataBridgeError(
@@ -353,12 +356,13 @@ def read_photos_snapshot(
     config: AppConfig,
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout: float = SNAPSHOT_TIMEOUT_SECONDS,
 ) -> dict[str, PhotoSnapshotItem]:
     """Return the live snapshot without creating or changing any file in `state_dir`.
 
     Saving it would move `snapshot_watermark`, which counts toward quarantining pending writes.
     """
-    return _parse_snapshot(_run_snapshot_script(config, runner))
+    return _parse_snapshot(_run_snapshot_script(config, runner, timeout))
 
 
 def refresh_photos_snapshot(

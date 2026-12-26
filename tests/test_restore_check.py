@@ -7,6 +7,7 @@ import socket
 import subprocess
 import unicodedata
 from collections.abc import Collection, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -25,10 +26,12 @@ from cloudalbumsync.models import PhotoSnapshotItem
 from cloudalbumsync.remote_sample import is_sidecar
 from cloudalbumsync.restore_check import (
     MAX_TEXT_ITEMS,
+    NOT_CHECKED,
     FieldResult,
     FileCheck,
     MissingItem,
     RestoreReport,
+    check_archive_only,
     compare_archive,
     render_report,
 )
@@ -463,10 +466,55 @@ def test_restore_without_verify_is_a_usage_error(
     assert "--verify" in capsys.readouterr().err
 
 
-def test_verify_without_sandbox_is_not_supported_yet(
-    isolated: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert main(["restore", "--verify"]) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "only supports" in captured.err and "--sandbox" in captured.err
+# --- fields for a real archive -------------------------------------------------------------------
+
+
+def test_keywords_are_not_checked_without_sidecar_data() -> None:
+    manifest = ArchiveManifest(LIBRARY, 0.0, (archived(),))
+    files = FileCheck(present=frozenset({"1.heic", "1.heic.xmp"}), missing=frozenset())
+    report = compare_archive(manifest, files, None, {uid(1): photo(keywords=("dog",))})
+    assert report.keywords == NOT_CHECKED
+    assert report.complete
+    assert report.to_dict()["fields"]["keywords"]["checked"] is False
+    assert "keywords: not checked" in render_report(report)
+
+
+def test_report_is_complete_only_without_gaps() -> None:
+    assert compare([archived()], [photo(), photo(2)]).complete
+    assert not compare([archived()], [photo()], missing=["1.heic"]).complete
+    assert not compare([archived()], [photo()], unanswered=["1.heic"]).complete
+    assert not compare([archived()], [photo(favorite=True)]).complete
+
+
+def test_text_says_when_the_manifest_changed_and_that_an_old_date_is_normal() -> None:
+    text = render_report(compare([archived()], [photo()]))
+    assert "last changed: 1970-01-01 00:00 UTC" in text
+    assert "old date is normal" in text
+    assert "since the last sync" in text and "cas sync" in text
+
+
+def test_files_of_photos_that_left_the_library_are_shown_separately() -> None:
+    assets = (archived(), *(archived(n, in_library=False) for n in (2, 3, 4)))
+    files = FileCheck(
+        present=frozenset({"1.heic", "1.heic.xmp", "4.heic", "4.heic.xmp"}),
+        missing=frozenset({"2.heic"}),
+    )
+    result = check_archive_only(ArchiveManifest(LIBRARY, 0.0, assets), files, [uid(1)])
+    assert counts(result) == (3, 1, 1, 1)
+    assert result.missing == (MissingItem(uid(2), "2.heic", ("2.heic",)),)
+
+    report = compare([archived()], [photo()])
+    assert report.archive_only is None
+    assert "No longer in the library" not in render_report(report)
+    report = replace(report, archive_only=result)
+    assert report.complete
+    assert report.to_dict()["archive_only"]["missing"] == 1
+    text = render_report(report)
+    assert "No longer in the library: 3 photo(s), 1 with missing files, 1 not verified" in text
+    assert "missing: 2.heic" in text
+    assert "gave no clear answer" in text
+
+
+def test_text_has_no_line_for_photos_that_left_the_library_without_any() -> None:
+    empty = replace(compare([archived()], [photo()]), archive_only=FieldResult(0, (), 0))
+    assert "No longer in the library" not in render_report(empty)

@@ -9,10 +9,12 @@ from __future__ import annotations
 import unicodedata
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import PurePosixPath
 from typing import Any
 
 from .album_paths import AlbumPath, normalize_album_name
-from .archive_manifest import ArchiveManifest, ManifestAsset
+from .archive_manifest import MANIFEST_NAME, ArchiveManifest, ManifestAsset
 from .models import PhotoSnapshotItem
 from .remote_sample import is_sidecar
 from .sanitizers import display_text
@@ -22,7 +24,10 @@ MAX_TEXT_ITEMS = 5
 
 @dataclass(frozen=True, slots=True)
 class FileCheck:
-    """Definite answers about files on the NAS, by manifest path; other paths are not verified."""
+    """Definite answers about files on the NAS, by manifest path; other paths are not verified.
+
+    An empty file belongs in `missing`.
+    """
 
     present: frozenset[str]
     missing: frozenset[str]
@@ -60,6 +65,8 @@ class FieldResult:
     """Keywords only: recovered ones found in the manifest but not in a sidecar read.
 
     Supplementary; already part of `recovered`. None for fields without this count."""
+    checked: bool = True
+    """False if the field was left out of the check; every count is then 0."""
 
     @property
     def expected(self) -> int:
@@ -72,6 +79,7 @@ class FieldResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "checked": self.checked,
             "expected": self.expected,
             "recovered": self.recovered,
             "missing": len(self.missing),
@@ -82,16 +90,29 @@ class FieldResult:
         }
 
 
+NOT_CHECKED = FieldResult(0, (), 0, checked=False)
+
+
 @dataclass(frozen=True, slots=True)
 class RestoreReport:
-    """Result per field for archived photos, and the number of live photos not archived yet."""
+    """Result per field for archived photos, and the number of live photos not archived yet.
+
+    `archive_only` is the result of `check_archive_only`, or None if that was not run.
+    """
 
     files: FieldResult
     keywords: FieldResult
     favorites: FieldResult
     albums: FieldResult
     not_archived: int
+    manifest_changed_at: float
+    archive_only: FieldResult | None = None
     sandbox: bool = False
+
+    @property
+    def complete(self) -> bool:
+        """True if every checked field was fully recovered and verified."""
+        return all(result.recovered == result.expected for result in self.fields.values())
 
     @property
     def fields(self) -> dict[str, FieldResult]:
@@ -105,7 +126,9 @@ class RestoreReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "sandbox": self.sandbox,
+            "manifest_changed_at": self.manifest_changed_at,
             "fields": {name: result.to_dict() for name, result in self.fields.items()},
+            "archive_only": self.archive_only.to_dict() if self.archive_only else None,
             "not_archived": self.not_archived,
         }
 
@@ -131,13 +154,14 @@ class _Tally:
 def compare_archive(
     manifest: ArchiveManifest,
     files: FileCheck,
-    sidecar_keywords: Mapping[str, Collection[str]],
+    sidecar_keywords: Mapping[str, Collection[str]] | None,
     live: Mapping[str, PhotoSnapshotItem],
 ) -> RestoreReport:
     """Compare the archive with the live library.
 
     `sidecar_keywords` holds the keywords of each sidecar that was read, by manifest path. Leave
-    out a sidecar that could not be read; an empty collection means that it has no keywords.
+    out a sidecar that could not be read; an empty collection means that it has no keywords. Pass
+    None to leave keywords out of the check.
     """
     assets = {asset.uuid.upper(): asset for asset in manifest.assets}
     photos = {photo.uuid.upper(): photo for photo in live.values()}
@@ -146,16 +170,35 @@ def compare_archive(
     for uuid in sorted(photos.keys() & assets.keys()):
         photo, asset = photos[uuid], assets[uuid]
         _check_files(by_file, photo, asset, files)
-        _check_keywords(by_keyword, photo, asset, files, sidecar_keywords)
+        if sidecar_keywords is not None:
+            _check_keywords(by_keyword, photo, asset, files, sidecar_keywords)
         _check_favorite(by_favorite, photo, asset)
         _check_albums(by_album, photo, asset)
     return RestoreReport(
         files=by_file.result(),
-        keywords=by_keyword.result(),
+        keywords=NOT_CHECKED if sidecar_keywords is None else by_keyword.result(),
         favorites=by_favorite.result(),
         albums=by_album.result(),
         not_archived=len(photos.keys() - assets.keys()),
+        manifest_changed_at=manifest.generated_at,
     )
+
+
+def check_archive_only(
+    manifest: ArchiveManifest, files: FileCheck, live: Collection[str]
+) -> FieldResult:
+    """Check the files of archived photos that are no longer in the library.
+
+    No percentage includes them (ADR-0006 section 5). `live` holds the UUIDs of the library.
+    """
+    in_library = {uuid.upper() for uuid in live}
+    tally = _Tally()
+    for asset in sorted(manifest.assets, key=lambda asset: asset.uuid):
+        if asset.uuid.upper() not in in_library:
+            # Photos no longer knows the original name, so use the one in the archive.
+            name = PurePosixPath(next(iter(asset.relpaths), "")).name
+            _check_files(tally, PhotoSnapshotItem(asset.uuid, name, ""), asset, files)
+    return tally.result()
 
 
 def _check_files(
@@ -233,16 +276,43 @@ def _nfc_set(names: Iterable[str]) -> set[str]:
 def render_report(report: RestoreReport) -> str:
     """Return the text report, with up to `MAX_TEXT_ITEMS` missing items per field."""
     marker = " (SANDBOX: made-up data, not your library)" if report.sandbox else ""
-    lines = [f"Restore check{marker}"]
+    changed = datetime.fromtimestamp(report.manifest_changed_at, UTC)
+    lines = [
+        f"Restore check{marker}",
+        f"{MANIFEST_NAME} last changed: {changed:%Y-%m-%d %H:%M} UTC "
+        "(an old date is normal if nothing changed since)",
+    ]
     for name, result in report.fields.items():
         lines += _render_field(name, result)
     lines.append(
         f"Not archived yet: {report.not_archived} photo(s), not included in the percentages"
     )
+    if report.archive_only is not None:
+        lines += _render_archive_only(report.archive_only)
+    if report.files.not_verified or (report.archive_only and report.archive_only.not_verified):
+        lines.append(
+            "Files are not verified if the NAS gave no clear answer or the time limit was reached."
+        )
+    lines.append(
+        "Album, keyword and favorite changes made in Photos since the last sync show as missing; "
+        "run 'cas sync' first to include them."
+    )
     return "\n".join(lines) + "\n"
 
 
+def _render_archive_only(result: FieldResult) -> list[str]:
+    if not result.expected:
+        return []
+    summary = (
+        f"No longer in the library: {result.expected} photo(s), {len(result.missing)} with "
+        f"missing files, {result.not_verified} not verified, not included in the percentages"
+    )
+    return [summary, *_render_missing("files", result)]
+
+
 def _render_field(name: str, result: FieldResult) -> list[str]:
+    if not result.checked:
+        return [f"  {name}: not checked"]
     if result.percent is None:
         return [f"  {name}: nothing to recover"]
     lines = [
@@ -251,6 +321,11 @@ def _render_field(name: str, result: FieldResult) -> list[str]:
     ]
     if result.manifest_only is not None:
         lines.append(f"    of the recovered, {result.manifest_only} found only in the manifest")
+    return lines + _render_missing(name, result)
+
+
+def _render_missing(name: str, result: FieldResult) -> list[str]:
+    lines = []
     for item in result.missing[:MAX_TEXT_ITEMS]:
         lines.append(f"    missing: {_describe(name, item)}")
     hidden = len(result.missing) - MAX_TEXT_ITEMS
