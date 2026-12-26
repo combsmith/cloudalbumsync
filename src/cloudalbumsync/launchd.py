@@ -19,7 +19,50 @@ FLUSH_LABEL = "com.combsmith.cloudalbumsync.flush"
 LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
 
 
+def _owner_only_writable(path: Path) -> bool:
+    """True when `path` is owned by root or the current user and not group/world writable."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return st.st_uid in (0, os.getuid()) and not (st.st_mode & 0o022)
+
+
+def _homebrew_stable_cas() -> str | None:
+    """Return `<prefix>/bin/cas` when running from the Homebrew formula, else None.
+
+    The formula's virtualenv is `<prefix>/Cellar/cloudalbumsync/<version>/libexec`, which an
+    upgrade deletes. `<prefix>/bin` is not checked for group write access, because Homebrew
+    makes it group-writable; the link must instead resolve to this virtualenv's own `cas`
+    script, not another version's file or another executable in the keg.
+    """
+    for venv in (Path(sys.prefix), Path(sys.prefix).resolve()):
+        rack = venv.parent.parent
+        if venv.name != "libexec" or rack.name != "cloudalbumsync" or rack.parent.name != "Cellar":
+            continue
+        stable = rack.parent.parent / "bin" / "cas"
+        try:
+            resolved = stable.resolve()
+        except (OSError, RuntimeError):
+            resolved = None
+        if (
+            resolved is not None
+            and resolved.is_file()
+            and resolved == (venv / "bin" / "cas").resolve()
+            and os.access(resolved, os.X_OK)
+            and _owner_only_writable(resolved)
+        ):
+            return str(stable)
+        raise UnsafePathError(
+            f"{stable} does not belong to the Homebrew install. Run 'brew link cloudalbumsync'."
+        )
+    return None
+
+
 def _resolve_cas_binary() -> str:
+    homebrew_cas = _homebrew_stable_cas()
+    if homebrew_cas is not None:
+        return homebrew_cas
     try:
         # Include the active environment's console-script dir (venv / pipx installs).
         return resolve_trusted_binary("cas", extra_dirs=(Path(sys.prefix) / "bin",))

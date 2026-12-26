@@ -1,0 +1,107 @@
+# Audits, installs and tests packaging/homebrew/cloudalbumsync.rb on macOS.
+# Runs only for some paths, so it must not be listed in .github/required-checks.json.
+name: Homebrew formula
+
+on:
+  push:
+    branches: [main]
+    paths: &formula_paths
+      - .github/workflows/homebrew.yml
+      - packaging/homebrew/**
+      - pyproject.toml
+      - requirements/build.txt
+      - src/cloudalbumsync/launchd.py
+  pull_request:
+    branches: [main]
+    paths: *formula_paths
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: homebrew-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  homebrew-formula:
+    name: homebrew-formula
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      FORMULA: combsmith/tap/cloudalbumsync
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: |
+          for attempt in 1 2 3; do
+            if python -m pip install --require-hashes -r requirements/build.txt; then
+              exit 0
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "::error::pip install failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "::warning::pip install failed (attempt ${attempt}/3); retrying in $((attempt * 15))s" >&2
+            sleep "$((attempt * 15))"
+          done
+
+      - name: Put the committed formula in a temporary local tap
+        run: |
+          brew tap-new --no-git combsmith/tap
+          cp packaging/homebrew/cloudalbumsync.rb "$(brew --repository combsmith/tap)/Formula/"
+          # Homebrew 6 and later refuse to load formulae from taps that are not trusted.
+          brew trust --formula "${FORMULA}"
+
+      - name: Audit the formula as committed
+        run: brew audit --strict --formula "${FORMULA}"
+
+      # The published package can be older than this checkout, so the install test needs a
+      # source distribution built here. Only the tap's copy of the formula is changed.
+      - name: Point the tap copy at a source distribution built from the checkout
+        run: |
+          python -m build --no-isolation --sdist --outdir "${RUNNER_TEMP}/sdist"
+          sdist="$(ls "${RUNNER_TEMP}"/sdist/cloudalbumsync-*.tar.gz)"
+          digest="$(shasum -a 256 "${sdist}" | cut -d ' ' -f 1)"
+          target="$(brew --repository combsmith/tap)/Formula/cloudalbumsync.rb"
+          # Two-space indentation matches the formula's own source, not its resources.
+          sed -e "s|^  url \".*\"|  url \"file://${sdist}\"|" \
+              -e "s|^  sha256 \".*\"|  sha256 \"${digest}\"|" \
+              packaging/homebrew/cloudalbumsync.rb > "${target}"
+          grep -qxF "  url \"file://${sdist}\"" "${target}"
+          grep -qxF "  sha256 \"${digest}\"" "${target}"
+
+      - name: Install the formula from source
+        run: brew install --build-from-source --formula "${FORMULA}"
+
+      - name: Run the formula test
+        run: brew test "${FORMULA}"
+
+      - name: Check that LaunchAgents use the stable Homebrew path
+        run: |
+          cas="$(brew --prefix)/bin/cas"
+          config="${RUNNER_TEMP}/cas-config/config.yaml"
+          "${cas}" init --output "${config}"
+          "${cas}" --config "${config}" launchd render > "${RUNNER_TEMP}/plists.txt"
+          cat "${RUNNER_TEMP}/plists.txt"
+          if grep -F "Cellar" "${RUNNER_TEMP}/plists.txt"; then
+            echo "::error::A LaunchAgent uses a versioned Cellar path" >&2
+            exit 1
+          fi
+          count="$(grep -cF "<string>${cas}</string>" "${RUNNER_TEMP}/plists.txt" || true)"
+          if [ "${count}" -ne 2 ]; then
+            echo "::error::Expected 2 LaunchAgents to use ${cas}, found ${count}" >&2
+            exit 1
+          fi
