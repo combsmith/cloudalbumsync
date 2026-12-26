@@ -260,7 +260,14 @@ def _run_bridge_phase(
     removed = run_photokit_removals(ops, config=config, ledger=ledger)
     # A scan that matched nothing (Immich has not scanned the library yet, or the mount is gone)
     # evaluated no asset, so it must not count as a sweep and put the next one off by a day.
-    if sweep is not None and sweep.cache.complete and not matched_nothing:
+    # A full sweep with unverified albums must not be saved either; the cache is incomplete,
+    # so the next run should retry as a full sweep to verify those albums and plan removals.
+    if (
+        sweep is not None
+        and sweep.cache.complete
+        and not matched_nothing
+        and (incremental or not unverified_albums)
+    ):
         sweep.save(ledger)
     return BridgeRunResult(
         status="ok",

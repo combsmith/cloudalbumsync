@@ -430,7 +430,14 @@ def test_unverified_or_unstampable_albums_are_never_cached(
         server.fetched.clear()
         bridge.run(now)
         assert "alb1" in server.fetched
-        assert set(bridge.saved()["albums"]) == {"alb2"}
+        # Unverified album (assetCount mismatch) prevents state save; unstampable but verified
+        # album is OK to save (not in unverified set). Both cases never cache the problem album.
+        if changes.get("assetCount") == 9:
+            # Unverified: state not saved
+            assert not bridge.state_path.exists()
+        else:
+            # Unstampable but verified: state saved with only alb2
+            assert set(bridge.saved()["albums"]) == {"alb2"}
 
 
 # --------------------------------------------------------------------------- removals
