@@ -707,6 +707,12 @@ def _plan_library_stacks(config: AppConfig) -> dict[str, Any]:
     with ImmichClient(
         config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
     ) as client:
+        if not client.supports_unstacked_filter:
+            # Checked before the full scan: such a server would report stacked photos as new.
+            raise ImmichApiError(
+                "--plan-stacks needs an Immich server that can filter out stacked assets; "
+                "this one cannot, or its version is unknown."
+            )
         found = (
             _bridge_record(asset, index, config, {})
             for asset in _iter_external_assets(client, config.immich)

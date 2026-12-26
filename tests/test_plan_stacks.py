@@ -245,7 +245,7 @@ def test_rows_still_in_the_wal_are_read_without_touching_it(
     assert json.loads(capsys.readouterr().out)["stack_plan"]["matched_assets"] == 1
 
 
-@pytest.mark.parametrize("version", [FLAT, STRUCTURED], ids=str)
+@pytest.mark.parametrize("version", [STRUCTURED], ids=str)
 def test_request_limit_on_the_large_library(
     config: Path, version: Version, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -328,6 +328,27 @@ def test_failed_request_is_an_error_without_a_report(
     assert _run(config, library) == 1
     out, err = capsys.readouterr()
     assert out == "" and "HTTP 403" in err
+
+
+def test_server_without_unstacked_filter_is_rejected_before_any_scan(
+    config: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    library = _duplicates()
+    library.version = FLAT
+    assert _run(config, library) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "filter out stacked" in err
+    assert library.requests == [("GET", "/api/server/version")]
+
+
+def test_unstacked_search_on_a_flat_server_raises() -> None:
+    server = SyntheticImmichServer(SMALL, "3.x", FLAT)
+    settings = ImmichConfig(external_root=EXTERNAL_ROOT)
+    with (
+        ImmichClient(BASE_URL, "tok_ok", transport=server.transport()) as client,
+        pytest.raises(ImmichApiError, match="filtering out stacked"),
+    ):
+        list(_iter_external_assets(client, settings, unstacked_only=True))
 
 
 def test_unreadable_export_db_names_the_real_file(
@@ -413,7 +434,7 @@ def _bodies(version: Version, **options: Any) -> list[dict[str, Any]]:
     return bodies
 
 
-@pytest.mark.parametrize("version", [FLAT, STRUCTURED], ids=str)
+@pytest.mark.parametrize("version", [STRUCTURED], ids=str)
 def test_unstacked_search_adds_only_one_field_to_every_page(version: Version) -> None:
     plain = _bodies(version)
     assert len(plain) == 2
@@ -422,7 +443,7 @@ def test_unstacked_search_adds_only_one_field_to_every_page(version: Version) ->
     assert _bodies(version, unstacked_only=True) == expected
 
 
-@pytest.mark.parametrize("version", [FLAT, STRUCTURED], ids=str)
+@pytest.mark.parametrize("version", [STRUCTURED], ids=str)
 def test_synthetic_server_leaves_out_stacked_assets(version: Version) -> None:
     server = SyntheticImmichServer(SMALL, "3.x", version)
     settings = ImmichConfig(external_root=EXTERNAL_ROOT)

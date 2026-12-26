@@ -372,6 +372,15 @@ class ImmichClient:
         version = self.server_version
         return version is not None and version >= _STRUCTURED_SEARCH_VERSION
 
+    @property
+    def supports_unstacked_filter(self) -> bool:
+        """Whether `withStacked: false` really leaves out stacked assets.
+
+        The flat search of older servers (2.0.0 and before 3.2.0) accepts the field but never
+        applies it, so only the structured search is trusted. An unknown version is not.
+        """
+        return self._structured_search
+
     def _search_body(
         self,
         *,
@@ -383,6 +392,11 @@ class ImmichClient:
         unstacked_only: bool = False,
     ) -> dict[str, Any]:
         """Build a search body in the server's shape; Immich rejects a mix of the two."""
+        if unstacked_only and not self.supports_unstacked_filter:
+            raise ImmichApiError(
+                "This Immich server does not support filtering out stacked assets "
+                f"(needs {'.'.join(map(str, _STRUCTURED_SEARCH_VERSION))} or newer)"
+            )
         # A top-level field in both shapes. Leaving it out returns stacked assets too.
         stacks = {"withStacked": False} if unstacked_only else {}
         if not self._structured_search:
