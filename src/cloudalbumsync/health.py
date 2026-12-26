@@ -12,6 +12,7 @@ from typing import Any
 
 from . import remote_probe
 from .canary import check_osxphotos_cli, verify_photos_library_schema
+from .config import load_config
 from .exceptions import CanaryFailedError, PauseStateError
 from .immich import (
     NO_LIVE_ASSETS,
@@ -31,6 +32,7 @@ from .models import (
 )
 from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
+from .profiles import check_isolation
 from .remote_probe import Runner
 from .remote_sample import redact_drift
 from .run_gate import ExportHold, load_export_hold
@@ -350,6 +352,7 @@ def run_doctor(
         checks["photos_sqlite"] = f"ERROR: {exc}"
     checks["tcc_identity"] = doctor_check(identity)
     checks["network_policy"] = network_policy_check(config.state_dir, config.network)
+    checks["profile_isolation"] = _isolation_check(config)
     nas_probe = (
         remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
     )
@@ -361,6 +364,19 @@ def run_doctor(
     if redact:
         return dict(_redact_obj(report, _configured_literals(config)))
     return report
+
+
+def _isolation_check(config: AppConfig) -> dict[str, Any]:
+    """Doctor entry for paths shared with other profiles; it names settings, never paths."""
+    report = check_isolation(config, load_config)
+    if not report.applies:
+        return {"status": "not_available"}
+    check: dict[str, Any] = {"status": "ok"}
+    if report.unchecked:
+        check.update(status="WARN", not_checked=list(report.unchecked))
+    if report.conflicts:
+        check.update(status="ERROR", conflicts=[c.message for c in report.conflicts])
+    return check
 
 
 def _configured_literals(config: AppConfig) -> dict[str, str]:

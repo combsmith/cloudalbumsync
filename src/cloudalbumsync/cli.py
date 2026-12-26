@@ -63,7 +63,7 @@ from .photos_jxa import (
     run_photokit_removals,
     snapshot_watermark,
 )
-from .profiles import profile_config_path, profile_from_config_path
+from .profiles import check_isolation, profile_config_path, profile_from_config_path
 from .reconciler import reconcile_operations
 from .remote_probe import probe_remote
 from .run_gate import (
@@ -634,6 +634,23 @@ def _refuse_for_profile(command: str, profile: str | None) -> None:
     )
 
 
+def _require_isolated_profile(cfg: AppConfig) -> None:
+    """Stop when another profile shares a folder, Photos library or NAS path with this one."""
+    report = check_isolation(cfg, load_config)
+    for label in report.unchecked:
+        print(
+            f"WARN: {label} could not be loaded, so it was not checked for shared folders, "
+            "Photos libraries or NAS paths.",
+            file=sys.stderr,
+        )
+    if report.conflicts:
+        found = "; ".join(conflict.message for conflict in report.conflicts)
+        raise ConfigError(
+            f"Profiles overlap: {found}. Nothing was started. "
+            "Give each profile its own folders, Photos library and NAS path."
+        )
+
+
 def _handle_launchd(args: argparse.Namespace) -> None:
     cfg = load_config(args.config)
     if args.launchd_cmd == "render":
@@ -643,6 +660,7 @@ def _handle_launchd(args: argparse.Namespace) -> None:
             print(data.decode("utf-8"))
         return
     if args.launchd_cmd == "install":
+        _require_isolated_profile(cfg)
         written, messages = install_and_record_identity(cfg.state_dir, config_path=cfg.config_path)
         for path in written:
             print(f"Installed {path}")
@@ -766,6 +784,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         cfg = load_config(args.config)
+        _require_isolated_profile(cfg)
         check_gate = _GateCheck(cfg) if _gate_applies(args) else None
         held = check_gate() if check_gate is not None else RunGate(mode="full")
         if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
