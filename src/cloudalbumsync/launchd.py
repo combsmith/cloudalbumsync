@@ -19,6 +19,15 @@ FLUSH_LABEL = "com.combsmith.cloudalbumsync.flush"
 LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
 
 
+def _owner_only_writable(path: Path) -> bool:
+    """True when `path` is owned by root or the current user and not group/world writable."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return st.st_uid in (0, os.getuid()) and not (st.st_mode & 0o022)
+
+
 def _homebrew_stable_cas() -> str | None:
     """Return `<prefix>/bin/cas` when running from the Homebrew formula, else None.
 
@@ -41,6 +50,7 @@ def _homebrew_stable_cas() -> str | None:
             and resolved.is_file()
             and resolved == (venv / "bin" / "cas").resolve()
             and os.access(resolved, os.X_OK)
+            and _owner_only_writable(resolved)
         ):
             return str(stable)
         raise UnsafePathError(

@@ -139,6 +139,17 @@ def test_launchd_homebrew_path_ignores_group_writable_bin_dir(tmp_path: Path) ->
     assert args == [str(prefix / "bin" / "cas"), "sync"]
 
 
+def test_launchd_refuses_homebrew_cas_writable_by_others(tmp_path: Path) -> None:
+    prefix = tmp_path.resolve() / "homebrew"
+    venv = _homebrew_install(prefix)
+    (venv / "bin" / "cas").chmod(0o775)
+    with (
+        patch("cloudalbumsync.launchd.sys.prefix", str(venv)),
+        pytest.raises(UnsafePathError, match="brew link cloudalbumsync"),
+    ):
+        render_launchd_plists(tmp_path / "state")
+
+
 @pytest.mark.parametrize("foreign", ["missing", "script", "loop", "directory"])
 def test_launchd_refuses_homebrew_install_without_its_own_link(
     tmp_path: Path, foreign: str
