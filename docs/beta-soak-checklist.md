@@ -308,7 +308,7 @@ Expected:
 - Two normal run-lock lines (`run lock acquired by custom config (cas sync)` and `run lock released by custom config (cas sync)`), followed by this message, which names the missing column:
 
 ```text
-ERROR: Photos.sqlite schema missing required columns: ZASSET.ZFAVORITE. A macOS update may have changed the Photos database; check for a newer cloudalbumsync release.
+ERROR: Photos.sqlite schema missing required columns: ZASSET.ZFAVORITE. A macOS update may have changed the Photos database; check for a newer cloudalbumsync release. If there is none, run `cas doctor --schema-fingerprint` (with the same --profile or --config that failed) and share the result at https://github.com/combsmith/cloudalbumsync/discussions (it holds no personal data).
 ```
 
 - `exit code: 1`.
