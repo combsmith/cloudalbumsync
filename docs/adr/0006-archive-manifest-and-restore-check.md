@@ -1,0 +1,92 @@
+# ADR-0006: Archive Manifest and Restore Check
+
+- **Status:** Accepted
+- **Date:** 2026-12-26
+
+## Context
+
+The NAS archive holds the photo files and, by default, XMP sidecars with keywords. It does not hold album membership or favorites: `build_osxphotos_command` passes `--sidecar XMP` without `--favorite-rating`, and Immich does not know the Apple albums. If the Mac is lost, both are lost, and nothing reports the gap.
+
+The transfer and a restore check (`cas restore --verify`) need one definition of what the archive must contain. This ADR defines it. `src/cloudalbumsync/archive_manifest.py` implements the format; the upload and the check are separate changes (epic #128) and follow the rules below.
+
+## Decision
+
+### 1. File format
+
+`cas-manifest.json` sits next to `.cas-library.json` in `nas.remote_path`. It is one compact JSON object with sorted keys, in ASCII with `\u` escapes.
+
+| Field | Content |
+| --- | --- |
+| `schema_version` | `1` |
+| `library_uuid` | UUID of the Photos library, as in `.cas-library.json` |
+| `generated_at` | Unix time at which this content was written |
+| `assets` | One entry per archived photo |
+
+Each asset has these fields:
+
+| Field | Content |
+| --- | --- |
+| `uuid` | Photos UUID in upper case, listed once |
+| `relpaths` | Every file of the photo, relative to `nas.remote_path`, exactly as `rsync` sent it (no Unicode normalization) |
+| `apple_mod_ts`, `metadata_sig` | The existing signature pair from `SyncedAssetRecord` |
+| `in_library` | `false` once the photo is no longer in the Photos library |
+| `metadata` | `null` when unknown, otherwise `albums`, `keywords` and `favorite` |
+
+- An album is `{"folders": ["Immich", "Travel"], "title": "2026-Alps"}`. It is never one joined string, because folder names and titles may contain `/`. Names keep their spelling; `normalize_album_name` is used only to compare them.
+- Unknown metadata is `null`, never empty lists. Otherwise a photo that was never looked up would seem to have no albums.
+- The writer sorts every list and drops duplicates, so the same content gives the same bytes apart from `generated_at`. The content digest is the SHA-256 of the same JSON without `generated_at`.
+- Any change to the fields needs a new `schema_version`.
+
+### 2. Strict reader
+
+- The reader refuses invalid JSON, wrong types, missing or unknown fields, invalid or repeated UUIDs, absolute, empty or `..` paths, and files above 128 MiB. A library of 100,000 photos needs about 35 MB. The writer applies the same rules, so it never produces a file that cannot be read.
+- Unknown fields are refused because rewriting the file would silently drop them.
+- File names with a backslash, a control character or invalid UTF-8 are accepted. One such photo must not make the whole manifest unreadable; the check reports its files as not verified if it cannot ask the NAS about them.
+- An unsupported version is a different error (`ArchiveManifestVersionError`) from a damaged file (`ArchiveManifestFormatError`), because the fix differs: update CloudAlbumSync, or replace the file.
+- Error messages name the position of the damaged field, for example `assets[12].relpaths[0]`, and never file content.
+
+### 3. When it is written
+
+- After each successful transfer, including one with an empty spool, and after the skip list, the file records and pruning (ADR-0001). A manifest problem never fails a transfer, blocks pruning or changes the skip list.
+- Only when the content digest changed, or the file is missing or empty on the NAS. An old `generated_at` therefore means that nothing changed, not that the archive is out of date.
+- It lists every asset in `synced_assets`. A photo that left the library stays listed with `in_library: false` and its last known metadata, because its files stay on the NAS.
+- A manifest on the NAS that is damaged, from a newer version or from another library is never overwritten.
+
+### 4. Where each field is recovered from
+
+| Field | Source in the archive |
+| --- | --- |
+| Files | The NAS listing: each path in the manifest is looked up on the NAS |
+| Albums | The manifest |
+| Favorites | The manifest, their only copy on the NAS |
+| Keywords | The XMP sidecar or the manifest; keywords found only in the manifest are also counted separately |
+
+### 5. How percentages are calculated
+
+- Percentage = recovered items / items the live library has, counted only for photos that are in the manifest.
+- One item is: for files, one photo with all its recorded files; for keywords, one photo and keyword; for favorites, one photo that is a favorite in Photos; for albums, one photo and album, compared by folders and title.
+- Percentages are rounded down, so 100% means that everything was recovered. A field without items has no percentage.
+- An item that could not be checked is counted as not verified, never as recovered. Unknown metadata recovers nothing, and a photo without recorded files does not count as recovered.
+- Photos that are not archived yet are shown as a separate count and do not lower a percentage. Extra items in the archive do not lower one either.
+
+### 6. Who can read it
+
+The manifest holds album names, keywords and file names. The local copy and the file on the NAS have mode `0600`: only the NAS account that CloudAlbumSync uses, and administrators of the NAS, can read it. It is not encrypted. An Immich container that runs as root and mounts the folder can read it too.
+
+## Not Covered
+
+- Album order, empty albums, smart albums and shared album comments.
+- Two albums with the same folders and title. They count as one.
+- Importing the archive into a Photos library.
+- File contents and sizes. `--probe-remote` compares a sample of them.
+
+## Rejected Alternatives
+
+- **`--favorite-rating` in the sidecars.** It stores favorites as star ratings, which other software shows as ratings, and does nothing for albums.
+- **Album names as joined paths.** `Trips/Alps` could be a title or an album in a folder.
+- **Skipping damaged entries while reading.** The check would report on a part of the archive as if it were all of it.
+
+## Consequences
+
+- Albums and favorites survive the loss of the Mac once the manifest is uploaded.
+- An older release cannot read a manifest of a newer version. It stops with a clear message and leaves the file alone.

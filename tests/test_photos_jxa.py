@@ -23,6 +23,9 @@ from cloudalbumsync.models import (
     AppConfig,
     ImmichConfig,
     LedgerEntry,
+    MirrorAlbum,
+    MirrorPhoto,
+    MirrorSnapshot,
     NasConfig,
     PhotosConfig,
     PhotoSnapshotItem,
@@ -36,6 +39,7 @@ from cloudalbumsync.photos_jxa import (
     SNAPSHOT_SHA_FILE,
     _load_snapshot_file,
     apply_jxa_batches,
+    load_mirror_snapshot,
     read_photos_snapshot,
     refresh_photos_snapshot,
     run_photokit_removals,
@@ -707,14 +711,21 @@ def test_harmless_failure_does_not_clear_intents_of_an_earlier_crash(
 
 
 class _StubAlbumInfo:
-    def __init__(self, title: str, folder_names: list[str]) -> None:
+    def __init__(
+        self, title: str | None, folder_names: list[str], uuid: str = "ALBUM", shared: bool = False
+    ) -> None:
         self.title = title
         self.folder_names = folder_names
+        self.uuid = uuid
+        self.shared = shared
 
 
 class _StubPhoto:
-    def __init__(self, uuid: str, album_info: list[_StubAlbumInfo]) -> None:
+    def __init__(
+        self, uuid: str, album_info: list[_StubAlbumInfo], *, hidden: bool = False
+    ) -> None:
         self.uuid = uuid.lower()
+        self.hidden = hidden
         self.original_filename = "a.heic"
         self.date = datetime(2026, 12, 23, tzinfo=UTC)
         self.date_modified = None
@@ -729,6 +740,7 @@ def _run_snapshot_snippet(
 ) -> dict[str, dict[str, object]]:
     stub = types.ModuleType("osxphotos")
     seen: dict[str, str] = {}
+    shared_reads: list[int] = []
 
     class PhotosDB:
         def __init__(self, dbfile: str) -> None:
@@ -737,6 +749,11 @@ def _run_snapshot_snippet(
         def photos(self) -> list[_StubPhoto]:
             return photos
 
+        @property
+        def album_info_shared(self) -> list[_StubAlbumInfo]:
+            shared_reads.append(1)
+            return [a for p in photos for a in p.album_info or [] if a.shared]
+
     stub.PhotosDB = PhotosDB  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "osxphotos", stub)
     monkeypatch.setattr(sys, "argv", ["-c", "/tmp/Library.photoslibrary"])
@@ -744,6 +761,7 @@ def _run_snapshot_snippet(
     with contextlib.redirect_stdout(out):
         exec(compile(SNAPSHOT_PY_SNIPPET, "<snapshot>", "exec"), {"__name__": "__main__"})
     assert seen["dbfile"] == "/tmp/Library.photoslibrary"
+    assert len(shared_reads) == 1  # once per run, not once per photo
     result: dict[str, dict[str, object]] = json.loads(out.getvalue())
     return result
 
@@ -815,6 +833,131 @@ def test_snapshot_snippet_tolerates_missing_album_info(monkeypatch: pytest.Monke
     items = _run_snapshot_snippet(monkeypatch, [photo])
     assert items[U1]["albums"] == ["Immich/Trips"]
     assert items[U1]["album_paths"] is None  # unknown, not "in no album"
+    assert items[U1]["user_albums"] is None
+
+
+def _user_album(
+    album_id: str, folders: list[str], title: str, *, shared: bool = False
+) -> dict[str, object]:
+    return {"id": album_id, "folders": folders, "title": title, "shared": shared}
+
+
+def _mirror_library() -> list[_StubPhoto]:
+    return [
+        _StubPhoto(
+            U1,
+            [
+                _StubAlbumInfo("Trips", ["Work"], "A2"),
+                _StubAlbumInfo("Trips", ["Family", "2026"], "A1"),
+                _StubAlbumInfo("Trips", ["Work"], "A3"),
+                _StubAlbumInfo("Work/Trips", [], "A4"),
+                _StubAlbumInfo("Leaf", ["Bad/Folder"], "A5"),
+                _StubAlbumInfo("", ["Work"], "A6"),
+                _StubAlbumInfo("Stream", [], "S1", shared=True),
+            ],
+        ),
+        _StubPhoto(U2, [], hidden=True),
+    ]
+
+
+def test_snapshot_snippet_lists_user_albums_by_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    items = _run_snapshot_snippet(monkeypatch, _mirror_library())
+    # Unlike `album_paths`, albums with the same folders and title stay apart.
+    assert items[U1]["user_albums"] == [
+        _user_album("A1", ["Family", "2026"], "Trips"),
+        _user_album("A2", ["Work"], "Trips"),
+        _user_album("A3", ["Work"], "Trips"),
+        _user_album("A4", [], "Work/Trips"),
+        _user_album("A5", ["Bad/Folder"], "Leaf"),
+        _user_album("A6", ["Work"], ""),
+        _user_album("S1", [], "Stream", shared=True),
+    ]
+    assert items[U1]["hidden"] is False
+    assert items[U2]["user_albums"] == []
+    assert items[U2]["hidden"] is True
+
+
+def test_snapshot_snippet_keeps_the_double_listing_in_albums(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    photo = _StubPhoto(U1, [_StubAlbumInfo("2026-Alps", ["Immich", "Travel"], "A1")])
+    items = _run_snapshot_snippet(monkeypatch, [photo])
+    new_fields = {"user_albums", "hidden"}
+    assert {key: value for key, value in items[U1].items() if key not in new_fields} == {
+        "uuid": U1,
+        "original_filename": "a.heic",
+        "date": "2026-12-23T00:00:00+00:00",
+        "albums": ["2026-Alps", "Immich/Travel/2026-Alps"],
+        "album_paths": [["Immich", "Travel", "2026-Alps"]],
+        "keywords": ["immich:trip"],
+        "favorite": True,
+        "mod_ts": 0.0,
+    }
+    assert items[U1]["user_albums"] == [_user_album("A1", ["Immich", "Travel"], "2026-Alps")]
+
+
+def test_snapshot_snippet_reads_an_album_without_a_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    # osxphotos lists the missing title as None in `albums` too, which cannot be sorted with names.
+    photo = _StubPhoto(U1, [_StubAlbumInfo(None, [], "A1"), _StubAlbumInfo("Trips", [], "A2")])
+    items = _run_snapshot_snippet(monkeypatch, [photo])
+    assert items[U1]["user_albums"] == [_user_album("A1", [], ""), _user_album("A2", [], "Trips")]
+    assert items[U1]["albums"] == [None, "Trips"]
+
+
+def _save_rows(state_dir: Path, rows: dict[str, Any]) -> Path:
+    (state_dir / SNAPSHOT_FILE).write_text(json.dumps(rows), encoding="utf-8")
+    return state_dir
+
+
+def test_mirror_loader_returns_photos_and_albums(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _run_snapshot_snippet(monkeypatch, _mirror_library())
+    snapshot = load_mirror_snapshot(_save_rows(tmp_path.resolve(), rows))
+    assert snapshot == MirrorSnapshot(
+        albums=(
+            MirrorAlbum("A1", ("Family", "2026"), "Trips"),
+            MirrorAlbum("A2", ("Work",), "Trips"),
+            MirrorAlbum("A3", ("Work",), "Trips"),
+            MirrorAlbum("A4", (), "Work/Trips"),
+            MirrorAlbum("A5", ("Bad/Folder",), "Leaf"),
+            MirrorAlbum("A6", ("Work",), ""),
+            MirrorAlbum("S1", (), "Stream", shared=True),
+        ),
+        photos=(
+            MirrorPhoto(U1, ("A1", "A2", "A3", "A4", "A5", "A6", "S1")),
+            MirrorPhoto(U2, (), hidden=True),
+        ),
+    )
+
+
+def test_mirror_loader_lists_an_album_of_several_photos_once(tmp_path: Path) -> None:
+    row = {"user_albums": [_user_album("A1", [], "Trips")], "hidden": False}
+    snapshot = load_mirror_snapshot(_save_rows(tmp_path.resolve(), {U1: row, U2: row}))
+    assert snapshot is not None
+    assert snapshot.albums == (MirrorAlbum("A1", (), "Trips"),)
+    assert [photo.album_ids for photo in snapshot.photos] == [("A1",), ("A1",)]
+
+
+def test_mirror_loader_tells_an_old_snapshot_from_a_library_without_albums(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path.resolve()
+    old_row = {"uuid": U1, "albums": ["Trips"], "album_paths": [["Trips"]]}
+    new_row = {"uuid": U2, "albums": [], "user_albums": [], "hidden": False}
+    assert load_mirror_snapshot(_save_rows(state_dir, {U1: old_row})) is None
+    assert load_mirror_snapshot(_save_rows(state_dir, {U1: old_row, U2: new_row})) is None
+    assert load_mirror_snapshot(_save_rows(state_dir, {U2: new_row})) == MirrorSnapshot(
+        albums=(), photos=(MirrorPhoto(U2, ()),)
+    )
+    assert load_mirror_snapshot(_save_rows(state_dir, {})) == MirrorSnapshot(albums=(), photos=())
+
+
+def test_mirror_loader_keeps_unknown_albums_apart_from_no_album(tmp_path: Path) -> None:
+    rows = {U1: {"user_albums": None, "hidden": False}, U2: {"user_albums": [], "hidden": False}}
+    snapshot = load_mirror_snapshot(_save_rows(tmp_path.resolve(), rows))
+    assert snapshot is not None
+    assert [photo.album_ids for photo in snapshot.photos] == [None, ()]
 
 
 def test_snapshot_snippet_keeps_nfd_folder_spelling(monkeypatch: pytest.MonkeyPatch) -> None:

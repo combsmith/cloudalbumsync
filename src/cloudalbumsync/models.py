@@ -189,6 +189,34 @@ class PhotoSnapshotItem:
 
 
 @dataclass(frozen=True)
+class MirrorAlbum:
+    """One Photos album as the album mirror sees it."""
+
+    album_id: str  # as osxphotos returns it, without the `/L0/040` suffix of a JXA id
+    folders: tuple[str, ...]  # top-level folder first; a name may contain `/`
+    title: str  # empty for an album without a title
+    shared: bool = False  # iCloud Shared Album
+
+
+@dataclass(frozen=True)
+class MirrorPhoto:
+    """One photo as the album mirror sees it."""
+
+    uuid: str
+    # None means that osxphotos gave no album details, while an empty tuple means "in no album".
+    album_ids: tuple[str, ...] | None
+    hidden: bool = False
+
+
+@dataclass(frozen=True)
+class MirrorSnapshot:
+    """The album mirror's view of the Photos snapshot; `albums` has only albums with photos."""
+
+    albums: tuple[MirrorAlbum, ...]
+    photos: tuple[MirrorPhoto, ...]
+
+
+@dataclass(frozen=True)
 class WritebackOperation:
     """Collapsed, deterministic write-back instruction for one Apple UUID."""
 
