@@ -37,6 +37,7 @@ from .exceptions import (
     TransferError,
     UnsafePathError,
 )
+from .run_gate import HELD_STATUSES, SKIPPED_BUSY
 from .sanitizers import redact_sensitive_text
 
 HeartbeatStatus = Literal["start", "ok", "warn", "held", "fail"]
@@ -59,6 +60,9 @@ class Failure:
 UNEXPECTED_ERROR = Failure(None, "unexpected_error")
 # A run that uses up its export attempts ends without an exception.
 EXPORT_ATTEMPTS_EXHAUSTED = Failure("spool", "export_attempts_exhausted")
+# Reasons of runs that did not fail: a `warn` without a health report, and the `held` statuses.
+HEALTH_UNAVAILABLE = "health_unavailable"
+HELD_REASONS = HELD_STATUSES | {SKIPPED_BUSY}
 
 FAILURES: Mapping[type[BaseException], Failure] = MappingProxyType(
     {
@@ -120,9 +124,11 @@ class Heartbeat:
         }
 
 
-_LAYER_NAMES = frozenset(get_args(HeartbeatLayer))
+# Runs fail in a `HeartbeatLayer`; the health report has one more layer, `freshness`.
+_LAYER_NAMES = frozenset(get_args(HeartbeatLayer)) | {"freshness"}
 _REASON_CODES = frozenset(
-    {UNEXPECTED_ERROR.reason, EXPORT_ATTEMPTS_EXHAUSTED.reason}
+    {UNEXPECTED_ERROR.reason, EXPORT_ATTEMPTS_EXHAUSTED.reason, HEALTH_UNAVAILABLE}
+    | HELD_REASONS
     | {failure.reason for failure in FAILURES.values()}
 )
 _UNKNOWN = "unknown"

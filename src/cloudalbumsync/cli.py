@@ -11,6 +11,8 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, get_args
 
@@ -30,8 +32,14 @@ from .config import (
     render_default_config,
     render_profile_config,
 )
-from .credentials import resolve_config_api_key
-from .exceptions import CloudAlbumSyncError, ConfigError, ImmichApiError, UnsafePathError
+from .credentials import resolve_config_api_key, resolve_heartbeat_url
+from .exceptions import (
+    CloudAlbumSyncError,
+    ConfigError,
+    ImmichApiError,
+    LockHeldError,
+    UnsafePathError,
+)
 from .health import (
     LAST_PROBE_CHECK,
     combined_overall,
@@ -44,6 +52,15 @@ from .health import (
     render_swiftbar_profiles,
     run_doctor,
     write_dashboard,
+)
+from .heartbeat import (
+    EXPORT_ATTEMPTS_EXHAUSTED,
+    HEALTH_UNAVAILABLE,
+    Failure,
+    Heartbeat,
+    HeartbeatStatus,
+    failure_for,
+    send_heartbeat,
 )
 from .immich import (
     OFFLINE_PAGE_SIZE,
@@ -96,6 +113,7 @@ from .run_gate import (
     AUTOMATIC_HOLD_STATUSES,
     EXPORT_HOLD_FILE,
     HELD_STATUSES,
+    SKIPPED_BUSY,
     RunGate,
     clear_export_hold,
     evaluate_run_gate,
@@ -114,6 +132,7 @@ from .transfer import run_transfer
 _PAUSABLE_COMMANDS = ("sync", "export", "flush")
 # Export results that end a recorded hold: the export made all the progress one run allows.
 _HOLD_CLEARING_STATUSES = frozenset({"ok", "capped_runtime"})
+_HEARTBEAT_COMMANDS = ("sync", "flush")
 _BRIDGE_COMMANDS = ("sync", "flush", "bridge")
 _MATCHED_NOTHING_WARNING = (
     "The Immich scan matched no assets although export.db has entries, so nothing was "
@@ -1040,6 +1059,85 @@ def _gate_applies(args: argparse.Namespace) -> bool:
     return args.command in _PAUSABLE_COMMANDS and not (args.dry_run or args.ignore_pause)
 
 
+def _heartbeat_url(cfg: AppConfig, args: argparse.Namespace) -> str | None:
+    """Return the ping URL of this run, or None when it must not send pings."""
+    if (
+        cfg.monitoring.provider == "disabled"
+        or args.command not in _HEARTBEAT_COMMANDS
+        or args.dry_run
+    ):
+        return None
+    try:
+        return resolve_heartbeat_url(cfg, args.command)
+    except Exception:  # monitoring must never stop a run
+        print("WARN: heartbeat URL could not be read, so no ping is sent", file=sys.stderr)
+        return None
+
+
+class _RunHeartbeats:
+    """Records how a run ends and pings the monitor; without a URL it sends nothing.
+
+    A problem only prints a fixed warning, so pings never change the result of a run.
+    """
+
+    def __init__(self, cfg: AppConfig, command: Any, url: str | None = None) -> None:
+        self._cfg = cfg
+        self._command = command
+        self._url = url
+        self._started = False
+        self._end: Heartbeat | None = None  # set when the run ended early without an exception
+
+    def start(self) -> None:
+        """Ping `start`: the run has its locks and is about to begin its first phase."""
+        self._started = True
+        self._send(Heartbeat("start", self._command))
+
+    def hold(self, status: str) -> None:
+        self._end = self._final("held", reason=status)
+
+    def exhaust(self) -> None:
+        self._end = self._failure(EXPORT_ATTEMPTS_EXHAUSTED)
+
+    def finish(self) -> None:
+        """Ping the result of a run that raised nothing; call it once the run lock is free."""
+        if self._url is not None:
+            self._send(self._end or self._health())
+
+    def fail(self, exc: Exception) -> None:
+        """Ping `fail`, or `held` for a flush that found the run lock taken."""
+        failure = failure_for(exc)
+        if isinstance(exc, LockHeldError) and self._command == "flush" and not self._started:
+            self._send(self._final("held", reason=failure.reason))
+        else:
+            self._send(self._failure(failure))
+
+    def _failure(self, failure: Failure) -> Heartbeat:
+        return replace(self._final("fail", reason=failure.reason), layer=failure.layer)
+
+    def _health(self) -> Heartbeat:
+        """Build `ok` or `warn` from the layer names and statuses, never from the summaries."""
+        try:
+            layers = evaluate_health(self._cfg).layers
+        except Exception:  # the run itself finished, so this must not fail it
+            return self._final("warn", reason=HEALTH_UNAVAILABLE)
+        warn = tuple(layer.layer for layer in layers if layer.status != "ok")
+        return replace(self._final("warn" if warn else "ok"), warn_layers=warn)
+
+    def _final(self, status: HeartbeatStatus, *, reason: str | None = None) -> Heartbeat:
+        now = datetime.fromtimestamp(time.time(), UTC)
+        return Heartbeat(status, self._command, reason=reason, finished_at=now)
+
+    def _send(self, heartbeat: Heartbeat) -> None:
+        if self._url is None:
+            return
+        result = send_heartbeat(self._url, heartbeat)
+        if result.outcome != "sent":
+            print(
+                f"WARN: heartbeat '{heartbeat.status}' was not sent: {result.detail}",
+                file=sys.stderr,
+            )
+
+
 def _update_export_hold(cfg: AppConfig, status: str) -> None:
     """Save or clear the hold record after an export result; a failure only prints a warning."""
     try:
@@ -1076,7 +1174,7 @@ def _shared_turn(
         return
     slot = RunSlot(profile=config_label(cfg.profile, cfg.config_path), command=command)
     if not slot.acquire(wait=command != "flush"):
-        busy = RunGate(mode="pause", status="skipped_busy", detail=f"running: {slot.holder}")
+        busy = RunGate(mode="pause", status=SKIPPED_BUSY, detail=f"running: {slot.holder}")
         _report_held_run(cfg, command, busy)
         yield False, False
         return
@@ -1100,26 +1198,32 @@ def _run_phases(
     gate: _GateCheck | None = None,
     held: RunGate | None = None,
     full_reconcile: bool = False,
+    heartbeats: _RunHeartbeats | None = None,
 ) -> bool:
     """Run the phases of `command` under the run lock, passing each phase result to `emit`.
 
     `held` is the run gate evaluated before the lock; `flush_only` makes a sync continue like
-    `cas flush`. Returns False when the export used up its attempts, which skips later phases.
+    `cas flush`. `heartbeats` is told when the work starts or is held. Returns False when the
+    export used up its attempts, which skips later phases.
     """
     held = held if held is not None else RunGate(mode="full")
+    heartbeats = heartbeats or _RunHeartbeats(cfg, command)
     store = SyncStateStore(cfg.state_dir)
     with (
         RunLock(cfg.state_dir, command=command) as lock,
         _shared_turn(command, dry_run, cfg, lock) as (may_work, waited),
     ):
         if not may_work:
+            heartbeats.hold(SKIPPED_BUSY)
             return True
         if waited and gate is not None:
             # A pause or power change may have happened while this run waited for its turn.
             held = gate()
             if held.mode == "pause" or (held.mode == "flush_only" and command == "export"):
                 _report_held_run(cfg, command, held)
+                heartbeats.hold(held.status)
                 return True
+        heartbeats.start()
         if command == "sync" and held.mode == "flush_only":
             _report_held_run(cfg, command, held)  # then continue exactly like `cas flush`
         if command in ("sync", "export") and held.mode == "full":
@@ -1134,6 +1238,7 @@ def _run_phases(
             lock.heartbeat()
             export_held = spool_res.status in HELD_STATUSES
             if export_held and (gate is None or gate.last.mode != "flush_only"):
+                heartbeats.hold(spool_res.status)
                 return True  # nothing more may run, and a hold never notifies
             if not (dry_run or export_held) and spool_res.quarantined_uuids:
                 send_notification(
@@ -1176,6 +1281,46 @@ def _dry_run_phases(cfg: AppConfig) -> dict[str, dict[str, Any]]:
 def _handle_setup(args: argparse.Namespace) -> int:
     checks = FinalChecks(doctor=lambda cfg: run_doctor(cfg, redact=True), dry_run=_dry_run_phases)
     return run_setup(args.config, answers_path=args.answers, checks=checks)
+
+
+def _run_command(cfg: AppConfig, args: argparse.Namespace, heartbeats: _RunHeartbeats) -> int:
+    """Check the profile and the run gate, then run the phases of `args.command`."""
+    _require_isolated_profile(cfg)
+    if getattr(args, "plan_stacks", False):
+        _print_phase("stack_plan", _plan_library_stacks(cfg))
+        return 0
+    check_gate = _GateCheck(cfg) if _gate_applies(args) else None
+    held = check_gate() if check_gate is not None else RunGate(mode="full")
+    if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
+        _report_held_run(cfg, args.command, held)
+        heartbeats.hold(held.status)
+        return 0
+    if not _run_phases(
+        cfg,
+        args.command,
+        dry_run=args.dry_run,
+        emit=_print_phase,
+        gate=check_gate,
+        held=held,
+        full_reconcile=getattr(args, "full_reconcile", False),
+        heartbeats=heartbeats,
+    ):
+        heartbeats.exhaust()
+        print("ERROR: export attempts exhausted", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _run_monitored(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Run the command and ping its end; an interrupted run sends nothing more."""
+    heartbeats = _RunHeartbeats(cfg, args.command, _heartbeat_url(cfg, args))
+    try:
+        code = _run_command(cfg, args, heartbeats)
+    except Exception as exc:
+        heartbeats.fail(exc)
+        raise
+    heartbeats.finish()
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1227,28 +1372,7 @@ def main(argv: list[str] | None = None) -> int:
                 _print_phase("stack_plan", report)
                 return 0
 
-        cfg = load_config(args.config)
-        _require_isolated_profile(cfg)
-        if getattr(args, "plan_stacks", False):
-            _print_phase("stack_plan", _plan_library_stacks(cfg))
-            return 0
-        check_gate = _GateCheck(cfg) if _gate_applies(args) else None
-        held = check_gate() if check_gate is not None else RunGate(mode="full")
-        if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
-            _report_held_run(cfg, args.command, held)
-            return 0
-        if not _run_phases(
-            cfg,
-            args.command,
-            dry_run=args.dry_run,
-            emit=_print_phase,
-            gate=check_gate,
-            held=held,
-            full_reconcile=getattr(args, "full_reconcile", False),
-        ):
-            print("ERROR: export attempts exhausted", file=sys.stderr)
-            return 1
-        return 0
+        return _run_monitored(load_config(args.config), args)
     except CloudAlbumSyncError as exc:
         msg = redact_sensitive_text(str(exc))
         # A dry run, a report and the sandbox have a reader in front of them.
