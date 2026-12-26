@@ -6,16 +6,30 @@ import os
 import shlex
 import subprocess
 import sys
+import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
+from typing import Literal
 
 from ._safe_io import PinnedDir, resolve_trusted_binary, verify_owner_only_file
 from .exceptions import CredentialError, UnsafePathError
 from .models import AppConfig
+from .profiles import validate_profile_name
 
 ENV_API_KEY = "CLOUDALBUMSYNC_IMMICH_API_KEY"
 DEFAULT_KEYCHAIN_SERVICE = "cloudalbumsync"
 DEFAULT_SECRETS_HINT = "~/.config/cloudalbumsync/secrets.env"
 ERR_SEC_INTERACTION_NOT_ALLOWED = 36
+
+HeartbeatJob = Literal["sync", "flush"]
+# Used both as environment variables and as names in the secrets file.
+HEARTBEAT_URL_VARS: Mapping[HeartbeatJob, str] = MappingProxyType(
+    {
+        "sync": "CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL",
+        "flush": "CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL",
+    }
+)
 
 try:
     import keyring as _keyring
@@ -153,6 +167,7 @@ def _read_macos_keychain(
     timeout: float = 5.0,
     *,
     secrets_hint: str = DEFAULT_SECRETS_HINT,
+    secret_label: str = "the API key",
 ) -> str | None:
     if sys.platform != "darwin":
         return None
@@ -170,14 +185,14 @@ def _read_macos_keychain(
     except subprocess.TimeoutExpired as exc:
         raise CredentialError(
             "macOS Keychain lookup timed out (keychain may be locked under launchd). "
-            f"Store the API key in {secrets_hint} (mode 0600) instead."
+            f"Store {secret_label} in {secrets_hint} (mode 0600) instead."
         ) from exc
     except (UnsafePathError, OSError):
         return None
     if proc.returncode == ERR_SEC_INTERACTION_NOT_ALLOWED:
         raise CredentialError(
             "macOS Keychain is locked (errSecInteractionNotAllowed, exit 36). "
-            f"For unattended launchd runs, use a mode 0600 secrets file at {secrets_hint}."
+            f"For unattended launchd runs, store {secret_label} in {secrets_hint} (mode 0600)."
         )
     if proc.returncode != 0:
         return None
@@ -261,3 +276,58 @@ def resolve_config_api_key(config: AppConfig) -> str | None:
         keychain_account=config.immich.keychain_account,
         profile=config.profile,
     )
+
+
+def _is_ping_url(value: str) -> bool:
+    """True for one printable http(s) URL with a host and without user info or a fragment."""
+    if not value.isprintable() or " " in value or "#" in value:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(value)
+        _ = parts.port  # raises ValueError if the port is not a valid number
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
+
+
+def _check_ping_url(value: str, variable: str) -> str:
+    # Raised outside any `except` block: urllib errors can quote the URL, which is a secret.
+    if not _is_ping_url(value):
+        raise CredentialError(
+            f"The ping URL {variable} is not valid. It must be a single line starting with "
+            "http:// or https://, with a host and without a user name, password, space or "
+            "fragment (#)"
+        )
+    return value
+
+
+def _find_ping_url(config: AppConfig, job: HeartbeatJob) -> str | None:
+    """Return the first stored value for `job`, unchecked."""
+    variable, account = HEARTBEAT_URL_VARS[job], f"heartbeat-{job}"
+    if config.profile is None:
+        env_val = os.environ.get(variable, "").strip()
+        if env_val:
+            return env_val
+    else:
+        account = f"{account}-{validate_profile_name(config.profile)}"
+    if config.secrets_file is not None:
+        file_val = _read_secrets_file(config.secrets_file, variable)
+        if file_val:
+            return file_val
+    return _read_macos_keychain(
+        DEFAULT_KEYCHAIN_SERVICE,
+        account,
+        secrets_hint=_secrets_hint(config.secrets_file, config.profile),
+        secret_label=f"the ping URL as {variable}",
+    ) or _read_keyring(DEFAULT_KEYCHAIN_SERVICE, account)
+
+
+def resolve_heartbeat_url(config: AppConfig, job: HeartbeatJob) -> str | None:
+    """Resolve a ping URL: env -> 0600 secrets file -> macOS Keychain -> keyring, else None.
+
+    A named profile never uses the environment variable. `immich.credential_helper` is never run,
+    because it returns the Immich API key. A malformed URL raises `CredentialError` without
+    repeating it. `monitoring.provider` is not checked here.
+    """
+    value = (_find_ping_url(config, job) or "").strip()
+    return _check_ping_url(value, HEARTBEAT_URL_VARS[job]) if value else None

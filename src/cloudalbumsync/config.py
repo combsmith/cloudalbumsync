@@ -22,12 +22,15 @@ from ._safe_io import (
 )
 from .album_paths import has_album_prefix
 from .canary import detect_system_photo_library
+from .credentials import HEARTBEAT_URL_VARS
 from .exceptions import ConfigError
 from .models import (
     AppConfig,
     ForwardMirrorConfig,
     HoldPolicy,
     ImmichConfig,
+    MonitoringConfig,
+    MonitoringProvider,
     NasConfig,
     NetworkConfig,
     PhotosConfig,
@@ -55,6 +58,8 @@ DEFAULT_PHOTOS_LIBRARY = Path.home() / "Pictures" / "Photos Library.photoslibrar
 VALID_IMMICH_MODES = frozenset({"immich_api", "jsonl_queue", "disabled"})
 VALID_CONFLICT_POLICIES = frozenset({"fill_empty_only", "immich_wins"})
 VALID_HOLD_POLICIES = frozenset({"pause", "flush_only", "full"})
+VALID_MONITORING_PROVIDERS = frozenset({"disabled", "healthchecks"})
+MONITORING_URL_KEYS = ("url", "sync_url", "flush_url")
 PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
 NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
 MAX_IMMICH_PAGE_SIZE = 1000  # Immich rejects larger search pages
@@ -314,6 +319,23 @@ def _check_prefixes_disjoint(forward: str, managed_prefixes: tuple[str, ...]) ->
             )
 
 
+def _parse_monitoring(raw: dict[str, Any]) -> MonitoringConfig:
+    # Ping URLs are secrets, so these errors never repeat a value: one may be a pasted URL.
+    for key in MONITORING_URL_KEYS:
+        if key in raw:
+            raise ConfigError(
+                f"monitoring.{key} is not allowed because a ping URL is a secret. Remove it and "
+                "store the URL in the secrets file (secrets_file, mode 0600) as "
+                f"{' or '.join(HEARTBEAT_URL_VARS.values())}"
+            )
+    provider = raw.get("provider", "disabled")
+    if not isinstance(provider, str) or provider not in VALID_MONITORING_PROVIDERS:
+        raise ConfigError(
+            f"monitoring.provider must be one of {sorted(VALID_MONITORING_PROVIDERS)}"
+        )
+    return MonitoringConfig(provider=cast(MonitoringProvider, provider))
+
+
 def profile_init_command(profile: str | None) -> str:
     """Return the `cas init` command line that creates this profile's config."""
     return "cas init" if profile is None else f"cas --profile {profile} init"
@@ -414,6 +436,7 @@ def _build_config(raw: dict[str, Any], cfg_path: Path, profile: str | None) -> A
         power=_parse_power(_as_dict(raw, "power")),
         network=_parse_network(_as_dict(raw, "network")),
         forward_mirror=_parse_forward_mirror(raw, photos.managed_album_prefixes),
+        monitoring=_parse_monitoring(_as_dict(raw, "monitoring")),
     )
 
 
@@ -483,6 +506,15 @@ photos:
 # forward_mirror:
 #   album_prefix: "Photos/"
 
+monitoring:
+  # Heartbeat pings to a monitoring service that alerts you when this Mac stops syncing:
+  #   disabled      send nothing (default)
+  #   healthchecks  Healthchecks.io or a compatible self-hosted server
+  # A ping URL is a secret, so never put it here. Store it in the secrets file named at the top
+  # of this file, as CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL and CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL.
+  # Environment variables with these names do not reach scheduled (LaunchAgent) runs.
+  provider: disabled
+
 network:
   # What sync, export and flush do on a connection that macOS marks as metered: a phone hotspot,
   # or any network with Low Data Mode turned on. Takes the same values as power.on_battery below.
@@ -528,6 +560,10 @@ def render_profile_config(profile: str) -> str:
 _CONFIG_HEADER = """# CloudAlbumSync configuration (written by 'cas setup', mode 0600)
 # Never store API keys here — use CLOUDALBUMSYNC_IMMICH_API_KEY,
 # ~/.config/cloudalbumsync/secrets.env (mode 0600), or macOS Keychain.
+# monitoring.provider is "disabled" (default) or "healthchecks" (heartbeat pings). Ping URLs are
+# secrets too: store them in the secrets file set as secrets_file below, as
+# CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL and CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL. Environment variables
+# with these names do not reach scheduled (LaunchAgent) runs.
 
 """
 
