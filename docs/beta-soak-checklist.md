@@ -145,7 +145,7 @@ Write down anything that differs. These logs are not redacted, so do not post th
    tail -n 5 "$HOME/Library/Application Support/CloudAlbumSync/logs/com.combsmith.cloudalbumsync.sync.err.log"
    ```
 
-   Expected: the first log shows `spool`, `transfer` and `bridge`, and the second is empty. If the second log says that Full Disk Access was denied, run `cas doctor`, allow the Python binaries listed under `tcc_identity`, and repeat this step.
+   Expected: the first log shows `spool`, `transfer` and `bridge`, and the second holds at most normal run-lock lines such as `run lock acquired by …` and `run lock released by …` (and possibly `Waiting for … to finish.`). It must not hold a traceback or any other error. If the second log says that Full Disk Access was denied, run `cas doctor`, allow the Python binaries listed under `tcc_identity`, and repeat this step.
 
 Leave the Mac plugged in overnight.
 
