@@ -7,3 +7,4 @@
 | [ADR-0003](0003-hybrid-jxa-photokit-and-mcp-observability.md) | Hybrid JXA/PhotoKit Automation and Read-Only `stdio` MCP Server | Accepted |
 | [ADR-0004](0004-macos-testing-and-hardware-gating-strategy.md) | Four-Tier macOS Testing and Single-Mac Hardware Gating Strategy | Accepted |
 | [ADR-0005](0005-incremental-immich-polling.md) | Incremental Immich Polling with a Server-Side Watermark and Full-Sweep-Only Removals | Accepted |
+| [ADR-0006](0006-archive-manifest-and-restore-check.md) | Archive Manifest and Restore Check | Accepted |
