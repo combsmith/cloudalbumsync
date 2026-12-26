@@ -1,4 +1,4 @@
-"""Private heartbeat pings: a payload of fixed codes, and a Healthchecks sender that never raises.
+"""Private heartbeat pings: a payload of fixed codes, and a sender that never raises.
 
 The ping URL is a secret, because anyone who has it can fake a healthy status. Exception messages
 can contain it, or an album name or path, so their text is never returned, logged or chained.
@@ -9,13 +9,13 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, Literal, get_args
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, unquote_plus, urlencode, urlsplit
 
 import httpx
 
@@ -38,6 +38,7 @@ from .exceptions import (
     TransferError,
     UnsafePathError,
 )
+from .models import MonitoringProvider
 from .pause import _parse_utc
 from .run_gate import HELD_STATUSES, SKIPPED_BUSY
 from .sanitizers import redact_sensitive_text
@@ -45,7 +46,7 @@ from .sanitizers import redact_sensitive_text
 HeartbeatStatus = Literal["start", "ok", "warn", "held", "fail"]
 HeartbeatCommand = Literal["sync", "flush"]
 HeartbeatLayer = Literal["preflight", "spool", "transfer", "bridge"]
-PingOutcome = Literal["sent", "unsent", "rejected"]
+PingOutcome = Literal["sent", "unsent", "rejected", "skipped"]
 
 TIMEOUT_SECONDS = 10.0  # for each of connect, read, write and pool
 MAX_ANSWER_BYTES = 1024
@@ -205,6 +206,7 @@ class PingResult:
     detail: str = ""
 
 
+_SKIPPED = PingResult("skipped")  # the provider does not take this event
 _INVALID_URL = PingResult("rejected", "invalid URL")  # sending it again cannot help
 _SETUP_FAILED = PingResult("unsent", "HTTP client setup failed")
 _TIMEOUT = PingResult("unsent", "timeout")
@@ -214,6 +216,7 @@ _RATE_LIMITED = PingResult("unsent", "rate limited")
 
 _FIXED_RESULTS = (
     PingResult("sent"),
+    _SKIPPED,
     _INVALID_URL,
     _SETUP_FAILED,
     _TIMEOUT,
@@ -241,33 +244,117 @@ def parse_result(outcome: object, detail: object) -> PingResult:
 _HEALTHCHECKS_SUFFIXES: Mapping[str, str] = MappingProxyType({"start": "/start", "fail": "/fail"})
 
 
-def healthchecks_request(url: str, heartbeat: Heartbeat) -> httpx.Request:
-    """Build the ping; raises `ValueError` or `httpx.InvalidURL` for an unusable URL."""
-    parts = urlsplit(url)
-    # Reading `port` also checks its range, which httpx leaves to the socket call.
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.port == 0:
-        raise ValueError("Not an HTTP URL")
+# Each builder returns None for an event that its provider does not send, and raises `ValueError`
+# or `httpx.InvalidURL` for an unusable URL.
+def healthchecks_request(url: str, heartbeat: Heartbeat) -> httpx.Request | None:
+    """POST the payload; the path tells Healthchecks about a start or a failure."""
+    parts = _split_http_url(url)
     path = parts.path.rstrip("/") + _HEALTHCHECKS_SUFFIXES.get(heartbeat.status, "")
     return httpx.Request(
         "POST",
         parts._replace(path=path).geturl(),
         json=heartbeat.payload(),
-        headers={
-            "Accept-Encoding": "identity",  # so that the size limit applies to what is sent
-            "User-Agent": f"cloudalbumsync/{heartbeat.cas_version}",
-        },
-        extensions={"timeout": httpx.Timeout(TIMEOUT_SECONDS).as_dict()},
+        headers=_headers(heartbeat),
+        extensions=_timeouts(),
     )
 
 
+_KUMA_PARAMETERS = frozenset({"status", "msg", "ping"})
+
+
+def uptime_kuma_request(url: str, heartbeat: Heartbeat) -> httpx.Request | None:
+    """GET the push URL; `status`, `msg` and `ping` of a copied URL are replaced."""
+    if heartbeat.status == "start":
+        return None
+    parts = _split_http_url(url)
+    kept = [
+        item
+        for item in parts.query.split("&")
+        if item and unquote_plus(item.partition("=")[0]) not in _KUMA_PARAMETERS
+    ]
+    own = {
+        "status": "down" if heartbeat.status == "fail" else "up",
+        "msg": _summary(heartbeat.status, heartbeat),
+        "ping": "",
+    }
+    return httpx.Request(
+        "GET",
+        parts._replace(query="&".join([*kept, urlencode(own)])).geturl(),
+        headers=_headers(heartbeat),
+        extensions=_timeouts(),
+    )
+
+
+def ntfy_request(url: str, heartbeat: Heartbeat) -> httpx.Request | None:
+    """POST a readable message about a failed run to the topic URL."""
+    if heartbeat.status != "fail":
+        return None
+    parts = _split_http_url(url)
+    return httpx.Request(
+        "POST",
+        parts._replace(path=parts.path.rstrip("/")).geturl(),
+        content=_summary(f"{heartbeat.payload()['command']} failed", heartbeat),
+        headers={
+            **_headers(heartbeat),
+            "Content-Type": "text/plain; charset=utf-8",
+            "Title": "CloudAlbumSync run failed",
+        },
+        extensions=_timeouts(),
+    )
+
+
+_REQUEST_BUILDERS: Mapping[MonitoringProvider, Callable[[str, Heartbeat], httpx.Request | None]] = (
+    MappingProxyType(
+        {
+            "disabled": lambda _url, _heartbeat: None,
+            "healthchecks": healthchecks_request,
+            "uptime_kuma": uptime_kuma_request,
+            "ntfy": ntfy_request,
+        }
+    )
+)
+
+
+def _summary(prefix: str, heartbeat: Heartbeat) -> str:
+    """One line of `prefix` and the fixed codes of the payload."""
+    body = heartbeat.payload()
+    codes = [code for code in (body["layer"], body["reason"], *body["warn_layers"]) if code]
+    return f"{prefix}: {', '.join(codes)}" if codes else prefix
+
+
+def _split_http_url(url: str) -> SplitResult:
+    parts = urlsplit(url)
+    # Reading `port` also checks its range, which httpx leaves to the socket call.
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.port == 0:
+        raise ValueError("Not an HTTP URL")
+    return parts
+
+
+def _headers(heartbeat: Heartbeat) -> dict[str, str]:
+    return {
+        "Accept-Encoding": "identity",  # so that the size limit applies to what is sent
+        "User-Agent": f"cloudalbumsync/{heartbeat.cas_version}",
+    }
+
+
+def _timeouts() -> dict[str, Any]:
+    return {"timeout": httpx.Timeout(TIMEOUT_SECONDS).as_dict()}
+
+
 def send_heartbeat(
-    url: str, heartbeat: Heartbeat, *, transport: httpx.BaseTransport | None = None
+    url: str,
+    heartbeat: Heartbeat,
+    *,
+    provider: MonitoringProvider,
+    transport: httpx.BaseTransport | None = None,
 ) -> PingResult:
-    """Send one ping to Healthchecks, without a retry; every problem becomes a `PingResult`."""
+    """Send one ping to `provider`, without a retry; every problem becomes a `PingResult`."""
     try:
-        request = healthchecks_request(url, heartbeat)
+        request = _REQUEST_BUILDERS[provider](url, heartbeat)
     except (httpx.InvalidURL, ValueError):
         return _INVALID_URL
+    if request is None:
+        return _SKIPPED
     try:
         client = httpx.Client(transport=transport, follow_redirects=False)
     except (httpx.InvalidURL, ImportError, OSError, ValueError):

@@ -94,7 +94,7 @@ def clear_record(state_dir: Path, command: HeartbeatCommand) -> None:
 
 
 def discard_unsent(state_dir: Path, command: HeartbeatCommand, *, now_ts: float) -> None:
-    """Remove an `unsent` or invalid record; a `sent` or `rejected` one stays as history."""
+    """Remove an `unsent` or invalid record; any other one stays as history."""
     name = record_file(command)
     try:
         with PinnedDir(state_dir) as pinned:
