@@ -97,7 +97,11 @@ def decode_manifest(data: bytes) -> ArchiveManifest:
             f"{MANIFEST_NAME} is larger than the limit of {MAX_MANIFEST_BYTES} bytes"
         )
     try:
-        raw = json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+        raw = json.loads(
+            data.decode("utf-8"),
+            parse_constant=_reject_constant,
+            object_pairs_hook=_reject_duplicates,
+        )
     except (ValueError, RecursionError):
         # The original error can quote the file, so it is not chained.
         raise ArchiveManifestFormatError(f"{MANIFEST_NAME}: JSON is not valid") from None
@@ -234,6 +238,15 @@ def _fail(where: str, problem: str) -> NoReturn:
 
 def _reject_constant(_name: str) -> NoReturn:
     raise ValueError("NaN and Infinity are not JSON")
+
+
+def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
 
 
 def _object(raw: object, where: str, keys: frozenset[str]) -> dict[str, object]:

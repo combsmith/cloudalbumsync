@@ -242,6 +242,7 @@ def set_metadata(key: str, value: object) -> Callable[[dict[str, Any]], object]:
         b"[]",
         b"null",
         b"{}",
+        b'{"schema_version":1,"schema_version":1}',
     ],
 )
 def test_reader_rejects_what_is_not_a_json_object(data: bytes) -> None:
