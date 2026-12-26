@@ -509,6 +509,19 @@ def test_uninstall_all_keeps_an_agent_that_is_still_loaded(
     assert launchd_status(profile="archive") == dict.fromkeys(_labels("archive"), True)
 
 
+def test_uninstall_keeps_plist_when_launchctl_print_errors(home: Path, agents: Path) -> None:
+    _install("archive", home)
+
+    def _timeout(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "print":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=15)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with patch("cloudalbumsync.launchd.subprocess.run", side_effect=_timeout):
+        assert uninstall_launchd_agents(profile="archive") == []
+    assert _names(agents) == _files(_labels("archive"))
+
+
 def test_install_without_loading_calls_no_launchctl(
     tmp_path: Path, launchctl: FakeLaunchctl
 ) -> None:

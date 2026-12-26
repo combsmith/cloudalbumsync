@@ -320,14 +320,18 @@ def _starts_cloudalbumsync(args: object) -> bool:
     return Path(args[0]).name == "cas" or args[1:3] == ["-m", "cloudalbumsync"]
 
 
-def _launchctl_ok(launchctl: str, *args: str) -> bool:
+def _launchctl_rc(launchctl: str, *args: str) -> int | None:
     try:
         res = subprocess.run(
             [launchctl, *args], check=False, timeout=15, capture_output=True, text=True
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return res.returncode == 0
+        return None
+    return res.returncode
+
+
+def _launchctl_ok(launchctl: str, *args: str) -> bool:
+    return _launchctl_rc(launchctl, *args) == 0
 
 
 def _gui_domain() -> str:
@@ -340,7 +344,8 @@ def _bootout(launchctl: str, label: str) -> bool:
     target = f"{_gui_domain()}/{label}"
     _launchctl_ok(launchctl, "bootout", target)
     for _ in range(_BOOTOUT_POLLS):
-        if not _launchctl_ok(launchctl, "print", target):
+        rc = _launchctl_rc(launchctl, "print", target)
+        if rc is not None and rc != 0:
             return True
         sleep(_BOOTOUT_POLL_SECONDS)
     return False
