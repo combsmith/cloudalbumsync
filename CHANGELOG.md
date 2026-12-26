@@ -58,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Each PyPI release now opens a pull request in `combsmith/homebrew-tap` with the updated formula, or updates the open one for that version. The new `homebrew-tap` job in `publish.yml` checks the published `sha256` against the build, runs `brew audit --strict`, and skips with a notice until the `HOMEBREW_TAP_GITHUB_TOKEN` secret exists. A manual dry run prints the formula changes (#30).
 - The Photos snapshot now records the exact folder path of every album in a new `album_paths` field (folder names plus title, as a list), so albums with the same title in different folders and names that contain `/` can be told apart. The `albums` field is unchanged, and snapshots saved by earlier versions still load. The new `read_photos_snapshot` returns the live snapshot without changing anything in `state_dir` (#130).
 - Added the versioned `cas-manifest.json` format (ADR-0006) with a strict reader and writer (`archive_manifest.py`). It will let the NAS archive keep albums, keywords and favorites; nothing writes or uploads the file yet (#129).
+- The Photos snapshot now records two more fields for the planned album mirror: `user_albums` (Photos album id, folder names, title and whether it is an iCloud Shared Album) and `hidden`. The new `load_mirror_snapshot` reads them and returns `None` for a snapshot saved by an earlier version. Existing fields, write-back and skip lists are unchanged (#154).
 
 ### Changed
 
@@ -94,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas setup` with an existing custom `--config` that omits `secrets_file` now stores the API key in `secrets.env` next to that config instead of the default secrets file (#92).
 - Stop exporting and transferring unselected burst frames again on every run: the Photos snapshot now lists every frame of a burst, so a synced frame stays in `skip_uuids.txt` until it changes. Frames synced by earlier versions are exported one more time and then settle (#80).
 - Remember which Photos writes had started when a run is cut short: each `osascript` batch is saved in `bridge_add_intents.json` (mode `0600`) before it runs, and writes with an unknown result are held back until a newer Photos snapshot shows which albums, keywords and favorites were applied. A batch timeout is now a normal bridge error (exit code 1) instead of a traceback, an album added before a later album failed stays removable, and a crashed `AlbumRemoveHelper` no longer turns its own removals into tombstones (#59).
+- The Photos snapshot no longer fails when a photo is in both an album without a title and an album with one (#154).
 
 ## [0.1.0] - 2026-12-23
 

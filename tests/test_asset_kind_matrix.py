@@ -79,7 +79,6 @@ SHARED_ALBUM = "Family Stream"
 class _KindPhoto(_Photo):
     """Adds state that osxphotos knows about and the snapshot must not depend on."""
 
-    hidden: bool = False
     in_shared_library: bool = False
 
 

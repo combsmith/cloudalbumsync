@@ -20,6 +20,7 @@ from cloudalbumsync.ledger import ProvenanceLedger
 from cloudalbumsync.models import (
     AppConfig,
     ImmichConfig,
+    LedgerEntry,
     NasConfig,
     PhotosConfig,
     PhotoSnapshotItem,
@@ -32,7 +33,12 @@ from cloudalbumsync.photos_jxa import (
 )
 from cloudalbumsync.reconciler import reconcile_operations
 from cloudalbumsync.spool import record_export_signatures
-from cloudalbumsync.sync_db import SKIP_UUIDS_FILE, SyncStateStore, load_current_signatures
+from cloudalbumsync.sync_db import (
+    SKIP_UUIDS_FILE,
+    SyncStateStore,
+    asset_signature,
+    load_current_signatures,
+)
 from cloudalbumsync.transfer import run_transfer
 
 SELECTED = "11111111-1111-4111-8111-11111111111A"
@@ -52,7 +58,18 @@ SNAPSHOT_FIELDS = {
     "keywords",
     "favorite",
     "mod_ts",
+    "user_albums",
+    "hidden",
 }
+
+
+@dataclass
+class _AlbumInfo:
+    """Stand-in for `osxphotos.AlbumInfo`."""
+
+    uuid: str
+    title: str
+    folder_names: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -68,11 +85,9 @@ class _Photo:
     favorite: bool = False
     selected: bool = True
     intrash: bool = False
+    hidden: bool = False
+    album_info: list[_AlbumInfo] = field(default_factory=list)
     burst_set: list[_Photo] = field(default_factory=list)
-
-    @property
-    def album_info(self) -> list[object]:
-        return []
 
     @property
     def burst(self) -> bool:
@@ -109,6 +124,10 @@ def _snapshot_stdout(monkeypatch: pytest.MonkeyPatch, library: list[_Photo]) -> 
         def photos(self) -> list[_Photo]:
             # Like osxphotos: unselected burst frames and trashed photos are left out.
             return [p for p in library if p.selected and not p.intrash]
+
+        @property
+        def album_info_shared(self) -> list[_AlbumInfo]:
+            return []
 
     stub = types.ModuleType("osxphotos")
     stub.PhotosDB = PhotosDB  # type: ignore[attr-defined]
@@ -238,27 +257,39 @@ def test_snapshot_lists_every_burst_frame_once_with_the_same_fields(
         *_burst(
             _Photo(SELECTED.lower(), "IMG_0001.HEIC", keywords=["key"]),
             _Photo(SELECTED_2.lower(), "IMG_0002.HEIC", favorite=True),
-            _Photo(UNSELECTED.lower(), "IMG_0003.HEIC", selected=False, date_modified=T1),
+            _Photo(
+                UNSELECTED.lower(),
+                "IMG_0003.HEIC",
+                selected=False,
+                date_modified=T1,
+                hidden=True,
+                album_info=[_AlbumInfo("A1", "Best", ["Bursts"])],
+            ),
             _Photo(UNSELECTED_2.lower(), "IMG_0004.HEIC", selected=False, intrash=True),
         ),
         _Photo(ORDINARY.lower(), "IMG_0005.HEIC", albums=["Trip"]),
     ]
     # Pairs keep repeated keys visible; a plain `json.loads` would silently collapse them.
-    pairs = json.loads(_snapshot_stdout(monkeypatch, library), object_pairs_hook=list)
+    stdout = _snapshot_stdout(monkeypatch, library)
+    pairs = json.loads(stdout, object_pairs_hook=list)
     assert [uid for uid, _ in pairs] == [SELECTED, SELECTED_2, UNSELECTED, UNSELECTED_2, ORDINARY]
-    rows = {uid: dict(row) for uid, row in pairs}
+    rows = json.loads(stdout)
     assert all(set(row) == SNAPSHOT_FIELDS for row in rows.values())
     # Each row describes its own frame, not the selected frame it was reached through.
     assert rows[UNSELECTED] == {
         "uuid": UNSELECTED,
         "original_filename": "IMG_0003.HEIC",
         "date": T0.isoformat(),
-        "albums": [],
-        "album_paths": [],
+        "albums": ["Bursts/Best"],
+        "album_paths": [["Bursts", "Best"]],
         "keywords": [],
         "favorite": False,
         "mod_ts": T1.timestamp(),
+        "user_albums": [{"id": "A1", "folders": ["Bursts"], "title": "Best", "shared": False}],
+        "hidden": True,
     }
+    assert rows[SELECTED]["user_albums"] == []
+    assert rows[SELECTED]["hidden"] is False
     assert rows[SELECTED]["keywords"] == ["key"]
     assert rows[SELECTED_2]["favorite"] is True
     assert rows[ORDINARY]["albums"] == ["Trip"]
@@ -312,3 +343,79 @@ def test_frames_new_to_the_snapshot_add_no_tombstones_or_operations(
     ]
     assert UNSELECTED in after
     assert reconcile_operations(records, ledger=ledger, snapshot=after) == []
+
+
+def _reconcile_and_skip(
+    root: Path, snapshots: list[str]
+) -> tuple[list[tuple[int, set[str]]], dict[str, str]]:
+    """Confirm each snapshot in turn; return the results and the written state files."""
+    cfg = _cfg(root)
+    store = SyncStateStore(cfg.state_dir)
+    ledger = ProvenanceLedger(cfg.state_dir)
+    with contextlib.closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.executemany(
+            "INSERT INTO synced_assets VALUES (?, ?, ?, ?, ?)",
+            [
+                (uid, T0.timestamp(), asset_signature(name, T0.isoformat()), "[]", 1.0)
+                for uid, name in ((SELECTED, "IMG_0001.HEIC"), (ORDINARY, "changed.HEIC"))
+            ],
+        )
+    ledger.append_entries(
+        [
+            LedgerEntry(
+                uuid=SELECTED,
+                op_hash="h1",
+                status="pending_sqlite_visibility",
+                timestamp=1.0,
+                albums_added=("Immich/Trips",),
+            )
+        ]
+    )
+    results = []
+    for step, text in enumerate(snapshots, start=1):
+        (cfg.state_dir / SNAPSHOT_FILE).write_text(text, encoding="utf-8")
+        results.append(
+            ledger.reconcile_snapshot_confirmation(
+                _load_snapshot_file(cfg.state_dir), watermark=float(step), now_ts=float(step)
+            )
+        )
+        store.write_skip_and_problem_files(
+            current_signatures=load_current_signatures(cfg.state_dir)
+        )
+    names = (
+        "confirmed_snapshot.json",
+        "tombstones.json",
+        "bridge_writes.jsonl",
+        SKIP_UUIDS_FILE,
+    )
+    return results, {name: (cfg.state_dir / name).read_text(encoding="utf-8") for name in names}
+
+
+def test_new_snapshot_fields_do_not_change_confirmation_or_the_skip_list(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    library = _library()
+    library[0].albums = ["Immich/Trips"]
+    library[0].album_info = [_AlbumInfo("A1", "Immich/Trips")]
+    library[0].hidden = True
+    present = _snapshot_stdout(monkeypatch, library)
+    library[0].albums, library[0].album_info = [], []
+    gone = _snapshot_stdout(monkeypatch, library)
+
+    def _old(text: str) -> str:
+        rows = json.loads(text)
+        for row in rows.values():
+            del row["user_albums"], row["hidden"]
+        return json.dumps(rows, sort_keys=True)
+
+    root = tmp_path.resolve()
+    expected = _reconcile_and_skip(root / "old", [_old(present), _old(gone)])
+    results, files = expected
+    # The album was confirmed and then removed by the user, so there is something to compare.
+    assert results == [(0, set()), (1, set())]
+    assert "Immich/Trips" in files["tombstones.json"]
+    assert files[SKIP_UUIDS_FILE].split() == [SELECTED]
+    assert "user_albums" not in files["confirmed_snapshot.json"]
+    assert _reconcile_and_skip(root / "new", [present, gone]) == expected
+    # Upgrading between two snapshots gives the same result too.
+    assert _reconcile_and_skip(root / "upgrade", [_old(present), gone]) == expected
