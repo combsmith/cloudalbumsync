@@ -7,7 +7,7 @@
 
 The bridge copies albums from Immich to Photos (ADR-0002). A planned forward mirror copies the user's own Photos albums the other way, to Immich. If both directions could write to the same album, each would see the other's writes as user edits: albums would echo back and forth, and a removal on one side could undo an addition on the other.
 
-This ADR fixes which direction owns which albums before any mirror code exists. The discussion that proposed the mirror calls this document ADR-0004; that number, 0005 and 0006 are taken.
+This ADR fixes which direction owns which albums before any mirror code exists. The discussion that proposed the mirror calls this document ADR-0004; that number and 0005 are taken.
 
 ## Decision
 
