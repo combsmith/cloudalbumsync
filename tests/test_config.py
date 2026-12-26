@@ -263,7 +263,7 @@ def test_monitoring_section_is_optional_and_disabled_by_default(tmp_path: Path) 
         load_config(_monitoring_cfg(root, ["healthchecks"]))
 
 
-@pytest.mark.parametrize("provider", ["disabled", "healthchecks"])
+@pytest.mark.parametrize("provider", ["disabled", "healthchecks", "uptime_kuma", "ntfy"])
 def test_monitoring_provider_is_read(tmp_path: Path, provider: str) -> None:
     config = load_config(_monitoring_cfg(tmp_path.resolve(), {"provider": provider}))
     assert config.monitoring.provider == provider
@@ -273,7 +273,9 @@ def test_monitoring_provider_is_read(tmp_path: Path, provider: str) -> None:
     "bad", [False, True, None, 1, ["disabled"], "Disabled", "healthchecks ", "off", ""]
 )
 def test_invalid_monitoring_provider_lists_the_valid_values(tmp_path: Path, bad: object) -> None:
-    with pytest.raises(ConfigError, match=r"monitoring\.provider .*'disabled', 'healthchecks'"):
+    with pytest.raises(
+        ConfigError, match=r"monitoring\.provider .*'healthchecks', 'ntfy', 'uptime"
+    ):
         load_config(_monitoring_cfg(tmp_path.resolve(), {"provider": bad}))
 
 
@@ -306,6 +308,8 @@ def test_written_configs_document_the_disabled_monitoring_section(text: str) -> 
     comments = "\n".join(ln for ln in text.splitlines() if ln.lstrip().startswith("#"))
     for word in (
         "healthchecks",
+        "uptime_kuma",
+        "ntfy",
         "secrets file",
         "CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL",
         "CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL",

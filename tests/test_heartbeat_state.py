@@ -21,7 +21,7 @@ from cloudalbumsync.config import load_config, render_default_config
 from cloudalbumsync.credentials import HEARTBEAT_URL_VARS
 from cloudalbumsync.exceptions import CredentialError, TransferError, UnsafePathError
 from cloudalbumsync.health import evaluate_health, run_doctor
-from cloudalbumsync.heartbeat import Heartbeat, HeartbeatCommand, PingResult
+from cloudalbumsync.heartbeat import Heartbeat, HeartbeatCommand, PingResult, send_heartbeat
 from cloudalbumsync.heartbeat_state import (
     MAX_RECORD_BYTES,
     HeartbeatRecord,
@@ -37,6 +37,7 @@ from cloudalbumsync.models import (
     AppConfig,
     BridgeRunResult,
     HealthReport,
+    MonitoringProvider,
     SpoolRunResult,
     TransferRunResult,
 )
@@ -50,6 +51,7 @@ HOST = "ping.example.invalid"
 SENT = PingResult("sent")
 TIMEOUT = PingResult("unsent", "timeout")
 NOT_FOUND = PingResult("rejected", "check not found")
+SKIPPED = PingResult("skipped")
 COMMANDS: tuple[HeartbeatCommand, ...] = ("sync", "flush")
 OTHER: dict[str, HeartbeatCommand] = {"sync": "flush", "flush": "sync"}
 
@@ -96,7 +98,7 @@ def test_unsent_record_round_trip(state_dir: Path, command: HeartbeatCommand) ->
     assert load_record(state_dir, OTHER[command], now_ts=NOW) is None
 
 
-@pytest.mark.parametrize("result", [SENT, NOT_FOUND, PingResult("rejected", "HTTP 404")])
+@pytest.mark.parametrize("result", [SENT, SKIPPED, NOT_FOUND, PingResult("rejected", "HTTP 404")])
 def test_only_an_unsent_record_has_a_payload(state_dir: Path, result: PingResult) -> None:
     save_record(state_dir, "sync", _record(result=result))
     raw = json.loads((state_dir / record_file("sync")).read_text(encoding="utf-8"))
@@ -162,6 +164,7 @@ def _edit(state_dir: Path, **changes: object) -> None:
         {"outcome": "delivered"},
         {"outcome": []},
         {"outcome": "sent", "detail": "HTTP 503"},
+        {"outcome": "skipped", "detail": "timeout"},
         {"outcome": "unsent", "detail": "HTTP 404"},
         {"outcome": "rejected", "detail": "HTTP 503"},
         {"detail": _url("sync")},
@@ -298,7 +301,8 @@ class Cas:
         assert old in text
         self.cfg_path.write_text(text.replace(old, new), encoding="utf-8")
 
-    def send(self, url: str, heartbeat: Heartbeat) -> PingResult:
+    def send(self, url: str, heartbeat: Heartbeat, *, provider: MonitoringProvider) -> PingResult:
+        assert provider == self.cfg.monitoring.provider
         self.pings.append((url, heartbeat))
         if self.during_ping is not None:
             action, self.during_ping = self.during_ping, None
@@ -357,7 +361,7 @@ def cas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Cas]:
 
 
 @pytest.mark.parametrize("command", COMMANDS)
-@pytest.mark.parametrize("result", [SENT, TIMEOUT, NOT_FOUND], ids=lambda r: r.outcome)
+@pytest.mark.parametrize("result", [SENT, TIMEOUT, NOT_FOUND, SKIPPED], ids=lambda r: r.outcome)
 def test_final_ping_is_recorded(cas: Cas, command: HeartbeatCommand, result: PingResult) -> None:
     cas.answer = result
     assert cas(command) == 0
@@ -448,6 +452,79 @@ def test_rejected_result_is_never_sent_again(cas: Cas) -> None:
     assert cas.outcome("sync") == "rejected"
     assert cas("flush") == 0
     assert cas.sent() == [("flush", "start"), ("flush", "ok")]
+
+
+@dataclass
+class Service:
+    """The real sender behind `cas`, with a service that is reachable or not."""
+
+    online: bool = True
+    requests: list[httpx.Request] = field(default_factory=list)
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if not self.online:
+            raise httpx.ConnectError("offline")
+        return httpx.Response(200)
+
+    def send(self, url: str, heartbeat: Heartbeat, *, provider: MonitoringProvider) -> PingResult:
+        transport = httpx.MockTransport(self.answer)
+        return send_heartbeat(url, heartbeat, provider=provider, transport=transport)
+
+    def calls(self) -> int:
+        count = len(self.requests)
+        self.requests.clear()
+        return count
+
+
+@pytest.fixture
+def service(cas: Cas) -> Iterator[Service]:
+    run = Service()
+    with patch("cloudalbumsync.cli.send_heartbeat", side_effect=run.send):
+        yield run
+
+
+@pytest.mark.parametrize("old", [SENT, TIMEOUT, NOT_FOUND], ids=lambda r: r.outcome)
+def test_skipped_result_replaces_an_older_one_and_is_never_sent(
+    cas: Cas, service: Service, capsys: pytest.CaptureFixture[str], old: PingResult
+) -> None:
+    cas.configure("provider: healthchecks", "provider: ntfy")
+    save_record(cas.state, "sync", _record(result=old, at=NOW - HOUR))
+    assert cas("sync") == 0
+    record = cas.load("sync")
+    assert record is not None
+    assert (record.time, record.result, record.heartbeat) == (_time(NOW), SKIPPED, None)
+    assert cas("flush") == 0
+    assert cas.load("sync") == record
+    assert service.calls() == 0
+    assert _heartbeat_lines(capsys) == []
+
+
+def test_missed_ntfy_failure_is_sent_with_the_next_run(cas: Cas, service: Service) -> None:
+    cas.configure("provider: healthchecks", "provider: ntfy")
+    service.online = False
+    cas.transfer.side_effect = TransferError("NAS offline")
+    assert cas("sync") == 1
+    assert (service.calls(), cas.outcome("sync")) == (1, "unsent")
+    service.online, cas.transfer.side_effect = True, None
+    assert cas("flush") == 0
+    assert service.requests[0].content == b"sync failed: transfer, nas_transfer_failed"
+    assert service.calls() == 1
+    assert (cas.outcome("sync"), cas.outcome("flush")) == ("sent", "skipped")
+
+
+def test_saved_result_after_a_change_to_ntfy_is_skipped(cas: Cas, service: Service) -> None:
+    save_record(cas.state, "sync", _record())
+    cas.configure("provider: healthchecks", "provider: ntfy")
+    assert cas("flush") == 0
+    assert (service.calls(), cas.outcome("sync")) == (0, "skipped")
+
+
+def test_uptime_kuma_gets_one_request_per_run(cas: Cas, service: Service) -> None:
+    cas.configure("provider: healthchecks", "provider: uptime_kuma")
+    assert cas("sync") == 0
+    assert [request.method for request in service.requests] == ["GET"]
+    assert cas.outcome("sync") == "sent"
 
 
 def test_expired_result_is_deleted(cas: Cas) -> None:
@@ -591,6 +668,21 @@ def test_doctor_shows_each_command(cas: Cas, redact: bool) -> None:
         },
         "flush": {"url": "stored", "last_outcome": None},
     }
+
+
+@pytest.mark.parametrize("provider", ["healthchecks", "uptime_kuma", "ntfy"])
+def test_doctor_shows_a_skipped_ping(cas: Cas, provider: str) -> None:
+    cas.configure("provider: healthchecks", f"provider: {provider}")
+    save_record(cas.state, "sync", _record(result=SKIPPED))
+    check = _doctor(cas)
+    assert (check["state"], check["provider"]) == ("ok", provider)
+    assert check["sync"] == {
+        "url": "stored",
+        "last_outcome": "skipped",
+        "last_detail": "",
+        "last_time": "2027-01-15T08:00:00Z",
+    }
+    assert _findings(check) == []
 
 
 def test_doctor_with_a_disabled_provider(cas: Cas) -> None:

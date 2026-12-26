@@ -1,4 +1,4 @@
-"""Heartbeat pings: fixed codes only in the payload, and a sender that never raises (#138)."""
+"""Heartbeat pings: fixed codes only in requests, and a sender that never raises (#138, #141)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from dataclasses import FrozenInstanceError, fields
 from datetime import UTC, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
+from urllib.parse import parse_qsl, unquote_plus
 
 import httpx
 import pytest
@@ -29,14 +30,22 @@ from cloudalbumsync.heartbeat import (
     PingResult,
     failure_for,
     healthchecks_request,
+    ntfy_request,
+    parse_result,
     send_heartbeat,
+    uptime_kuma_request,
 )
+from cloudalbumsync.models import MonitoringProvider
 from cloudalbumsync.sanitizers import redact_sensitive_text
 
 TOKEN = "fake-check-token"
 URL = f"https://ping.example.invalid/{TOKEN}"
 FINISHED = datetime(2026, 12, 26, 19, 40, 5, 123456, tzinfo=UTC)
 OK = Heartbeat(status="ok", command="flush", finished_at=FINISHED)
+FAIL = Heartbeat("fail", "sync", "transfer", "nas_transfer_failed", finished_at=FINISHED)
+PROVIDERS: tuple[MonitoringProvider, ...] = ("healthchecks", "uptime_kuma", "ntfy")
+KUMA_URL = f"https://kuma.example.invalid/api/push/{TOKEN}"
+SKIPPED = PingResult("skipped")
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -58,8 +67,14 @@ def _no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name.lower(), raising=False)
 
 
-def _send(handler: Handler, url: str = URL, heartbeat: Heartbeat = OK) -> PingResult:
-    return send_heartbeat(url, heartbeat, transport=httpx.MockTransport(handler))
+def _send(
+    handler: Handler,
+    url: str = URL,
+    heartbeat: Heartbeat = OK,
+    provider: MonitoringProvider = "healthchecks",
+) -> PingResult:
+    transport = httpx.MockTransport(handler)
+    return send_heartbeat(url, heartbeat, provider=provider, transport=transport)
 
 
 def _answer(status_code: int, text: str = "OK") -> Handler:
@@ -213,25 +228,54 @@ def test_fixed_codes_survive_redaction() -> None:
         assert (payload["layer"], payload["reason"]) == (failure.layer, failure.reason)
 
 
+@pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("exc_type", [*FAILURES, RuntimeError], ids=lambda cls: cls.__name__)
-def test_exception_text_never_reaches_the_request(exc_type: type[Exception]) -> None:
+def test_exception_text_never_reaches_the_request(
+    exc_type: type[Exception], provider: MonitoringProvider
+) -> None:
     try:
         raise exc_type(" ".join(SECRETS.values()))
     except Exception as exc:
         failure = failure_for(exc)
     heartbeat = Heartbeat("fail", "sync", failure.layer, failure.reason, finished_at=FINISHED)
-    sent: list[bytes] = []
+    sent: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        sent.append(request.content)
+        sent.append(request)
         return httpx.Response(200)
 
-    assert _send(handler, heartbeat=heartbeat).outcome == "sent"
-    body = sent[0].decode()
-    assert json.loads(body)["reason"] == failure.reason
-    assert [kind for kind, value in SECRETS.items() if value in body] == []
+    assert _send(handler, heartbeat=heartbeat, provider=provider).outcome == "sent"
+    text = _request_text(sent[0])
+    assert failure.reason in text
+    assert [kind for kind, value in SECRETS.items() if value in text] == []
     for word in ("Grandma", "4711", "sam", TOKEN):
-        assert word not in body
+        assert word not in text
+
+
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_free_text_never_reaches_the_request(provider: MonitoringProvider) -> None:
+    """Also when a caller puts free text where a code belongs."""
+    text = " ".join(SECRETS.values())
+    heartbeat = Heartbeat("fail", "sync", reason=text, warn_layers=(text,), finished_at=FINISHED)
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200)
+
+    assert _send(handler, heartbeat=heartbeat, provider=provider).outcome == "sent"
+    assert "unknown" in _request_text(sent[0])
+    for word in ("Grandma", "4711", "sam", TOKEN):
+        assert word not in _request_text(sent[0])
+
+
+def _request_text(request: httpx.Request) -> str:
+    """Everything a service or a proxy on the way sees, apart from the stored ping URL itself."""
+    url = str(request.url)
+    assert url.startswith(URL)
+    headers = "\n".join(f"{name}: {value}" for name, value in request.headers.items())
+    rest = url.removeprefix(URL)
+    return "\n".join((rest, unquote_plus(rest), headers, request.content.decode()))
 
 
 # --- request ---------------------------------------------------------------------------------
@@ -246,10 +290,82 @@ def test_exception_text_never_reaches_the_request(exc_type: type[Exception]) -> 
 def test_healthchecks_request(status: Any, suffix: str, slash: str, query: str) -> None:
     heartbeat = Heartbeat(status, "sync")
     request = healthchecks_request(f"{URL}{slash}{query}", heartbeat)
+    assert request is not None
     assert request.method == "POST"
     assert str(request.url) == f"{URL}{suffix}{query}"
     assert request.headers["Content-Type"] == "application/json"
     assert json.loads(request.content) == heartbeat.payload()
+
+
+@pytest.mark.parametrize(
+    ("heartbeat", "status", "msg"),
+    [
+        (OK, "up", "ok"),
+        (
+            Heartbeat("warn", "sync", warn_layers=("spool", "freshness")),
+            "up",
+            "warn: spool, freshness",
+        ),
+        (Heartbeat("warn", "sync", reason=HEALTH_UNAVAILABLE), "up", "warn: health_unavailable"),
+        (Heartbeat("held", "flush", reason="paused_user"), "up", "held: paused_user"),
+        (FAIL, "down", "fail: transfer, nas_transfer_failed"),
+        (Heartbeat("fail", "sync", reason="unexpected_error"), "down", "fail: unexpected_error"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+@pytest.mark.parametrize(
+    ("query", "kept"),
+    [
+        ("", []),
+        ("?status=up&msg=OK&ping=", []),
+        ("?ping=12&key=a%20b&msg=x&msg=y&flag&stat%75s=up", [("key", "a b"), ("flag", "")]),
+    ],
+)
+def test_uptime_kuma_request(
+    heartbeat: Heartbeat, status: str, msg: str, query: str, kept: list[tuple[str, str]]
+) -> None:
+    """The UI shows the push URL with its own parameters, which must not appear twice."""
+    request = uptime_kuma_request(KUMA_URL + query, heartbeat)
+    assert request is not None
+    assert (request.method, request.content) == ("GET", b"")
+    base, _, sent = str(request.url).partition("?")
+    assert base == KUMA_URL
+    own = [("status", status), ("msg", msg), ("ping", "")]
+    assert parse_qsl(sent, keep_blank_values=True) == kept + own
+
+
+@pytest.mark.parametrize("slash", ["", "/"])
+@pytest.mark.parametrize(
+    ("heartbeat", "message"),
+    [
+        (FAIL, "sync failed: transfer, nas_transfer_failed"),
+        (Heartbeat("fail", "flush", reason="unexpected_error"), "flush failed: unexpected_error"),
+    ],
+)
+def test_ntfy_request(heartbeat: Heartbeat, message: str, slash: str) -> None:
+    request = ntfy_request(URL + slash, heartbeat)
+    assert request is not None
+    assert (request.method, str(request.url)) == ("POST", URL)
+    assert request.headers["Title"] == "CloudAlbumSync run failed"
+    assert request.headers["Content-Type"] == "text/plain; charset=utf-8"
+    assert request.content.decode() == message
+
+
+@pytest.mark.parametrize(
+    ("provider", "status"),
+    [
+        ("uptime_kuma", "start"),
+        *(("ntfy", status) for status in ("start", "ok", "warn", "held")),
+        ("disabled", "fail"),
+    ],
+)
+def test_event_that_a_provider_does_not_send(provider: MonitoringProvider, status: Any) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("no request expected")
+
+    heartbeat = Heartbeat(status, "sync", finished_at=FINISHED)
+    assert _send(handler, heartbeat=heartbeat, provider=provider) == SKIPPED
+    assert parse_result("skipped", "") == SKIPPED
 
 
 def test_every_timeout_is_ten_seconds() -> None:
@@ -259,8 +375,9 @@ def test_every_timeout_is_ten_seconds() -> None:
         seen.append(request.extensions["timeout"])
         return httpx.Response(200)
 
-    _send(handler)
-    assert seen == [{"connect": 10.0, "read": 10.0, "write": 10.0, "pool": 10.0}]
+    for provider in PROVIDERS:
+        _send(handler, heartbeat=FAIL, provider=provider)
+    assert seen == [{"connect": 10.0, "read": 10.0, "write": 10.0, "pool": 10.0}] * 3
 
 
 # --- outcomes --------------------------------------------------------------------------------
@@ -287,6 +404,28 @@ def test_every_timeout_is_ten_seconds() -> None:
 def test_answers(status_code: int, body: str, outcome: str, detail: str) -> None:
     result = _send(_answer(status_code, body))
     assert (result.outcome, result.detail) == (outcome, detail)
+
+
+@pytest.mark.parametrize(
+    ("provider", "status_code", "body", "expected"),
+    [
+        ("uptime_kuma", 200, '{"ok":true}', PingResult("sent")),
+        (
+            "uptime_kuma",
+            404,
+            '{"ok":false,"msg":"Monitor not found or not active."}',
+            PingResult("rejected", "HTTP 404"),
+        ),
+        ("uptime_kuma", 502, "", PingResult("unsent", "HTTP 502")),
+        ("ntfy", 200, '{"event":"message"}', PingResult("sent")),
+        ("ntfy", 403, '{"error":"forbidden"}', PingResult("rejected", "HTTP 403")),
+        ("ntfy", 429, '{"error":"limit reached"}', PingResult("unsent", "HTTP 429")),
+    ],
+)
+def test_answers_of_the_other_providers(
+    provider: MonitoringProvider, status_code: int, body: str, expected: PingResult
+) -> None:
+    assert _send(_answer(status_code, body), heartbeat=FAIL, provider=provider) == expected
 
 
 @pytest.mark.parametrize(
@@ -330,15 +469,18 @@ def test_no_answer_is_unsent_and_sent_only_once(exc: Exception, detail: str) -> 
         f"https://{'a' * 64}.invalid/{TOKEN}",
     ],
 )
-def test_unusable_url_is_rejected_without_a_request(url: str) -> None:
+@pytest.mark.parametrize("provider", PROVIDERS)
+def test_unusable_url_is_rejected_without_a_request(url: str, provider: MonitoringProvider) -> None:
     """Uses the real transport: each URL has to fail before a connection is attempted."""
-    assert send_heartbeat(url, OK) == PingResult("rejected", "invalid URL")
+    assert send_heartbeat(url, FAIL, provider=provider) == PingResult("rejected", "invalid URL")
 
 
 @pytest.mark.parametrize("proxy", ["bad://proxy.example.invalid", "http://[::1"])
 def test_unusable_proxy_setting_is_unsent(monkeypatch: pytest.MonkeyPatch, proxy: str) -> None:
     monkeypatch.setenv("HTTPS_PROXY", proxy)
-    assert send_heartbeat(URL, OK) == PingResult("unsent", "HTTP client setup failed")
+    assert send_heartbeat(URL, OK, provider="healthchecks") == PingResult(
+        "unsent", "HTTP client setup failed"
+    )
 
 
 def test_redirects_are_not_followed() -> None:
@@ -374,13 +516,14 @@ def test_body_that_stalls(status_code: int, expected: PingResult) -> None:
     assert body.closed
 
 
+@pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("handler", [_answer(200), _answer(404), _raise(httpx.ConnectError(URL))])
 def test_url_is_never_logged_or_returned(
-    caplog: pytest.LogCaptureFixture, handler: Handler
+    caplog: pytest.LogCaptureFixture, handler: Handler, provider: MonitoringProvider
 ) -> None:
     """httpx logs the URL of each request at INFO; other users of httpx keep their log lines."""
     with caplog.at_level(logging.DEBUG):
-        result = _send(handler)
+        result = _send(handler, heartbeat=FAIL, provider=provider)
         assert TOKEN not in caplog.text + repr(result)
         with httpx.Client(transport=httpx.MockTransport(_answer(200))) as client:
             client.get("https://immich.example.invalid/")
@@ -406,7 +549,8 @@ def test_httpcore_transport_logs_do_not_expose_the_url(caplog: pytest.LogCapture
     thread.start()
     try:
         with caplog.at_level(logging.DEBUG):
-            result = send_heartbeat(f"http://127.0.0.1:{server.server_port}/{TOKEN}", OK)
+            url = f"http://127.0.0.1:{server.server_port}/{TOKEN}"
+            result = send_heartbeat(url, OK, provider="healthchecks")
     finally:
         server.shutdown()
         server.server_close()
@@ -456,8 +600,10 @@ def stub() -> Iterator[_Stub]:
 def test_real_request_to_a_local_server(stub: _Stub) -> None:
     base = f"http://127.0.0.1:{stub.server_port}"
     start = Heartbeat("start", "flush")
-    assert send_heartbeat(f"{base}/{TOKEN}/?create=1", start) == PingResult("sent")
-    assert send_heartbeat(f"{base}/unknown", OK) == PingResult("rejected", "check not found")
+    first = send_heartbeat(f"{base}/{TOKEN}/?create=1", start, provider="healthchecks")
+    assert first == PingResult("sent")
+    second = send_heartbeat(f"{base}/unknown", OK, provider="healthchecks")
+    assert second == PingResult("rejected", "check not found")
     assert stub.received == [
         (f"/{TOKEN}/start?create=1", "application/json", start.payload()),
         ("/unknown", "application/json", OK.payload()),
@@ -467,5 +613,5 @@ def test_real_request_to_a_local_server(stub: _Stub) -> None:
 def test_server_that_is_down_is_unsent() -> None:
     with _Stub() as server:
         port = server.server_port
-    result = send_heartbeat(f"http://127.0.0.1:{port}/{TOKEN}", OK)
+    result = send_heartbeat(f"http://127.0.0.1:{port}/{TOKEN}", OK, provider="healthchecks")
     assert result == PingResult("unsent", "connection failed")

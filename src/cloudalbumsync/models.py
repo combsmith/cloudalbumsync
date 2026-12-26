@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 # What a run may still do while a power or network rule applies.
 HoldPolicy = Literal["pause", "flush_only", "full"]
-MonitoringProvider = Literal["disabled", "healthchecks"]
+MonitoringProvider = Literal["disabled", "healthchecks", "uptime_kuma", "ntfy"]
 
 
 @dataclass(frozen=True)

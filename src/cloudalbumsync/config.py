@@ -58,7 +58,7 @@ DEFAULT_PHOTOS_LIBRARY = Path.home() / "Pictures" / "Photos Library.photoslibrar
 VALID_IMMICH_MODES = frozenset({"immich_api", "jsonl_queue", "disabled"})
 VALID_CONFLICT_POLICIES = frozenset({"fill_empty_only", "immich_wins"})
 VALID_HOLD_POLICIES = frozenset({"pause", "flush_only", "full"})
-VALID_MONITORING_PROVIDERS = frozenset({"disabled", "healthchecks"})
+VALID_MONITORING_PROVIDERS = frozenset({"disabled", "healthchecks", "uptime_kuma", "ntfy"})
 MONITORING_URL_KEYS = ("url", "sync_url", "flush_url")
 PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
 NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
@@ -519,6 +519,9 @@ monitoring:
   # Heartbeat pings to a monitoring service that alerts you when this Mac stops syncing:
   #   disabled      send nothing (default)
   #   healthchecks  Healthchecks.io or a compatible self-hosted server
+  #   uptime_kuma   Uptime Kuma, with one push monitor for each ping URL
+  #   ntfy          a message to an ntfy topic when a run fails, and nothing else. ntfy cannot
+  #                 tell that a message is missing, so it does not alert you when this Mac is off.
   # A ping URL is a secret, so never put it here. Store it in the secrets file named at the top
   # of this file, as CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL and CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL.
   # Environment variables with these names do not reach scheduled (LaunchAgent) runs.
@@ -569,7 +572,8 @@ def render_profile_config(profile: str) -> str:
 _CONFIG_HEADER = """# CloudAlbumSync configuration (written by 'cas setup', mode 0600)
 # Never store API keys here — use CLOUDALBUMSYNC_IMMICH_API_KEY,
 # ~/.config/cloudalbumsync/secrets.env (mode 0600), or macOS Keychain.
-# monitoring.provider is "disabled" (default) or "healthchecks" (heartbeat pings). Ping URLs are
+# monitoring.provider is "disabled" (default), "healthchecks" or "uptime_kuma" (heartbeat pings), or
+# "ntfy" (a message when a run fails; it does not alert you when this Mac is off). Ping URLs are
 # secrets too: store them in the secrets file set as secrets_file below, as
 # CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL and CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL. Environment variables
 # with these names do not reach scheduled (LaunchAgent) runs.
