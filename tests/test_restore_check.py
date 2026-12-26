@@ -31,8 +31,10 @@ from cloudalbumsync.restore_check import (
     FileCheck,
     MissingItem,
     RestoreReport,
+    SidecarCounts,
     check_archive_only,
     compare_archive,
+    count_sidecars,
     render_report,
 )
 from cloudalbumsync.sandbox import SANDBOX_MANIFEST, sandbox_restore_report
@@ -221,6 +223,42 @@ def test_two_spellings_of_one_keyword_or_album_are_one_item() -> None:
     report = compare([archived()], [live])
     assert counts(report.keywords) == (1, 0, 1, 0)
     assert counts(report.albums) == (1, 0, 1, 0)
+
+
+@pytest.mark.parametrize(("unreadable", "manifest_only"), [(["1.heic.xmp"], 1), ([], 0)])
+def test_a_damaged_sidecar_leaves_keywords_only_in_the_manifest(
+    unreadable: list[str], manifest_only: int
+) -> None:
+    manifest = ArchiveManifest(LIBRARY, 0.0, (archived(keywords=("dog",)),))
+    files = FileCheck(present=frozenset({"1.heic", "1.heic.xmp"}), missing=frozenset())
+    live = {uid(1): photo(keywords=("dog", "snow"))}
+    report = compare_archive(manifest, files, {}, live, unreadable=unreadable)
+    assert counts(report.keywords) == (2, 1, 0, 1)
+    assert report.keywords.manifest_only == manifest_only
+
+
+def test_every_listed_sidecar_is_counted_once() -> None:
+    assets = (
+        archived(1),
+        archived(2, in_library=False),
+        archived(3),
+        archived(4, relpaths=("4.heic", "4.heic.xmp", "4.mov.XMP")),
+        archived(5, relpaths=("5.heic",)),
+        archived(6, relpaths=()),  # has no files at all, which the file check reports
+    )
+    files = FileCheck(present=frozenset({"1.heic.xmp"}), missing=frozenset({"2.heic.xmp"}))
+    sidecars = {"1.heic.xmp": (), "4.mov.XMP": ("dog",)}
+    result = count_sidecars(ArchiveManifest(LIBRARY, 0.0, assets), files, sidecars, {"3.heic.xmp"})
+    assert result == SidecarCounts(read=2, unreadable=2, not_verified=1, photos_without=1)
+
+    report = replace(compare([archived()], [photo()]), sidecars=result)
+    assert report.complete  # the counts explain the keyword result and do not change it
+    text = render_report(report)
+    assert "Sidecars (.xmp): 2 read, 2 unreadable" in text and "1 not verified" in text
+    assert "Archived without a sidecar: 1 photo(s)" in text
+    assert "gave no clear answer" in text
+    clean = render_report(replace(report, sidecars=SidecarCounts(1, 0, 0, 0)))
+    assert "without a sidecar" not in clean and "gave no clear answer" not in clean
 
 
 # --- favorites -----------------------------------------------------------------------------------
@@ -413,6 +451,8 @@ def test_sandbox_data_is_valid_and_has_a_gap_in_every_field() -> None:
         result = getattr(report, field)
         assert result.missing and result.recovered, field
     assert report.files.not_verified and report.keywords.not_verified
+    assert report.keywords.manifest_only
+    assert report.sidecars is not None and all(report.sidecars.to_dict().values())
 
 
 @pytest.fixture
