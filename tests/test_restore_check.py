@@ -145,6 +145,21 @@ def test_a_keyword_comes_from_a_sidecar_or_the_manifest() -> None:
     assert names(report.keywords) == [("lake",)]
 
 
+def test_keywords_found_only_in_the_manifest_are_counted_separately() -> None:
+    report = compare(
+        [archived(keywords=("dog", "snow"))],
+        [photo(keywords=("dog", "lake", "snow"))],
+        sidecars={"1.heic.xmp": ("snow", "lake")},
+    )
+    # "dog" is only in the manifest; the total and percentage are unchanged.
+    assert counts(report.keywords) == (3, 3, 0, 0)
+    assert report.keywords.manifest_only == 1
+    assert report.keywords.to_dict()["manifest_only"] == 1
+    assert "of the recovered, 1 found only in the manifest" in render_report(report)
+    assert report.files.manifest_only is None
+    assert "manifest_only" not in report.files.to_dict()
+
+
 def test_every_sidecar_of_a_photo_is_used() -> None:
     asset = archived(relpaths=("1.heic", "1.heic.xmp", "1.mov.XMP"))
     sidecars = {"1.heic.xmp": ("dog",), "1.mov.XMP": ("snow",)}

@@ -56,6 +56,10 @@ class FieldResult:
     recovered: int
     missing: tuple[MissingItem, ...]
     not_verified: int
+    manifest_only: int | None = None
+    """Keywords only: recovered ones found in the manifest but not in a sidecar read.
+
+    Supplementary; already part of `recovered`. None for fields without this count."""
 
     @property
     def expected(self) -> int:
@@ -73,6 +77,7 @@ class FieldResult:
             "missing": len(self.missing),
             "not_verified": self.not_verified,
             "percent": self.percent,
+            **({} if self.manifest_only is None else {"manifest_only": self.manifest_only}),
             "missing_items": [item.to_dict() for item in self.missing],
         }
 
@@ -112,12 +117,15 @@ class _Tally:
     recovered: int = 0
     missing: list[MissingItem] = field(default_factory=list)
     not_verified: int = 0
+    manifest_only: int | None = None
 
     def add_missing(self, photo: PhotoSnapshotItem, names: tuple[str, ...] = ()) -> None:
         self.missing.append(MissingItem(photo.uuid, photo.original_filename, names))
 
     def result(self) -> FieldResult:
-        return FieldResult(self.recovered, tuple(self.missing), self.not_verified)
+        return FieldResult(
+            self.recovered, tuple(self.missing), self.not_verified, self.manifest_only
+        )
 
 
 def compare_archive(
@@ -133,7 +141,8 @@ def compare_archive(
     """
     assets = {asset.uuid.upper(): asset for asset in manifest.assets}
     photos = {photo.uuid.upper(): photo for photo in live.values()}
-    by_file, by_keyword, by_favorite, by_album = _Tally(), _Tally(), _Tally(), _Tally()
+    by_file, by_keyword = _Tally(), _Tally(manifest_only=0)
+    by_favorite, by_album = _Tally(), _Tally()
     for uuid in sorted(photos.keys() & assets.keys()):
         photo, asset = photos[uuid], assets[uuid]
         _check_files(by_file, photo, asset, files)
@@ -169,16 +178,21 @@ def _check_keywords(
     files: FileCheck,
     sidecar_keywords: Mapping[str, Collection[str]],
 ) -> None:
-    found = _nfc_set(asset.metadata.keywords if asset.metadata else ())
+    from_manifest = _nfc_set(asset.metadata.keywords if asset.metadata else ())
+    found = set(from_manifest)
+    from_sidecar: set[str] = set()
     unread = False
     for relpath in filter(is_sidecar, asset.relpaths):
         if relpath in sidecar_keywords:
-            found |= _nfc_set(sidecar_keywords[relpath])
+            from_sidecar |= _nfc_set(sidecar_keywords[relpath])
         elif relpath not in files.missing:
             unread = True
+    found |= from_sidecar
     for keyword in sorted(_nfc_set(photo.keywords)):
         if keyword in found:
             tally.recovered += 1
+            if keyword not in from_sidecar and tally.manifest_only is not None:
+                tally.manifest_only += 1
         elif unread:
             tally.not_verified += 1
         else:
@@ -235,6 +249,8 @@ def _render_field(name: str, result: FieldResult) -> list[str]:
         f"  {name}: {result.percent}% ({result.recovered} of {result.expected} recovered, "
         f"{len(result.missing)} missing, {result.not_verified} not verified)"
     ]
+    if result.manifest_only is not None:
+        lines.append(f"    of the recovered, {result.manifest_only} found only in the manifest")
     for item in result.missing[:MAX_TEXT_ITEMS]:
         lines.append(f"    missing: {_describe(name, item)}")
     hidden = len(result.missing) - MAX_TEXT_ITEMS
