@@ -324,7 +324,7 @@ class ImmichClient:
         if not isinstance(data, dict):
             return None
         parts = [data.get(key) for key in ("major", "minor", "patch")]
-        version = tuple(part for part in parts if isinstance(part, int) and _is_count(part))
+        version = tuple(part for part in parts if isinstance(part, int) and is_count(part))
         return version if len(version) == len(parts) else None
 
     @property
