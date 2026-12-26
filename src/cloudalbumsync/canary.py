@@ -222,7 +222,10 @@ def _require_schema_contract(conn: sqlite3.Connection) -> None:
     suffix = f" (Photos model version {version})" if version is not None else ""
     raise CanaryFailedError(
         f"Photos.sqlite schema {'; '.join(parts)}{suffix}. A macOS update may have changed the "
-        "Photos database; check for a newer cloudalbumsync release."
+        "Photos database; check for a newer cloudalbumsync release. If there is none, run "
+        "`cas doctor --schema-fingerprint` (with the same --profile or --config that failed) "
+        "and share the result at "
+        "https://github.com/combsmith/cloudalbumsync/discussions (it holds no personal data)."
     )
 
 

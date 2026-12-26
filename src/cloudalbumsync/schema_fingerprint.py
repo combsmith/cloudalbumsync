@@ -103,6 +103,17 @@ def _compact_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def layout_digest(layout: SchemaLayout) -> str:
+    """Return the SHA-256 of the layout fields; the other fields of a manifest are ignored."""
+    covered: SchemaLayout = {
+        "photos_model_version": layout["photos_model_version"],
+        "tables": layout["tables"],
+        "user_version": layout["user_version"],
+        "virtual_tables": layout["virtual_tables"],
+    }
+    return hashlib.sha256(_compact_json(covered).encode("ascii")).hexdigest()
+
+
 def build_schema_manifest(
     conn: sqlite3.Connection,
     *,
@@ -113,7 +124,7 @@ def build_schema_manifest(
     layout = _read_layout(conn)
     return {
         **layout,
-        "digest": hashlib.sha256(_compact_json(layout).encode("ascii")).hexdigest(),
+        "digest": layout_digest(layout),
         "format_version": FORMAT_VERSION,
         "macos_build": macos_build,
         "macos_version": macos_version,
