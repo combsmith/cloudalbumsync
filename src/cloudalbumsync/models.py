@@ -52,6 +52,7 @@ class ImmichConfig:
     credential_helper: str = ""
     request_timeout_seconds: float = 30.0
     expect_readonly_mount: bool = True
+    page_size: int = 1000
 
 
 @dataclass(frozen=True)

@@ -45,6 +45,7 @@ VALID_IMMICH_MODES = frozenset({"immich_api", "jsonl_queue", "disabled"})
 VALID_CONFLICT_POLICIES = frozenset({"fill_empty_only", "immich_wins"})
 PLACEHOLDER_HOST_SUFFIX = ".example.invalid"
 NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
+MAX_IMMICH_PAGE_SIZE = 1000  # Immich rejects larger search pages
 
 
 def _expand_path(raw: Any, label: str) -> Path:
@@ -148,6 +149,14 @@ def _check_external_root(external_root: str) -> str:
     return external_root
 
 
+def _check_page_size(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or not 1 <= val <= MAX_IMMICH_PAGE_SIZE:
+        raise ConfigError(
+            f"immich.page_size must be an integer from 1 to {MAX_IMMICH_PAGE_SIZE}, got {val!r}"
+        )
+    return val
+
+
 def _parse_immich(raw: dict[str, Any], default_account: str) -> ImmichConfig:
     mode = str(raw.get("mode", "immich_api")).strip()
     if mode not in VALID_IMMICH_MODES:
@@ -172,6 +181,7 @@ def _parse_immich(raw: dict[str, Any], default_account: str) -> ImmichConfig:
         expect_readonly_mount=_as_bool(
             raw.get("expect_readonly_mount", True), "immich.expect_readonly_mount"
         ),
+        page_size=_check_page_size(raw.get("page_size", MAX_IMMICH_PAGE_SIZE)),
     )
 
 
@@ -363,6 +373,8 @@ immich:
   external_root: "/usr/src/app/external/photos"
   keychain_account: "immich"
   expect_readonly_mount: true
+  # Assets fetched per search request (1 to 1000). Lower it if large responses time out.
+  page_size: 1000
 
 photos:
   library_path: "~/Pictures/Photos Library.photoslibrary"

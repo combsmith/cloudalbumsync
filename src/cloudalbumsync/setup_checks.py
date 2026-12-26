@@ -428,7 +428,8 @@ def _sample_items(cfg: AppConfig, api_key: str) -> list[dict[str, Any]]:
         with ImmichClient(
             cfg.immich.url, api_key, timeout_seconds=cfg.immich.request_timeout_seconds
         ) as client:
-            items = client.search_external_assets(page=1, size=IMMICH_SAMPLE_SIZE)
+            # Not filtered by path: assets outside external_root are what reveals a wrong root.
+            items = client.search_external_assets(size=IMMICH_SAMPLE_SIZE).items
     except ImmichApiError as exc:
         # HTTP library errors can quote a rejected header value, so remove the key itself.
         text = terminal_safe_text(str(exc).replace(api_key, "<REDACTED>"))

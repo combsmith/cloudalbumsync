@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -11,13 +12,16 @@ import httpx
 import pytest
 
 from cloudalbumsync.cli import _album_membership, _iter_external_assets
-from cloudalbumsync.immich import ImmichClient
+from cloudalbumsync.immich import ImmichClient, strip_external_root
+from cloudalbumsync.models import ImmichConfig
 from tests.immich_benchmark import (
     ALBUM_DETAIL,
     BASE_URL,
     EXTERNAL_ROOT,
     HELD_OUT,
     PRIMARY,
+    SEARCH,
+    VERSION,
     AlbumShape,
     LibrarySpec,
     SyntheticImmichServer,
@@ -88,7 +92,8 @@ def test_both_album_shapes_serve_the_same_membership_to_the_real_client() -> Non
         server = SyntheticImmichServer(SMALL, shape)
         with ImmichClient(BASE_URL, "tok_ok", transport=server.transport()) as client:
             membership, unverified = _album_membership(client)
-            assert len(list(_iter_external_assets(client))) == SMALL.timeline_assets
+            everything = ImmichConfig(external_root="/")
+            assert len(list(_iter_external_assets(client, everything))) == SMALL.timeline_assets
         assert unverified == frozenset()
         # 3.x+ detail has no `assets`, so the client stops asking for it after the first album.
         assert server.requests[ALBUM_DETAIL] == (SMALL.albums if shape == "2.x" else 1)
@@ -97,6 +102,21 @@ def test_both_album_shapes_serve_the_same_membership_to_the_real_client() -> Non
     assert sum(len(names) for names in results[0].values()) == sum(
         SMALL.album_size(number) for number in range(SMALL.albums)
     )
+
+
+@pytest.mark.parametrize("version", [None, (2, 0, 0), (3, 2, 0), (4, 0, 1)], ids=str)
+@pytest.mark.parametrize("spec", [PRIMARY, HELD_OUT], ids=lambda spec: spec.name)
+def test_full_scan_requests_one_page_per_thousand_external_assets(
+    spec: LibrarySpec, version: tuple[int, int, int] | None
+) -> None:
+    server = SyntheticImmichServer(spec, "3.x", version)
+    settings = ImmichConfig(external_root=EXTERNAL_ROOT)
+    with ImmichClient(BASE_URL, "tok_ok", transport=server.transport()) as client:
+        paths = [asset["originalPath"] for asset in _iter_external_assets(client, settings)]
+    assert len(set(paths)) == len(paths) == spec.library_assets
+    assert all(strip_external_root(path, EXTERNAL_ROOT) for path in paths)
+    assert server.requests[SEARCH] <= math.ceil(spec.library_assets / 1000)
+    assert server.requests[VERSION] == 1
 
 
 @pytest.mark.parametrize(
@@ -108,6 +128,8 @@ def test_both_album_shapes_serve_the_same_membership_to_the_real_client() -> Non
         ("POST", "/api/search/metadata", {"page": 1, "size": 1001}, 400),
         ("POST", "/api/search/metadata", {"page": 1, "size": 100, "isFavorite": True}, 400),
         ("POST", "/api/search/metadata", {"albumIds": ["unknown"]}, 400),
+        ("POST", "/api/search/metadata", {"originalPath": "/elsewhere"}, 400),
+        ("POST", "/api/search/metadata", {"filter": {"trashedAt": {"eq": None}}}, 400),
     ],
 )
 def test_server_rejects_requests_it_does_not_model(
@@ -116,3 +138,18 @@ def test_server_rejects_requests_it_does_not_model(
     server = SyntheticImmichServer(SMALL, "3.x")
     with httpx.Client(base_url=BASE_URL, transport=server.transport()) as client:
         assert client.request(method, path, json=body).status_code == status
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"filter": {"trashedAt": {"eq": None}}, "page": 1},
+        {"cursor": "at-0", "originalPath": EXTERNAL_ROOT},
+        {"filter": {}},
+        {"filter": {"trashedAt": {"eq": None}, "albumIds": {"any": ["unknown"]}}},
+    ],
+)
+def test_structured_server_rejects_mixed_or_unmodelled_bodies(body: dict[str, Any]) -> None:
+    server = SyntheticImmichServer(SMALL, "3.x", (4, 0, 1))
+    with httpx.Client(base_url=BASE_URL, transport=server.transport()) as client:
+        assert client.post("/api/search/metadata", json=body).status_code == 400

@@ -140,16 +140,25 @@ def test_launchctl_helpers() -> None:
     assert [c[1] for c in calls] == ["unload", "remove", "list"]
 
 
-def test_iter_external_assets_pages_until_short_page() -> None:
-    from unittest.mock import MagicMock
+def test_iter_external_assets_pages_until_no_token() -> None:
+    from unittest.mock import MagicMock, call
 
-    from cloudalbumsync.cli import ASSET_PAGE_SIZE, _iter_external_assets
+    from cloudalbumsync.cli import _iter_external_assets
+    from cloudalbumsync.immich import AssetPage
+    from cloudalbumsync.models import ImmichConfig
 
     client = MagicMock()
-    full = [{"id": str(i)} for i in range(ASSET_PAGE_SIZE)]
-    client.search_external_assets.side_effect = [full, [{"id": "last"}]]
-    assert len(list(_iter_external_assets(client))) == ASSET_PAGE_SIZE + 1
-    assert client.search_external_assets.call_count == 2
+    settings = ImmichConfig(external_root="/ext", page_size=100)
+    full = [{"id": str(i)} for i in range(settings.page_size)]
+    client.search_external_assets.side_effect = [
+        AssetPage(full, "next"),
+        AssetPage([{"id": "last"}], None),
+    ]
+    assert len(list(_iter_external_assets(client, settings))) == settings.page_size + 1
+    assert client.search_external_assets.call_args_list == [
+        call(external_root="/ext", token=None, size=100),
+        call(external_root="/ext", token="next", size=100),
+    ]
 
 
 def test_snapshot_watermark_tracks_snapshot_file(tmp_path: Path) -> None:
