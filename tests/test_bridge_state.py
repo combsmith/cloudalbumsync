@@ -90,6 +90,8 @@ class FakeImmich:
             return httpx.Response(200, json=list(self.albums.values()))
         if path.startswith("/api/albums/"):
             return httpx.Response(200, json={"id": path.rpartition("/")[2]})
+        if path == "/api/server/version":
+            return httpx.Response(200, json={"major": 3, "minor": 0, "patch": 0})
         if path != "/api/search/metadata":
             return httpx.Response(404)
         body = json.loads(request.content)
@@ -100,7 +102,10 @@ class FakeImmich:
             (album_id,) = body["albumIds"]
             self.fetched.append(album_id)
             ids = self.members[album_id]
-        items = [{"id": i, "originalPath": f"/ext/2026/{i}.heic"} for i in ids]
+        # All equally old, so every asset stays inside the overlap of an incremental tick.
+        items = [
+            {"id": i, "originalPath": f"/ext/2026/{i}.heic", "updatedAt": STAMP[0]} for i in ids
+        ]
         return httpx.Response(200, json={"assets": {"items": items, "nextPage": None}})
 
 
@@ -211,7 +216,9 @@ def _written(bridge: Bridge, uid: str, *albums: str) -> None:
 
 
 def _state(last: float = NOW - HOUR, fingerprint: str = "fp") -> BridgeSyncState:
-    return BridgeSyncState(last_full_sync_at=last, fingerprint=fingerprint, albums={})
+    return BridgeSyncState(
+        last_full_sync_at=last, fingerprint=fingerprint, albums={}, asset_watermark=STAMP[0]
+    )
 
 
 @pytest.mark.parametrize(
@@ -226,6 +233,7 @@ def _state(last: float = NOW - HOUR, fingerprint: str = "fp") -> BridgeSyncState
         (_state(), 24, True, "full"),
         (_state(NOW), 0, False, "full"),
         (None, 24, False, "full"),
+        (replace(_state(), asset_watermark=None), 24, False, "full"),
     ],
 )
 def test_decide_sweep(
@@ -245,6 +253,8 @@ def test_fingerprint_covers_the_settings_that_shape_a_sweep(tmp_path: Path) -> N
         replace(cfg, photos=replace(photos, managed_album_prefixes=("Immich/", "X/"))),
         replace(cfg, photos=replace(photos, managed_keyword_prefixes=("x:",))),
         replace(cfg, photos=replace(photos, protected_albums=(TRIPS,))),
+        replace(cfg, photos=replace(photos, conflict_policy="immich_wins")),
+        replace(cfg, photos=replace(photos, nested_album_folders=True)),
     ]
     assert len({base, *map(config_fingerprint, changed)}) == len(changed) + 1
     assert config_fingerprint(replace(cfg, immich=replace(immich, page_size=5))) == base
@@ -280,8 +290,9 @@ def test_state_round_trip_is_owner_only(tmp_path: Path) -> None:
     albums = {"alb1": CachedAlbum(STAMP, ("as1", "as2")), "alb2": CachedAlbum(("t", 0, None), ())}
     state = BridgeSyncState(last_full_sync_at=NOW, fingerprint="fp", albums=albums)
     assert load_bridge_state(ledger) is None
-    save_bridge_state(ledger, state)
-    assert load_bridge_state(ledger) == state
+    for saved in (state, replace(state, asset_watermark=STAMP[0])):
+        save_bridge_state(ledger, saved)
+        assert load_bridge_state(ledger) == saved
     assert stat.S_IMODE((ledger.state_dir / BRIDGE_STATE_FILE).stat().st_mode) == 0o600
 
 
@@ -304,6 +315,9 @@ GOOD_ALBUM = {
         {"last_full_sync_at": float("nan")},
         {"last_full_sync_at": 10**400},
         {"fingerprint": None},
+        {"asset_watermark": 5},
+        {"asset_watermark": "yesterday"},
+        {"asset_watermark": "2026-12-23T00:00:00"},
         {"albums": []},
         {"albums": {"alb1": []}},
         {"albums": {"alb1": GOOD_ALBUM | {"updated_at": None}}},
