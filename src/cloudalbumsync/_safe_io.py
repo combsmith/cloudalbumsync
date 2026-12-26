@@ -302,6 +302,23 @@ class PinnedDir:
             raise
         return self.path / name
 
+    def symlink(self, target: Path, name: str, *, replace: bool = False) -> Path:
+        """Create a symlink; an existing entry is replaced atomically only when `replace` is set."""
+        _check_name(name)
+        dir_fd = self._require_fd()
+        if not replace:
+            os.symlink(target, name, dir_fd=dir_fd)
+            return self.path / name
+        tmp_name = f".{name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        os.symlink(target, tmp_name, dir_fd=dir_fd)
+        try:
+            os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            raise
+        return self.path / name
+
     def append_line(self, name: str, line: str, *, mode: int = 0o600) -> Path:
         """Append one UTF-8 line to an owner-only regular file without following symlinks."""
         _check_name(name)

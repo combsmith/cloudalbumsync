@@ -9,9 +9,14 @@ import httpx
 import pytest
 
 from cloudalbumsync.immich import ExportDbPathIndex, ImmichClient
-from cloudalbumsync.ledger import ADD_INTENTS_FILE, ProvenanceLedger
-from cloudalbumsync.models import LedgerEntry, PhotoSnapshotItem
-from cloudalbumsync.reconciler import reconcile_operations
+from cloudalbumsync.ledger import ADD_INTENTS_FILE, MISSING_STATE_FILE, ProvenanceLedger
+from cloudalbumsync.models import LedgerEntry, PhotoSnapshotItem, WritebackOperation
+from cloudalbumsync.reconciler import (
+    compute_op_hash,
+    entry_write_keys,
+    reconcile_operations,
+    split_operation,
+)
 
 U1 = "11111111-1111-4111-8111-111111111111"
 U2 = "22222222-2222-4222-8222-222222222222"
@@ -435,3 +440,99 @@ def test_state_without_intents_file_loads_and_stays_without_one(tmp_path: Path) 
     ledger.clear_add_intents({(U1, "h_int")})
     ledger.reconcile_snapshot_confirmation({U1: _snap(U1, ())}, watermark=2.0, now_ts=2.0)
     assert not (tmp_path / "state" / ADD_INTENTS_FILE).exists()
+
+
+# --- One write per album, favorite and keyword set (#64) ----------------------------------------
+
+
+def _hash(
+    *albums: str, keywords: tuple[str, ...] = (), favorite: bool | None = None, remove: str = ""
+) -> str:
+    return compute_op_hash(
+        albums_to_add=albums,
+        albums_to_remove=(remove,) if remove else (),
+        keywords_to_add=keywords,
+        favorite=favorite,
+    )
+
+
+def test_split_operation_gives_every_field_its_own_hash() -> None:
+    op = WritebackOperation(
+        uuid=U1,
+        op_hash="combined",
+        albums_to_add=("Immich/A", "Immich/B"),
+        albums_to_remove=("Immich/C",),
+        album_ids_to_remove={"Immich/C": "ID-C"},
+        keywords_to_add=("immich:x", "immich:y"),
+        favorite=False,
+        source_assets=("asset-1",),
+    )
+    writes = split_operation(op)
+    assert [(w.op_hash, w.albums_to_add, w.favorite, w.keywords_to_add) for w in writes] == [
+        (_hash("Immich/A"), ("Immich/A",), None, ()),
+        (_hash("Immich/B"), ("Immich/B",), None, ()),
+        (_hash(favorite=False), (), False, ()),
+        (_hash(keywords=("immich:x", "immich:y")), (), None, ("immich:x", "immich:y")),
+    ]
+    assert len({w.op_hash for w in writes}) == 4
+    for write in writes:
+        assert (write.uuid, write.source_assets) == (U1, ("asset-1",))
+        assert write.albums_to_remove == () and not write.album_ids_to_remove
+
+
+def test_split_operation_keeps_the_hash_of_a_single_field_operation(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(tmp_path.resolve() / "state")
+    for fields in ({"albums": ["Immich/A"]}, {"keywords": ["immich:x"]}, {"favorite": True}):
+        ops = reconcile_operations([{"uuid": U1, **fields}], ledger=ledger, snapshot={})
+        assert split_operation(ops[0]) == ops
+
+
+def test_split_operation_ignores_removals() -> None:
+    removal = WritebackOperation(uuid=U1, op_hash="r", albums_to_remove=("Immich/C",))
+    assert split_operation(removal) == []
+    mixed = WritebackOperation(
+        uuid=U1,
+        op_hash=_hash("Immich/A", remove="Immich/C"),
+        albums_to_add=("Immich/A",),
+        albums_to_remove=("Immich/C",),
+    )
+    assert [w.op_hash for w in split_operation(mixed)] == [_hash("Immich/A")]
+
+
+def test_entry_write_keys_cover_the_row_and_each_of_its_fields() -> None:
+    # The hash of an old row can also cover a removal, so it is never one of its writes' hashes.
+    entry = LedgerEntry(
+        uuid=U1,
+        op_hash="combined",
+        status="pending_sqlite_visibility",
+        timestamp=1.0,
+        albums_added=("Immich/A",),
+        favorite=True,
+    )
+    assert entry_write_keys(entry) == {
+        (U1, "combined"),
+        (U1, _hash("Immich/A")),
+        (U1, _hash(favorite=True)),
+    }
+
+
+def test_missing_state_loads_old_and_new_format(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(tmp_path.resolve() / "state")
+    assert ledger.load_parked_writes() == {}
+    raw = {U1.lower(): "h1", U2: ["h2", "h3"], "bad": 7, "empty": []}
+    ledger.save_json_state(MISSING_STATE_FILE, raw)
+    assert ledger.load_parked_writes() == {U1: {"h1"}, U2: {"h2", "h3"}}
+
+    # One parked write keeps the old format, so an earlier version can still read it.
+    ledger.save_parked_writes({U1: {"h1"}, U2: {"h3", "h2"}, "gone": set()})
+    assert ledger.load_json_state(MISSING_STATE_FILE, {}) == {U1: "h1", U2: ["h2", "h3"]}
+
+    ledger.save_json_state(MISSING_STATE_FILE, ["not a mapping"])
+    assert ledger.load_parked_writes() == {}
+
+
+def test_parked_writes_are_dropped_when_their_asset_reappears(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(tmp_path.resolve() / "state")
+    ledger.save_parked_writes({U1: {"h1", "h2"}, U2: {"h3", "h4"}})
+    ledger.reconcile_snapshot_confirmation({U1: _snap(U1, ())}, watermark=1.0, now_ts=1.0)
+    assert ledger.load_parked_writes() == {U2: {"h3", "h4"}}

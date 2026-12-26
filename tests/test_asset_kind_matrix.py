@@ -51,7 +51,7 @@ from cloudalbumsync.immich import ExportDbPathIndex
 from cloudalbumsync.ledger import MISSING_STATE_FILE, ProvenanceLedger
 from cloudalbumsync.models import AppConfig, LedgerEntry, PhotoSnapshotItem, WritebackOperation
 from cloudalbumsync.photos_jxa import apply_jxa_batches
-from cloudalbumsync.reconciler import reconcile_operations
+from cloudalbumsync.reconciler import reconcile_operations, split_operation
 from cloudalbumsync.spool import record_export_signatures
 from cloudalbumsync.sync_db import SKIP_UUIDS_FILE, SyncStateStore, load_current_signatures
 from cloudalbumsync.transfer import capture_spool_manifest, run_transfer
@@ -399,13 +399,13 @@ def test_deleted_then_restored_photo_keeps_its_write_back(
     app = _FakePhotosApp(present={ORDINARY})
     ops = reconcile_operations(records, ledger=ledger, snapshot=snapshot)
     assert app.apply(ops, cfg, ledger) == (0, 1)
-    parked = ledger.load_json_state(MISSING_STATE_FILE, {})
-    assert parked == {SPECIAL: ops[0].op_hash}
+    parked = ledger.load_parked_writes()
+    assert parked == {SPECIAL: {write.op_hash for write in split_operation(ops[0])}}
 
     # Still deleted: the write-back stays parked and is not sent again.
     ledger.reconcile_snapshot_confirmation(snapshot, watermark=3.0, now_ts=3.0)
     assert app.apply(ops, cfg, ledger) == (0, 0)
-    assert len(app.sent) == 1
+    assert len(app.sent) == 2  # the album and the keyword
 
     # Restored without its album and keyword: this must not look like a removal by the user.
     photo.intrash = False
@@ -419,9 +419,9 @@ def test_deleted_then_restored_photo_keeps_its_write_back(
     assert [(op.albums_to_add, op.keywords_to_add) for op in retried] == [
         ((TRIPS,), ("immich:beach",))
     ]
-    assert [op.op_hash for op in retried] == [parked[SPECIAL]]
+    assert {write.op_hash for write in split_operation(retried[0])} == parked[SPECIAL]
     assert app.apply(retried, cfg, ledger) == (1, 0)
-    assert [op["uuid"] for op in app.sent] == [SPECIAL, SPECIAL]
+    assert [op["uuid"] for op in app.sent] == [SPECIAL] * 4
     assert ledger.load_json_state(MISSING_STATE_FILE, {}) == {}
 
 
@@ -456,12 +456,14 @@ def test_shared_library_and_hidden_photos_are_treated_like_any_other(
     app = _FakePhotosApp(present=set(uids))
     ops = reconcile_operations(records, ledger=ledger, snapshot=snapshot)
     assert app.apply(ops, cfg, ledger) == (3, 0)
-    assert [op["uuid"] for op in app.sent] == uids
+    assert [op["uuid"] for op in app.sent] == [uid for uid in uids for _ in range(3)]
     sent = [op | {"uuid": "", "source_assets": []} for op in app.sent]
-    assert sent == [sent[0]] * 3
-    assert sent[0]["albums_to_add"] == [TRIPS]
-    assert sent[0]["keywords_to_add"] == ["immich:beach"]
-    assert sent[0]["favorite"] is True
+    assert sent == sent[:3] * 3
+    assert [(op["albums_to_add"], op["favorite"], op["keywords_to_add"]) for op in sent[:3]] == [
+        ([TRIPS], None, []),
+        ([], True, []),
+        ([], None, ["immich:beach"]),
+    ]
 
 
 # --- Burst ---

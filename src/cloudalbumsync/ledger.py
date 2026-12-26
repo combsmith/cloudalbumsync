@@ -144,12 +144,22 @@ class ProvenanceLedger:
         if not self.nested_albums_used():
             self.save_json_state(NESTED_ALBUMS_FILE, {"used": True})
 
-    def can_remove_album(self, asset_uuid: str, album_name: str) -> bool:
-        """Allow PhotoKit removal strictly for bridge-written managed non-protected albums."""
+    def can_remove_album(
+        self,
+        asset_uuid: str,
+        album_name: str,
+        *,
+        written: dict[str, dict[str, str]] | None = None,
+    ) -> bool:
+        """Allow PhotoKit removal strictly for bridge-written managed non-protected albums.
+
+        `written` is a `bridge_written_albums()` result, so callers can check many albums without
+        reading the ledger again.
+        """
         if not self.is_managed_album(album_name):
             return False
-        written = self.bridge_written_albums().get(asset_uuid.upper(), {})
-        return album_name in written
+        albums = self.bridge_written_albums() if written is None else written
+        return album_name in albums.get(asset_uuid.upper(), {})
 
     def load_json_state(self, filename: str, default: Any) -> Any:
         path = self.state_dir / filename
@@ -161,6 +171,30 @@ class ProvenanceLedger:
     def save_json_state(self, filename: str, data: Any) -> None:
         with PinnedDir(self.state_dir) as pinned:
             pinned.write_atomic(filename, json.dumps(data, indent=2, sort_keys=True), mode=0o600)
+
+    def load_parked_writes(self) -> dict[str, set[str]]:
+        """Return the hashes of the writes parked per asset because Photos could not find it.
+
+        Accepts one hash per asset (the format of earlier versions) or a list of hashes.
+        """
+        raw = self.load_json_state(MISSING_STATE_FILE, {})
+        parked: dict[str, set[str]] = {}
+        for uid, value in raw.items() if isinstance(raw, dict) else ():
+            hashes = [value] if isinstance(value, str) else value
+            if isinstance(hashes, list) and hashes:
+                parked.setdefault(uid.upper(), set()).update(str(h) for h in hashes)
+        return parked
+
+    def save_parked_writes(self, parked: dict[str, set[str]]) -> None:
+        """Save parked writes; a single one keeps the format that earlier versions can read."""
+        self.save_json_state(
+            MISSING_STATE_FILE,
+            {
+                uid: next(iter(hashes)) if len(hashes) == 1 else sorted(hashes)
+                for uid, hashes in parked.items()
+                if hashes
+            },
+        )
 
     def record_bridge_removals(
         self,
@@ -316,16 +350,12 @@ class ProvenanceLedger:
         bridge_removed = self._load_bridge_removals()
 
         # Retry parked JXA operations when a temporarily absent asset reappears in Photos.
-        missing_state = self.load_json_state(MISSING_STATE_FILE, {})
-        if isinstance(missing_state, dict) and missing_state:
+        parked = self.load_parked_writes()
+        if parked:
             present_upper = {uid.upper() for uid in current_snapshot}
-            kept_missing = {
-                str(uid).upper(): val
-                for uid, val in missing_state.items()
-                if str(uid).upper() not in present_upper
-            }
-            if len(kept_missing) != len(missing_state):
-                self.save_json_state(MISSING_STATE_FILE, kept_missing)
+            kept = {uid: hashes for uid, hashes in parked.items() if uid not in present_upper}
+            if len(kept) != len(parked):
+                self.save_parked_writes(kept)
 
         for uid, prev_item in prev_confirmed.items():
             cur_item = current_snapshot.get(uid)

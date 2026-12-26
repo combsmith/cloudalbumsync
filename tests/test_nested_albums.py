@@ -209,7 +209,12 @@ class FakePhotos:
         return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=stdout, stderr="")
 
     def _apply(self, op: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = {"uuid": op["uuid"], "status": "ok", "album_ids": {}}
+        out: dict[str, Any] = {
+            "uuid": op["uuid"],
+            "op_hash": op["op_hash"],
+            "status": "ok",
+            "album_ids": {},
+        }
         try:
             for name in op["albums_to_add"]:
                 album = self._ensure(name, op.get("album_targets", {}).get(name))
@@ -420,9 +425,10 @@ def test_creates_only_missing_folders(
     assert travel["parent"] == root
     alps = next(r for r in photos.rows if r["name"] == "2026-Alps")
     assert sorted(alps["items"]) == [U1, U2]
-    entry = _ledger(cfg).read_entries()[0]
-    assert entry.albums_added == (ALPS, "Immich/Travel/2027-Rome")
-    assert entry.album_ids[ALPS] == alps["id"]
+    first, second = _ledger(cfg).read_entries()[:2]
+    assert (first.uuid, first.albums_added) == (U1, (ALPS,))
+    assert (second.uuid, second.albums_added) == (U1, ("Immich/Travel/2027-Rome",))
+    assert first.album_ids[ALPS] == alps["id"]
 
 
 def test_name_without_folders_stays_flat(tmp_path: Path, photos: FakePhotos) -> None:
@@ -494,20 +500,24 @@ def test_recorded_ids_are_sent_newest_first_without_blanks(
     _confirm(cfg, U2, ALPS, "NEW", "b")
     _confirm(cfg, U2, "Immich/Other", "", "c")
     _apply(cfg, photos, [_add(U1, ALPS, "Immich/Other")])
-    assert photos.payloads[0][0]["album_targets"] == {
-        ALPS: {
-            "folders": ["Immich", "Travel"],
-            "title": "2026-Alps",
-            "album_ids": ["NEW", "OLD"],
-            "create_nested": True,
+    assert [row["album_targets"] for row in photos.payloads[0]] == [
+        {
+            ALPS: {
+                "folders": ["Immich", "Travel"],
+                "title": "2026-Alps",
+                "album_ids": ["NEW", "OLD"],
+                "create_nested": True,
+            }
         },
-        "Immich/Other": {
-            "folders": ["Immich"],
-            "title": "Other",
-            "album_ids": [],
-            "create_nested": True,
+        {
+            "Immich/Other": {
+                "folders": ["Immich"],
+                "title": "Other",
+                "album_ids": [],
+                "create_nested": True,
+            }
         },
-    }
+    ]
 
 
 def test_later_batches_receive_ids_created_by_earlier_ones(
