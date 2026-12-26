@@ -9,7 +9,7 @@ from typing import Any
 
 from .album_paths import normalize_album_name
 from .ledger import ProvenanceLedger
-from .models import PhotoSnapshotItem, WritebackOperation
+from .models import LedgerEntry, PhotoSnapshotItem, WritebackOperation
 from .sync_db import is_valid_uuid
 
 _VIDEO_EXTS = frozenset({".mov", ".mp4", ".m4v"})
@@ -55,6 +55,62 @@ def compute_op_hash(
         separators=(",", ":"),
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _single_field_writes(op: WritebackOperation) -> list[WritebackOperation]:
+    def write(
+        *,
+        albums: tuple[str, ...] = (),
+        keywords: tuple[str, ...] = (),
+        favorite: bool | None = None,
+    ) -> WritebackOperation:
+        return WritebackOperation(
+            uuid=op.uuid,
+            op_hash=compute_op_hash(
+                albums_to_add=albums,
+                albums_to_remove=(),
+                keywords_to_add=keywords,
+                favorite=favorite,
+            ),
+            albums_to_add=albums,
+            keywords_to_add=keywords,
+            favorite=favorite,
+            source_assets=op.source_assets,
+        )
+
+    writes = [write(albums=(album,)) for album in op.albums_to_add]
+    if op.favorite is not None:
+        writes.append(write(favorite=op.favorite))
+    if op.keywords_to_add:
+        writes.append(write(keywords=op.keywords_to_add))
+    return writes
+
+
+def split_operation(op: WritebackOperation) -> list[WritebackOperation]:
+    """Split `op` into one write per added album, one for the favorite and one for the keywords.
+
+    Album removals are left out: PhotoKit runs them separately. An operation that is already a
+    single write is returned as it is, so it keeps its hash.
+    """
+    writes = _single_field_writes(op)
+    return [op] if len(writes) == 1 and not op.albums_to_remove else writes
+
+
+def entry_write_keys(entry: LedgerEntry) -> set[tuple[str, str]]:
+    """Return the `(uuid, op_hash)` key of `entry` and of every single write it covers.
+
+    Earlier versions recorded several fields under one combined hash. That hash changes as soon as
+    the asset gains another change, so the fields have to be recognized on their own.
+    """
+    covered = WritebackOperation(
+        uuid=entry.uuid,
+        op_hash=entry.op_hash,
+        albums_to_add=entry.albums_added,
+        keywords_to_add=entry.keywords_added,
+        favorite=entry.favorite,
+    )
+    writes = _single_field_writes(covered)
+    return {(entry.uuid, entry.op_hash)} | {(write.uuid, write.op_hash) for write in writes}
 
 
 def reconcile_operations(

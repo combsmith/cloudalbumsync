@@ -20,12 +20,12 @@ from .exceptions import MetadataBridgeError, TCCPermissionError, UnsafePathError
 from .ledger import (
     APPLIED_STATE_FILE,
     LEDGER_FILE,
-    MISSING_STATE_FILE,
     REMOVED_STATE_FILE,
     ProvenanceLedger,
     _latest_entries_by_op,
 )
 from .models import AppConfig, LedgerEntry, PhotoSnapshotItem, WritebackOperation
+from .reconciler import entry_write_keys, split_operation
 from .swift_helper import SwiftHelper, compile_swift_helper
 
 SNAPSHOT_FILE = "photos_snapshot.json"
@@ -171,6 +171,13 @@ function findMediaItem(photos, uuid) {
   return found.length > 0 ? photos.mediaItems.byId(found[0].id()) : null;
 }
 
+// `items` maps uuids to media items (null when missing) for one batch, because an asset has one
+// operation per field and a failed id lookup searches the whole library.
+function cachedItem(photos, uuid, items) {
+  if (!(uuid in items)) { items[uuid] = findMediaItem(photos, uuid); }
+  return items[uuid];
+}
+
 function applyToItem(photos, item, op, out, cache) {
   if (op.keywords_to_add && op.keywords_to_add.length > 0) {
     var existingKw = item.keywords() || [];
@@ -199,11 +206,11 @@ function applyToItem(photos, item, op, out, cache) {
   };
 }
 
-function applyOperation(photos, op, cache) {
+function applyOperation(photos, op, cache, items) {
   var started = Date.now();
   var out = {uuid: op.uuid, op_hash: op.op_hash, status: "ok", album_ids: {}, readback: {}};
   try {
-    var item = findMediaItem(photos, op.uuid);
+    var item = cachedItem(photos, op.uuid, items);
     if (item) {
       applyToItem(photos, item, op, out, cache);
     } else {
@@ -221,7 +228,8 @@ function applyOperation(photos, op, cache) {
 // Takes the Photos object so that tests can pass a stub.
 function applyOperations(photos, ops) {
   var cache = Object.create(null);
-  return ops.map(function (op) { return applyOperation(photos, op, cache); });
+  var items = Object.create(null);
+  return ops.map(function (op) { return applyOperation(photos, op, cache, items); });
 }
 
 function run(argv) {
@@ -415,6 +423,37 @@ def _batch_payload(
     return json.dumps(rows, sort_keys=True)
 
 
+def _sendable_writes(
+    ops: list[WritebackOperation],
+    *,
+    ledger: ProvenanceLedger,
+    parked: dict[str, set[str]],
+) -> list[list[WritebackOperation]]:
+    """Split `ops` into single writes grouped by asset, without the ones that must not be sent.
+
+    A write is held back while it is pending, quarantined, parked or has an unresolved intent,
+    either under its own hash or as part of a combined operation from an earlier version.
+    """
+    held = [
+        entry
+        for entry in _latest_entries_by_op(ledger.read_entries()).values()
+        if entry.status in ("pending_sqlite_visibility", "quarantined_unwritable")
+    ]
+    # The outcome of a kept intent is unknown until a newer snapshot resolves it.
+    held.extend(ledger.load_add_intents().values())
+    blocked = {key for entry in held for key in entry_write_keys(entry)}
+    blocked.update((uid, op_hash) for uid, hashes in parked.items() for op_hash in hashes)
+
+    by_asset: dict[str, list[WritebackOperation]] = {}
+    for op in ops:
+        if (op.uuid, op.op_hash) in blocked:
+            continue
+        writes = [w for w in split_operation(op) if (w.uuid, w.op_hash) not in blocked]
+        if writes:
+            by_asset.setdefault(op.uuid, []).extend(writes)
+    return list(by_asset.values())
+
+
 def apply_jxa_batches(
     ops: list[WritebackOperation],
     *,
@@ -424,37 +463,25 @@ def apply_jxa_batches(
     now_ts: float | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> tuple[int, int]:
-    """Apply JXA add/keyword/favorite ops in checkpointed batches with zero JS interpolation."""
-    add_ops = [
-        op for op in ops if op.albums_to_add or op.keywords_to_add or op.favorite is not None
-    ]
-    if not add_ops:
-        return 0, 0
+    """Apply JXA add/keyword/favorite writes in checkpointed batches with zero JS interpolation.
 
+    Every album, favorite and keyword write is sent and recorded on its own. The returned
+    `(applied, missing)` counts and `photos.batch_size` count assets; an asset is applied when all
+    of its writes sent in this run succeeded.
+    """
     now = time.time() if now_ts is None else now_ts
-    in_flight = {
-        key
-        for key, e in _latest_entries_by_op(ledger.read_entries()).items()
-        if e.status in ("pending_sqlite_visibility", "quarantined_unwritable")
-    }
-    # The outcome of a kept intent is unknown until a newer snapshot resolves it.
-    in_flight.update(ledger.load_add_intents())
-    add_ops = [op for op in add_ops if (op.uuid, op.op_hash) not in in_flight]
-    if not add_ops:
+    missing_state = ledger.load_parked_writes()
+    assets = _sendable_writes(ops, ledger=ledger, parked=missing_state)
+    if not assets:
         return 0, 0
     osascript = resolve_trusted_binary("osascript")
     applied_state: dict[str, str] = ledger.load_json_state(APPLIED_STATE_FILE, {})
-    missing_state: dict[str, str] = ledger.load_json_state(MISSING_STATE_FILE, {})
     applied_count = 0
     missing_count = 0
     batch_size = config.photos.batch_size
 
-    for idx in range(0, len(add_ops), batch_size):
-        batch = [
-            op for op in add_ops[idx : idx + batch_size] if missing_state.get(op.uuid) != op.op_hash
-        ]
-        if not batch:
-            continue
+    for idx in range(0, len(assets), batch_size):
+        batch = [write for writes in assets[idx : idx + batch_size] for write in writes]
         intents = [_add_intent(op, watermark=watermark, now=now) for op in batch]
         stdout = _run_jxa_batch(
             osascript,
@@ -485,20 +512,24 @@ def apply_jxa_batches(
             # Nested albums are only removable by id, so keep the ids a failed row reported.
             ledger.record_add_intents(
                 [
-                    replace(intent, album_ids=partial.album_ids[intent.uuid])
+                    replace(intent, album_ids=partial.album_ids[intent.uuid, intent.op_hash])
                     for intent in intents
-                    if intent.uuid in partial.album_ids
+                    if (intent.uuid, intent.op_hash) in partial.album_ids
                 ]
             )
         applied_count += batch_applied
         missing_count += batch_missing
         ledger.append_entries(new_entries)
         ledger.save_json_state(APPLIED_STATE_FILE, applied_state)
-        ledger.save_json_state(MISSING_STATE_FILE, missing_state)
+        ledger.save_parked_writes(missing_state)
         # Errors and operations without a result row keep their intent.
         ledger.clear_add_intents(
             {(entry.uuid, entry.op_hash) for entry in new_entries}
-            | {(op.uuid, op.op_hash) for op in batch if missing_state.get(op.uuid) == op.op_hash}
+            | {
+                (op.uuid, op.op_hash)
+                for op in batch
+                if op.op_hash in missing_state.get(op.uuid, ())
+            }
         )
         if failures:
             raise MetadataBridgeError(
@@ -569,7 +600,7 @@ def _run_jxa_batch(
 
 
 class _PartialJxaFailure(Exception):
-    """Internal: carries successful results alongside per-asset JXA errors."""
+    """Internal: carries successful results alongside per-write JXA errors."""
 
     def __init__(
         self,
@@ -577,7 +608,7 @@ class _PartialJxaFailure(Exception):
         applied: int,
         missing: int,
         errors: list[str],
-        album_ids: dict[str, dict[str, str]],
+        album_ids: dict[tuple[str, str], dict[str, str]],
     ) -> None:
         super().__init__("; ".join(errors))
         self.entries = entries
@@ -587,12 +618,21 @@ class _PartialJxaFailure(Exception):
         self.album_ids = album_ids
 
 
+def _match_write(row: dict[str, Any], batch: list[WritebackOperation]) -> WritebackOperation | None:
+    """Find the write a result row is about; without a hash only if the asset had one write."""
+    uid = str(row.get("uuid", "")).upper()
+    writes = [op for op in batch if op.uuid == uid]
+    if row.get("op_hash") is None:
+        return writes[0] if len(writes) == 1 else None
+    return next((op for op in writes if op.op_hash == row["op_hash"]), None)
+
+
 def _process_jxa_results(
     batch: list[WritebackOperation],
     stdout: str,
     *,
     applied_state: dict[str, str],
-    missing_state: dict[str, str],
+    missing_state: dict[str, set[str]],
     watermark: float,
     now: float,
 ) -> tuple[list[LedgerEntry], int, int]:
@@ -602,17 +642,15 @@ def _process_jxa_results(
         raise MetadataBridgeError(f"Invalid JSON returned by JXA batch: {exc}") from exc
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise MetadataBridgeError("Unexpected JSON returned by JXA batch: not a list of results")
-    by_uuid = {op.uuid: op for op in batch}
     entries: list[LedgerEntry] = []
-    applied = 0
-    missing = 0
+    missing: dict[str, set[str]] = {}
     errors: list[str] = []
-    failed_album_ids: dict[str, dict[str, str]] = {}
+    failed_album_ids: dict[tuple[str, str], dict[str, str]] = {}
     for row in rows:
-        uid = str(row.get("uuid", "")).upper()
-        op = by_uuid.get(uid)
+        op = _match_write(row, batch)
         if op is None:
             continue
+        uid = op.uuid
         status = str(row.get("status", "error"))
         raw_ids = row.get("album_ids") or {}
         if not isinstance(raw_ids, dict):
@@ -620,13 +658,13 @@ def _process_jxa_results(
             continue
         album_ids = {str(k): str(v) for k, v in raw_ids.items()}
         if status == "missing":
-            missing_state[uid] = op.op_hash
-            missing += 1
+            missing.setdefault(uid, set()).add(op.op_hash)
             continue
         if status != "ok":
             errors.append(f"{uid}: {str(row.get('error', status))[:200]}")
-            failed_album_ids[uid] = album_ids
+            failed_album_ids[uid, op.op_hash] = album_ids
             continue
+        # Photos found the asset, so writes parked by an earlier run may be sent again.
         missing_state.pop(uid, None)
         applied_state[uid] = op.op_hash
         entries.append(
@@ -642,11 +680,15 @@ def _process_jxa_results(
                 watermark=watermark,
             )
         )
-        applied += 1
+    for uid, hashes in missing.items():
+        missing_state.setdefault(uid, set()).update(hashes)
+    succeeded = {(entry.uuid, entry.op_hash) for entry in entries}
+    incomplete = {op.uuid for op in batch if (op.uuid, op.op_hash) not in succeeded}
+    applied = len({op.uuid for op in batch} - incomplete)
     if errors:
         # Persist what succeeded first (caller), then surface the failures.
-        raise _PartialJxaFailure(entries, applied, missing, errors, failed_album_ids)
-    return entries, applied, missing
+        raise _PartialJxaFailure(entries, applied, len(missing), errors, failed_album_ids)
+    return entries, applied, len(missing)
 
 
 HELPER_INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
@@ -716,9 +758,11 @@ def run_photokit_removals(
 ) -> int:
     """Invoke the PhotoKit Swift helper strictly for provenance-verified managed album removals."""
     requests: list[dict[str, Any]] = []
-    for op in ops:
+    removal_ops = [op for op in ops if op.albums_to_remove]
+    written = ledger.bridge_written_albums() if removal_ops else {}
+    for op in removal_ops:
         for album in op.albums_to_remove:
-            if not ledger.can_remove_album(op.uuid, album):
+            if not ledger.can_remove_album(op.uuid, album, written=written):
                 continue
             requests.append(_removal_request(op, album, config=config, ledger=ledger))
     if not requests:

@@ -35,6 +35,7 @@ from cloudalbumsync.photos_jxa import (
     refresh_photos_snapshot,
     run_photokit_removals,
 )
+from cloudalbumsync.reconciler import compute_op_hash, reconcile_operations
 
 U1 = "11111111-1111-4111-8111-111111111111"
 U2 = "22222222-2222-4222-8222-222222222222"
@@ -280,6 +281,10 @@ def test_run_photokit_removals_timeout_retains_intents(tmp_path: Path) -> None:
 TRIPS = "Immich/Trips"
 FOOD = "Immich/Food"
 TWO_ALBUMS = WritebackOperation(uuid=U1, op_hash="h1", albums_to_add=(FOOD, TRIPS))
+FOOD_HASH, TRIPS_HASH = (
+    compute_op_hash(albums_to_add=(a,), albums_to_remove=(), keywords_to_add=(), favorite=None)
+    for a in (FOOD, TRIPS)
+)
 NOTE = WritebackOperation(uuid=U2, op_hash="h2", keywords_to_add=("immich:note",))
 
 
@@ -325,16 +330,25 @@ def test_jxa_intents_are_on_disk_before_osascript_and_cleared_after(tmp_path: Pa
         path = cfg.state_dir / ADD_INTENTS_FILE
         assert path.stat().st_mode & 0o777 == 0o600
         seen.extend(json.loads(path.read_text(encoding="utf-8")))
-        rows = [{"uuid": U1, "status": "ok"}, {"uuid": U2, "status": "missing"}]
+        rows = [
+            {"uuid": U1, "op_hash": FOOD_HASH, "status": "ok"},
+            {"uuid": U1, "op_hash": TRIPS_HASH, "status": "ok"},
+            {"uuid": U2, "op_hash": "h2", "status": "missing"},
+        ]
         return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
 
     assert _apply(cfg, [TWO_ALBUMS, NOTE], MagicMock(side_effect=_runner), 7.0) == (1, 1)
-    assert [(i["uuid"], i["op_hash"], i["watermark"]) for i in seen] == [
-        (U1, "h1", 7.0),
+    assert {(i["uuid"], i["op_hash"], i["watermark"]) for i in seen} == {
+        (U1, FOOD_HASH, 7.0),
+        (U1, TRIPS_HASH, 7.0),
         (U2, "h2", 7.0),
-    ]
-    assert seen[0]["albums_added"] == [FOOD, TRIPS]
-    assert seen[1]["keywords_added"] == ["immich:note"]
+    }
+    fields = {i["op_hash"]: (i["albums_added"], i["keywords_added"]) for i in seen}
+    assert fields == {
+        FOOD_HASH: ([FOOD], []),
+        TRIPS_HASH: ([TRIPS], []),
+        "h2": ([], ["immich:note"]),
+    }
     assert _intent_keys(cfg) == set()
 
 
@@ -362,7 +376,7 @@ def test_jxa_intents_kept_when_outcome_is_unknown(
     cfg = _cfg(tmp_path.resolve())
     with pytest.raises(error, match=match):
         _apply(cfg, [TWO_ALBUMS], runner)
-    assert _intent_keys(cfg) == {(U1, "h1")}
+    assert _intent_keys(cfg) == {(U1, FOOD_HASH), (U1, TRIPS_HASH)}
     ledger = ProvenanceLedger(cfg.state_dir)
     assert ledger.read_entries() == []
     # An intent alone is not provenance.
@@ -410,20 +424,23 @@ def test_jxa_operation_without_a_result_row_keeps_its_intent(tmp_path: Path) -> 
     cfg = _cfg(tmp_path.resolve())
     # A stale `applied_state` value for the same operation is not a result of this batch.
     ProvenanceLedger(cfg.state_dir).save_json_state("applied_state.json", {U2: "h2"})
-    out = json.dumps([{"uuid": U1, "status": "ok"}])
+    out = json.dumps([{"uuid": U1, "op_hash": h, "status": "ok"} for h in (FOOD_HASH, TRIPS_HASH)])
     assert _apply(cfg, [TWO_ALBUMS, NOTE], _proc(out)) == (1, 0)
     assert _intent_keys(cfg) == {(U2, "h2")}
 
 
 def test_jxa_partial_album_add_is_removable_after_next_snapshot(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path.resolve())
+    # Photos added the album, but the readback after it failed.
+    failed = {"uuid": U1, "status": "error", "error": "album B failed"}
     rows = [
-        {"uuid": U1, "status": "error", "error": "album B failed", "album_ids": {TRIPS: "ID-1"}},
-        {"uuid": U2, "status": "ok"},
+        {**failed, "op_hash": FOOD_HASH, "album_ids": {}},
+        {**failed, "op_hash": TRIPS_HASH, "album_ids": {TRIPS: "ID-1"}},
+        {"uuid": U2, "op_hash": "h2", "status": "ok"},
     ]
     with pytest.raises(MetadataBridgeError, match="album B failed"):
         _apply(cfg, [TWO_ALBUMS, NOTE], _proc(json.dumps(rows)))
-    assert _intent_keys(cfg) == {(U1, "h1")}
+    assert _intent_keys(cfg) == {(U1, FOOD_HASH), (U1, TRIPS_HASH)}
 
     ledger = ProvenanceLedger(cfg.state_dir)
     ledger.reconcile_snapshot_confirmation(_seen(U1, TRIPS), watermark=2.0, now_ts=20.0)
@@ -446,7 +463,7 @@ def test_jxa_kept_intent_blocks_resend_until_newer_snapshot(tmp_path: Path) -> N
     blocked.assert_not_called()
 
     ledger.reconcile_snapshot_confirmation(_seen(U1), watermark=2.0, now_ts=12.0)
-    out = json.dumps([{"uuid": U1, "status": "ok"}])
+    out = json.dumps([{"uuid": U1, "op_hash": h, "status": "ok"} for h in (FOOD_HASH, TRIPS_HASH)])
     assert _apply(cfg, [TWO_ALBUMS], _proc(out), 2.0) == (1, 0)
     assert _intent_keys(cfg) == set()
 
@@ -915,3 +932,303 @@ def test_apply_jxa_batches_accepts_rows_with_and_without_elapsed_ms(tmp_path: Pa
         )
     assert result == (2, 0)
     assert [entry.uuid for entry in ledger.read_entries()] == [U1, U2]
+
+
+def test_jxa_finds_each_asset_once_for_all_its_writes(js_engine: str) -> None:
+    ops = [
+        _op(U1, "Immich/A"),
+        _op(U1, favorite=True),
+        _op(U1, keywords_to_add=["new"]),
+        _op(U2, "Immich/A"),
+        _op(U2, favorite=True),
+    ]
+    result = _run_stubbed(
+        js_engine, items=[_item(U1, "/L0/other")], albums=[], ops=ops, exists_error=0
+    )
+    assert [row["status"] for row in result["rows"]] == ["ok"] * 3 + ["missing"] * 2
+    # A search scans the whole library, so it must not be repeated for every write.
+    assert result["calls"]["item_whose"] == [U1, U2]
+    item = result["state"]["items"][0]
+    assert (item["favorite"], item["keywords"]) == (True, ["old", "new"])
+
+
+# --- One write per album, favorite and keyword set (#64) ----------------------------------------
+
+FIXTURES = Path(__file__).parent / "fixtures"
+FAIL = "error"
+
+
+class _Photos:
+    """Answers each write by its field: `fields` maps an album, "fav" or "kw" to a status."""
+
+    def __init__(self, **fields: str) -> None:
+        self.fields = fields
+        self.batches: list[list[tuple[str, str]]] = []
+
+    def __call__(self, cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        ops = json.loads(Path(cmd[-1]).read_text(encoding="utf-8"))
+        names = [self._field(op) for op in ops]
+        self.batches.append([(op["uuid"], name) for op, name in zip(ops, names, strict=True)])
+        rows = [
+            {
+                "uuid": op["uuid"],
+                "op_hash": op["op_hash"],
+                "status": self.fields.get(name.rsplit("/", 1)[-1], "ok"),
+                "album_ids": {name: f"ID-{name}"} if op["albums_to_add"] else {},
+            }
+            for op, name in zip(ops, names, strict=True)
+        ]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(rows), "")
+
+    @staticmethod
+    def _field(op: dict[str, Any]) -> str:
+        fields = [*op["albums_to_add"]]
+        fields += ["fav"] if op["favorite"] is not None else []
+        fields += ["kw"] if op["keywords_to_add"] else []
+        assert len(fields) == 1, "every payload row must hold one field"
+        return str(fields[0])
+
+    @property
+    def sent(self) -> list[tuple[str, str]]:
+        return [write for batch in self.batches for write in batch]
+
+
+def _record(uid: str, *albums: str, **fields: Any) -> dict[str, Any]:
+    return {"uuid": uid, "albums": list(albums), **fields}
+
+
+def _full(uid: str, *albums: str) -> dict[str, Any]:
+    return _record(uid, *(albums or (FOOD, TRIPS)), favorite=True, keywords=["immich:note"])
+
+
+def _plan(
+    cfg: AppConfig,
+    *records: dict[str, Any],
+    snapshot: dict[str, PhotoSnapshotItem] | None = None,
+    quarantined: set[str] | None = None,
+) -> list[WritebackOperation]:
+    return reconcile_operations(
+        list(records),
+        ledger=ProvenanceLedger(cfg.state_dir),
+        snapshot=snapshot or {},
+        quarantined_ops=quarantined,
+    )
+
+
+def _send(
+    cfg: AppConfig, ops: list[WritebackOperation], photos: _Photos, watermark: float = 1.0
+) -> tuple[int, int]:
+    return _apply(cfg, ops, MagicMock(side_effect=photos), watermark)
+
+
+def test_each_write_of_an_asset_gets_its_own_ledger_row(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    photos = _Photos()
+    assert _send(cfg, _plan(cfg, _full(U1)), photos) == (1, 0)
+    assert photos.sent == [(U1, FOOD), (U1, TRIPS), (U1, "fav"), (U1, "kw")]
+    entries = ProvenanceLedger(cfg.state_dir).read_entries()
+    assert [(e.albums_added, e.album_ids, e.favorite, e.keywords_added) for e in entries] == [
+        ((FOOD,), {FOOD: f"ID-{FOOD}"}, None, ()),
+        ((TRIPS,), {TRIPS: f"ID-{TRIPS}"}, None, ()),
+        ((), {}, True, ()),
+        ((), {}, None, ("immich:note",)),
+    ]
+    assert len({e.op_hash for e in entries}) == 4
+    assert _intent_keys(cfg) == set()
+
+
+def test_failed_write_is_the_only_one_sent_again(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    ops = _plan(cfg, _full(U1))
+    with pytest.raises(MetadataBridgeError, match=r"JXA failed for 1 operation"):
+        _send(cfg, ops, _Photos(Trips=FAIL))
+    ledger = ProvenanceLedger(cfg.state_dir)
+    assert len(ledger.read_entries()) == 3
+    assert _intent_keys(cfg) == {(U1, TRIPS_HASH)}
+    assert not ledger.can_remove_album(U1, TRIPS)
+
+    # The next snapshot shows the other writes; the failed one was never applied.
+    seen = {
+        U1: PhotoSnapshotItem(
+            U1, "a.heic", "2026-12-23", albums=(FOOD,), keywords=("immich:note",), favorite=True
+        )
+    }
+    assert ledger.reconcile_snapshot_confirmation(seen, watermark=2.0, now_ts=2.0) == (0, set())
+    assert ledger.load_tombstones() == set()
+    # Even the unchanged, combined operation sends only the write that failed.
+    photos = _Photos()
+    assert _send(cfg, _plan(cfg, _full(U1), snapshot=seen), photos, 2.0) == (1, 0)
+    assert photos.sent == [(U1, TRIPS)]
+
+
+def test_pending_writes_are_not_sent_again_after_an_unrelated_change(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    _send(cfg, _plan(cfg, _full(U1, TRIPS)), _Photos())
+    photos = _Photos()
+    assert _send(cfg, _plan(cfg, _full(U1, TRIPS, FOOD)), photos) == (1, 0)
+    assert photos.sent == [(U1, FOOD)]
+
+
+def test_quarantined_write_is_not_sent_again_after_an_unrelated_change(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    _send(cfg, _plan(cfg, _record(U1, TRIPS)), _Photos())
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ledger.reconcile_snapshot_confirmation(_seen(U1), watermark=2.0, now_ts=2.0)
+    _, quarantined = ledger.reconcile_snapshot_confirmation(_seen(U1), watermark=3.0, now_ts=3.0)
+    assert quarantined == {f"{U1}:{TRIPS_HASH}"}
+    photos = _Photos()
+    ops = _plan(cfg, _full(U1), quarantined=quarantined)
+    assert _send(cfg, ops, photos, 3.0) == (1, 0)
+    assert photos.sent == [(U1, FOOD), (U1, "fav"), (U1, "kw")]
+
+
+def test_one_unwritable_field_does_not_quarantine_the_others(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    _send(cfg, _plan(cfg, _record(U1, FOOD, TRIPS)), _Photos())
+    ledger = ProvenanceLedger(cfg.state_dir)
+    for watermark in (2.0, 3.0):
+        added, quarantined = ledger.reconcile_snapshot_confirmation(
+            _seen(U1, FOOD), watermark=watermark, now_ts=watermark
+        )
+        assert added == 0
+    assert quarantined == {f"{U1}:{TRIPS_HASH}"}
+    assert ledger.can_remove_album(U1, FOOD)
+    assert not ledger.can_remove_album(U1, TRIPS)
+
+
+def test_counts_are_per_asset_and_need_every_sent_write(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    ops = _plan(cfg, _full(U1), _record(U2, TRIPS))
+    # Photos returned no usable answer for one write of the first asset.
+    photos = _Photos()
+
+    def _drop_last(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        rows = json.loads(photos(cmd, **kw).stdout)
+        dropped = [r for r in rows if r["op_hash"] != FOOD_HASH]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(dropped), "")
+
+    assert _apply(cfg, ops, MagicMock(side_effect=_drop_last)) == (1, 0)
+    assert _intent_keys(cfg) == {(U1, FOOD_HASH)}
+    assert len(ProvenanceLedger(cfg.state_dir).read_entries()) == 4
+
+
+def test_missing_asset_parks_every_write_and_counts_once(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    ops = _plan(cfg, _full(U1))
+    gone = _Photos(Food="missing", Trips="missing", fav="missing", kw="missing")
+    assert _send(cfg, ops, gone) == (0, 1)
+    parked = ProvenanceLedger(cfg.state_dir).load_parked_writes()
+    assert len(parked[U1]) == 4
+    assert _intent_keys(cfg) == set()
+    again = _Photos()
+    assert _send(cfg, ops, again) == (0, 0)
+    assert again.batches == []
+
+
+def test_missing_and_applied_write_of_one_asset_are_both_kept(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    ProvenanceLedger(cfg.state_dir).save_parked_writes({U1: {"parked-earlier"}})
+    ops = _plan(cfg, _record(U1, FOOD, TRIPS))
+    assert _send(cfg, ops, _Photos(Food="missing")) == (0, 1)
+    ledger = ProvenanceLedger(cfg.state_dir)
+    assert [e.op_hash for e in ledger.read_entries()] == [TRIPS_HASH]
+    # The applied write proves the asset is back, so the older parked write is dropped.
+    assert ledger.load_parked_writes() == {U1: {FOOD_HASH}}
+
+
+def test_batch_size_counts_assets_and_keeps_their_writes_together(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())  # batch_size=2
+    uids = [f"{n}" * 8 + U1[8:] for n in (1, 2, 3)]
+    photos = _Photos()
+    assert _send(cfg, _plan(cfg, *(_full(uid) for uid in uids)), photos) == (3, 0)
+    assert [{uid for uid, _ in batch} for batch in photos.batches] == [set(uids[:2]), {uids[2]}]
+    assert [len(batch) for batch in photos.batches] == [8, 4]
+
+
+def test_result_rows_with_an_unclear_hash_are_ignored(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    rows = [
+        {"uuid": U1, "status": "ok"},  # two writes were sent, so this could be either
+        {"uuid": U2, "op_hash": "other", "status": "ok"},
+    ]
+    assert _apply(cfg, [TWO_ALBUMS, NOTE], _proc(json.dumps(rows))) == (0, 0)
+    assert ProvenanceLedger(cfg.state_dir).read_entries() == []
+    assert _intent_keys(cfg) == {(U1, FOOD_HASH), (U1, TRIPS_HASH), (U2, "h2")}
+
+
+def test_removal_run_reads_the_ledger_once(tmp_path: Path) -> None:
+    cfg, ledger, op = _removal_setup(tmp_path.resolve())
+    done = _proc('{"removed_count": 2, "skipped_count": 0}')
+    with patch.object(ledger, "read_entries", wraps=ledger.read_entries) as read:
+        removed = run_photokit_removals(
+            [op], config=cfg, ledger=ledger, runner=done, helper_path=tmp_path / "helper"
+        )
+    assert removed == 2
+    assert read.call_count == 1
+
+
+# `ledger_v0_1_0_*` were written by the v0.1.0 tag: the same two albums, favorite and keyword under
+# one hash, for one asset that is quarantined, one that is pending and one that is parked.
+OLD_QUARANTINED, OLD_PENDING, OLD_PARKED = (f"{n}" * 8 + U1[8:] for n in (1, 2, 3))
+
+
+def _upgraded(root: Path) -> AppConfig:
+    cfg = _cfg(root)
+    cfg.state_dir.mkdir(parents=True)
+    for name in ("bridge_writes.jsonl", MISSING_STATE_FILE):
+        shutil.copyfile(FIXTURES / f"ledger_v0_1_0_{name}", cfg.state_dir / name)
+    return cfg
+
+
+@pytest.mark.parametrize("uid", [OLD_QUARANTINED, OLD_PENDING, OLD_PARKED])
+def test_upgrade_does_not_resend_a_combined_operation(tmp_path: Path, uid: str) -> None:
+    cfg = _upgraded(tmp_path.resolve())
+    photos = _Photos()
+    assert _send(cfg, _plan(cfg, _full(uid)), photos, 3.0) == (0, 0)
+    assert photos.batches == []
+
+
+@pytest.mark.parametrize("uid", [OLD_QUARANTINED, OLD_PENDING])
+def test_upgrade_sends_only_the_new_album_of_a_combined_operation(tmp_path: Path, uid: str) -> None:
+    cfg = _upgraded(tmp_path.resolve())
+    photos = _Photos()
+    # The extra album changes the combined hash, so the old row's fields must be compared too.
+    assert _send(cfg, _plan(cfg, _full(uid, FOOD, TRIPS, "Immich/New")), photos, 3.0) == (1, 0)
+    assert photos.sent == [(uid, "Immich/New")]
+
+
+def test_upgrade_keeps_combined_rows_as_provenance(tmp_path: Path) -> None:
+    cfg = _upgraded(tmp_path.resolve())
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ids = {FOOD: "ID-Food", TRIPS: "ID-Trips"}
+    assert ledger.bridge_written_albums() == {OLD_PENDING: ids}
+    _send(cfg, _plan(cfg, _full(OLD_PENDING, FOOD, TRIPS, "Immich/New")), _Photos(), 3.0)
+    written = ledger.bridge_written_albums()[OLD_PENDING]
+    assert written == {**ids, "Immich/New": "ID-Immich/New"}
+
+    seen = {
+        OLD_PENDING: PhotoSnapshotItem(
+            OLD_PENDING,
+            "a.heic",
+            "",
+            albums=tuple(written),
+            keywords=("immich:note",),
+            favorite=True,
+        )
+    }
+    added, _ = ledger.reconcile_snapshot_confirmation(seen, watermark=4.0, now_ts=4.0)
+    assert added == 0
+    assert {
+        e.status for e in ledger.read_entries() if e.uuid == OLD_PENDING and e.watermark == 4
+    } == {"confirmed_in_sqlite"}
+    assert all(ledger.can_remove_album(OLD_PENDING, album) for album in written)
+
+
+def test_upgrade_blocks_writes_of_a_combined_intent(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    ProvenanceLedger(cfg.state_dir).record_add_intents(
+        [LedgerEntry(U1, "old-combined", "intent", 1.0, albums_added=(FOOD, TRIPS), watermark=1.0)]
+    )
+    photos = _Photos()
+    assert _send(cfg, _plan(cfg, _full(U1)), photos) == (1, 0)
+    assert photos.sent == [(U1, "fav"), (U1, "kw")]

@@ -50,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On battery or in Low Power Mode, `cas sync` now skips the export and runs only the transfer and bridge, and `cas export` does nothing. This is the new default for existing configs too; set `power.on_battery: full` and `power.respect_low_power_mode: false` to restore the earlier behavior (#52).
 - On a phone hotspot or in Low Data Mode, `cas sync` now skips the export and `cas export` does nothing. This is the new default for existing configs too; set `network.on_expensive: full` to restore the earlier behavior (#54).
 - The Swift helpers are now compiled in a temporary folder and moved into `state_dir/bin` when complete, so an interrupted or parallel compile no longer leaves a broken helper there (#54).
+- Metadata write-back now sends and tracks each album, the favorite and the keyword set of a photo as separate writes. When one fails, the others are still recorded and only the failed one is tried again, and a pending or quarantined write is not repeated when the photo gains another change. Ledger rows and `missing_state.json` files from earlier versions stay valid, and `ops_planned`, `ops_applied` and `ops_missing` still count photos (#64).
 
 ### Fixed
 
