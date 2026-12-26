@@ -24,7 +24,15 @@ from .ledger import (
     ProvenanceLedger,
     _latest_entries_by_op,
 )
-from .models import AppConfig, LedgerEntry, PhotoSnapshotItem, WritebackOperation
+from .models import (
+    AppConfig,
+    LedgerEntry,
+    MirrorAlbum,
+    MirrorPhoto,
+    MirrorSnapshot,
+    PhotoSnapshotItem,
+    WritebackOperation,
+)
 from .reconciler import entry_write_keys, split_operation
 from .swift_helper import SwiftHelper, compile_swift_helper
 
@@ -244,13 +252,15 @@ function run(argv) {
 # Segments that are empty or contain `/` would not split back unambiguously, so they are skipped.
 # `album_paths` lists every album as `[*folders, title]` instead, so no name is ambiguous there; it
 # is null when `osxphotos` gives no album details.
+# `user_albums` is for the album mirror (`load_mirror_snapshot`): one entry per Photos album id, so
+# a bridge-made album is not listed twice and albums with the same folders and title stay apart. It
+# is null in the same case as `album_paths`.
 # `db.photos()` leaves out unselected burst frames, but `osxphotos export` adds them back through
 # `burst_photos`, so they need rows here too or they never reach the skip list. Trashed frames are
 # kept because the export does not filter them either.
 SNAPSHOT_PY_SNIPPET = r"""
 import json, sys, osxphotos
-def album_paths(p):
-    infos = getattr(p, "album_info", None)
+def album_paths(infos):
     if infos is None:
         return None
     return sorted({(*map(str, i.folder_names or []), str(i.title or "")) for i in infos})
@@ -260,19 +270,38 @@ def joined_paths(paths):
         for parts in paths or []
         if len(parts) > 1 and all(parts) and not any("/" in x for x in parts)
     }
+def user_albums(infos):
+    if infos is None:
+        return None
+    albums = {
+        str(i.uuid): {
+            "id": str(i.uuid),
+            "folders": [str(name) for name in i.folder_names or []],
+            "title": str(i.title or ""),
+            "shared": i.uuid in shared_ids,
+        }
+        for i in infos
+    }
+    return [albums[album_id] for album_id in sorted(albums)]
+def title_key(title):  # osxphotos lists an album without a title as None
+    return (title or "", title is None)
 db = osxphotos.PhotosDB(dbfile=sys.argv[1])
+shared_ids = {i.uuid for i in db.album_info_shared}
 items = {}
 def add_item(p):
-    paths = album_paths(p)
+    infos = getattr(p, "album_info", None)
+    paths = album_paths(infos)
     items[p.uuid.upper()] = {
         "uuid": p.uuid.upper(),
         "original_filename": p.original_filename or "",
         "date": p.date.isoformat() if p.date else "",
-        "albums": sorted(set(p.albums or []) | joined_paths(paths)),
+        "albums": sorted(set(p.albums or []) | joined_paths(paths), key=title_key),
         "album_paths": paths,
         "keywords": sorted(set(p.keywords or [])),
         "favorite": bool(p.favorite),
         "mod_ts": p.date_modified.timestamp() if p.date_modified else 0.0,
+        "user_albums": user_albums(infos),
+        "hidden": bool(p.hidden),
     }
 for photo in db.photos():
     add_item(photo)
@@ -402,6 +431,43 @@ def _parse_snapshot(text: str) -> dict[str, PhotoSnapshotItem]:
             album_paths=_parse_album_paths(row.get("album_paths")),
         )
     return items
+
+
+def load_mirror_snapshot(state_dir: Path) -> MirrorSnapshot | None:
+    """Load the saved snapshot for the album mirror, or None if it has no album data.
+
+    None means that an earlier version wrote the snapshot, so its albums are unknown. A library
+    without albums gives a `MirrorSnapshot` with empty `albums` instead. A missing file raises
+    `FileNotFoundError`.
+    """
+    with PinnedDir(state_dir) as pinned:
+        rows = dict(json.loads(pinned.read_text(SNAPSHOT_FILE)))
+    if any("user_albums" not in row for row in rows.values()):
+        return None
+    albums: dict[str, MirrorAlbum] = {}
+    photos: list[MirrorPhoto] = []
+    for uid, row in sorted(rows.items()):
+        photo_albums = _parse_user_albums(row["user_albums"])
+        albums.update((album.album_id, album) for album in photo_albums or ())
+        album_ids = None if photo_albums is None else tuple(a.album_id for a in photo_albums)
+        photos.append(MirrorPhoto(uid.upper(), album_ids, hidden=bool(row["hidden"])))
+    return MirrorSnapshot(
+        albums=tuple(albums[album_id] for album_id in sorted(albums)), photos=tuple(photos)
+    )
+
+
+def _parse_user_albums(value: list[dict[str, Any]] | None) -> tuple[MirrorAlbum, ...] | None:
+    if value is None:
+        return None
+    return tuple(
+        MirrorAlbum(
+            album_id=str(entry["id"]),
+            folders=tuple(str(name) for name in entry["folders"]),
+            title=str(entry["title"]),
+            shared=bool(entry["shared"]),
+        )
+        for entry in value
+    )
 
 
 def _leaf_title(name: str) -> str:
