@@ -32,6 +32,7 @@ from .models import (
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .remote_probe import Runner
 from .remote_sample import redact_drift
+from .run_gate import ExportHold, load_export_hold
 from .sandbox import sandbox_health_report
 from .sanitizers import redact_literal_tokens, redact_sensitive_text, swiftbar_safe_text
 from .spool import dir_size_bytes
@@ -92,6 +93,23 @@ def evaluate_health(
         )
         else "ok"
     )
+
+    spool_summary = (
+        f"Spool {spool_gb:.1f}/{config.spool.max_gb:.1f} GiB, free {free_gb:.1f} GiB, "
+        f"{summary['problem_count']} problem ({summary['quarantined_count']} quarantined)"
+    )
+    spool_details: dict[str, Any] = {
+        "spool_gb": round(spool_gb, 2),
+        "free_gb": round(free_gb, 2),
+        **summary,
+    }
+    hold = load_export_hold(config.state_dir)
+    if hold is not None:
+        if hold.is_overdue(now):
+            spool_status = "warn"
+        # The notice comes first: SwiftBar and MCP cut long summaries.
+        spool_summary = f"{_fmt_hold(hold)}; {spool_summary}"
+        spool_details["export_hold"] = _hold_details(hold)
 
     backup_stamp = config.state_dir / LAST_BACKUP_STAMP
     backup_age_days: float | None = None
@@ -169,9 +187,8 @@ def evaluate_health(
         HealthLayerStatus(
             layer="spool",
             status=spool_status,
-            summary=f"Spool {spool_gb:.1f}/{config.spool.max_gb:.1f} GiB, free {free_gb:.1f} GiB, "
-            f"{summary['problem_count']} problem ({summary['quarantined_count']} quarantined)",
-            details={"spool_gb": round(spool_gb, 2), "free_gb": round(free_gb, 2), **summary},
+            summary=spool_summary,
+            details=spool_details,
         ),
         HealthLayerStatus(
             layer="transfer",
@@ -212,6 +229,26 @@ def _fmt_pause(pause: PauseState) -> str:
     fields = pause.to_dict()
     text = f"paused_until={fields['paused_until']}"
     return text if pause.paused_until is not None else f"{text} since {fields['paused_at']}"
+
+
+# Fixed wording per hold status; the text in the file is never shown.
+_HOLD_REASONS = {"paused_power": "on battery or in Low Power Mode"}
+
+
+def _fmt_hold(hold: ExportHold) -> str:
+    """Summary prefix worded as a past event: the hold may be over when it is read."""
+    text = f"exports held since {hold.first_held_at:%Y-%m-%d}"
+    reason = _HOLD_REASONS.get(hold.status)
+    return f"{text} ({reason})" if reason else text
+
+
+def _hold_details(hold: ExportHold) -> dict[str, str]:
+    fields = hold.to_dict()
+    return {
+        "reason": _HOLD_REASONS.get(hold.status, "unknown"),
+        "first_held_at": fields["first_held_at"],
+        "last_held_at": fields["last_held_at"],
+    }
 
 
 def _fmt_probe(probe: RemoteProbeResult) -> str:

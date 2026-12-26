@@ -28,7 +28,7 @@ from .config import (
     render_profile_config,
 )
 from .credentials import resolve_immich_api_key
-from .exceptions import CloudAlbumSyncError, ConfigError, ImmichApiError
+from .exceptions import CloudAlbumSyncError, ConfigError, ImmichApiError, UnsafePathError
 from .health import evaluate_health, render_dashboard_html, render_swiftbar, run_doctor
 from .immich import (
     OFFLINE_PAGE_SIZE,
@@ -65,7 +65,15 @@ from .photos_jxa import (
 from .profiles import profile_config_path, profile_from_config_path
 from .reconciler import reconcile_operations
 from .remote_probe import probe_remote
-from .run_gate import HELD_STATUSES, RunGate, evaluate_run_gate
+from .run_gate import (
+    AUTOMATIC_HOLD_STATUSES,
+    EXPORT_HOLD_FILE,
+    HELD_STATUSES,
+    RunGate,
+    clear_export_hold,
+    evaluate_run_gate,
+    save_export_hold,
+)
 from .sanitizers import redact_sensitive_text, terminal_safe_text
 from .schema_fingerprint import render_schema_fingerprint
 from .setup_wizard import run_setup
@@ -75,6 +83,8 @@ from .tcc_identity import BaselineStatus, check_identity, load_baseline, record_
 from .transfer import run_transfer
 
 _PAUSABLE_COMMANDS = ("sync", "export", "flush")
+# Export results that end a recorded hold: the export made all the progress one run allows.
+_HOLD_CLEARING_STATUSES = frozenset({"ok", "capped_runtime"})
 _PROBE_HELP = (
     "Also run a read-only SSH probe of the NAS "
     "(reachability, marker, free space, sample of archived files)."
@@ -607,12 +617,24 @@ def _gate_applies(args: argparse.Namespace) -> bool:
     return args.command in _PAUSABLE_COMMANDS and not (args.dry_run or args.ignore_pause)
 
 
-def _print_held_run(command: str, gate: RunGate) -> None:
-    """Report a held run in the same JSON shape as the first phase it would have run."""
+def _update_export_hold(cfg: AppConfig, status: str) -> None:
+    """Save or clear the hold record after an export result; a failure only prints a warning."""
+    try:
+        if status in AUTOMATIC_HOLD_STATUSES:
+            save_export_hold(cfg.state_dir, now_ts=time.time(), status=status)
+        elif status in _HOLD_CLEARING_STATUSES:
+            clear_export_hold(cfg.state_dir)
+    except (OSError, UnsafePathError) as exc:
+        print(f"WARNING: cannot update {EXPORT_HOLD_FILE}: {exc}", file=sys.stderr)
+
+
+def _report_held_run(cfg: AppConfig, command: str, gate: RunGate) -> None:
+    """Record a held export, then report the run in the JSON shape of its first phase."""
     if command == "flush":
         transfer = TransferRunResult(status=gate.status, detail=gate.detail)
         payload = {"transfer": transfer.to_dict()}
     else:
+        _update_export_hold(cfg, gate.status)
         payload = {"spool": SpoolRunResult(status=gate.status, detail=gate.detail).to_dict()}
     print(json.dumps(payload, indent=2, sort_keys=True))
 
@@ -656,12 +678,12 @@ def main(argv: list[str] | None = None) -> int:
         check_gate = _GateCheck(cfg) if _gate_applies(args) else None
         held = check_gate() if check_gate is not None else RunGate(mode="full")
         if held.mode == "pause" or (held.mode == "flush_only" and args.command == "export"):
-            _print_held_run(args.command, held)
+            _report_held_run(cfg, args.command, held)
             return 0
         store = SyncStateStore(cfg.state_dir)
         with RunLock(cfg.state_dir, command=args.command) as lock:
             if args.command == "sync" and held.mode == "flush_only":
-                _print_held_run(args.command, held)  # then continue exactly like `cas flush`
+                _report_held_run(cfg, args.command, held)  # then continue exactly like `cas flush`
             if args.command in ("sync", "export") and held.mode == "full":
                 check_osxphotos_cli()
                 meta = verify_photos_library_schema(cfg.photos.library_path)
@@ -674,6 +696,8 @@ def main(argv: list[str] | None = None) -> int:
                     gate=check_gate,
                 )
                 print(json.dumps({"spool": spool_res.to_dict()}, indent=2, sort_keys=True))
+                if not args.dry_run:
+                    _update_export_hold(cfg, spool_res.status)
                 lock.heartbeat()
                 export_held = spool_res.status in HELD_STATUSES
                 if export_held and (check_gate is None or check_gate.last.mode != "flush_only"):

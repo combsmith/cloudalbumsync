@@ -191,6 +191,8 @@ With `respect_low_power_mode: true`, Low Power Mode applies at least `flush_only
 
 A held phase prints the status `paused_power`, and the command exits 0 with no notification. If you unplug the Mac or turn on Low Power Mode during an export, the export stops within about 30 seconds and finished assets are kept; `cas sync` then continues with the transfer under `flush_only` or stops under `pause`. `--ignore-pause` overrides these settings too. `cas transfer`, `cas bridge` and every `--dry-run` are never held.
 
+`cas launchd install` schedules the export once a day, so a laptop that is always unplugged at that hour would stop backing up new photos. After a hold, `cas status`, SwiftBar, the HTML dashboard and MCP `cas_health_status` therefore start the spool line with a notice such as `exports held since 2026-12-25 (on battery or in Low Power Mode)`, dated in UTC. Once the first held export is 7 days old, the spool layer changes to `warn`. The notice goes away when an export finishes or reaches its runtime limit: run `cas export` on AC power with Low Power Mode off, or `cas export --ignore-pause` at any time.
+
 ## Read-Only MCP Server
 
 Start the `stdio`-only MCP server (no HTTP listener exposed):
