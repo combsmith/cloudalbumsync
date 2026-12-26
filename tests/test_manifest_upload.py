@@ -522,6 +522,7 @@ def test_oversized_remote_manifest_is_rejected(mac: Mac) -> None:
     with (
         patch("cloudalbumsync.archive_manifest.MAX_MANIFEST_BYTES", 10),
         patch("cloudalbumsync.transfer.MAX_MANIFEST_BYTES", 10),
+        patch(f"{__name__}.MAX_MANIFEST_BYTES", 10),
     ):
         mac.nas.files[REMOTE] = b"x" * 100
         with patch(TRUSTED, side_effect=lambda n: f"/usr/bin/{n}"):
