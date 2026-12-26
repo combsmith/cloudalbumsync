@@ -100,11 +100,13 @@
 | `cas setup [--answers FILE]` | Ask for each setting, validate, check the NAS and Immich, and write `config.yaml` plus the `secrets.env` API key (both mode `0600`) |
 | `cas init` | Write starter `~/.config/cloudalbumsync/config.yaml` (mode `0600`) |
 | `cas --profile NAME <command>` | Run a command for a [named profile](#several-photos-libraries-profiles) |
-| `cas sync [--dry-run]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
-| `cas export [--dry-run]` | Run Phase 1 local APFS spool export only |
+| `cas sync [--dry-run] [--ignore-pause]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
+| `cas export [--dry-run] [--ignore-pause]` | Run Phase 1 local APFS spool export only |
 | `cas transfer [--dry-run]` | Run Phase 2 `openrsync` NAS transfer and TOCTOU-safe prune |
-| `cas flush [--dry-run]` | Run one reconnect drain tick and opportune bridge tick (scheduled every 30 minutes by the LaunchAgent) |
+| `cas flush [--dry-run] [--ignore-pause]` | Run one reconnect drain tick and opportune bridge tick (scheduled every 30 minutes by the LaunchAgent) |
 | `cas bridge [--dry-run]` | Run Phase 3 metadata reconciliation and Photos write-back |
+| `cas pause [--hours N \| --indefinite] [--reason TEXT]` | Hold `sync`, `export` and `flush`, including scheduled runs, for 4 hours, `N` hours, or until `cas resume` |
+| `cas resume` | Clear the saved pause |
 | `cas problems {list,retry}` | Inspect or reset cooling-down / quarantined UUIDs |
 | `cas status [--json \| --swiftbar \| --html PATH] [--sandbox]` | Render four-layer health status |
 | `cas doctor [--redact] [--json]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity) |
@@ -152,6 +154,12 @@ photos:
 - If Photos cannot create a folder or album, the bridge reports an error and does not create a flat album instead.
 
 This setting is experimental and has not yet been verified against Photos on a real Mac.
+
+### Pausing scheduled runs
+
+While a pause is active, `cas sync`, `cas export` and `cas flush` do nothing: they print the status `paused_user` with the end time, exit 0 and send no notification. A timed pause ends by itself. Add `--ignore-pause` to run one of them anyway; the saved pause stays in place. `cas transfer`, `cas bridge` and every `--dry-run` are not affected.
+
+A pause that starts during an export stops it at the next check, within about 30 seconds. Assets that finished exporting are kept and are not downloaded again; an asset still in progress is exported again later. A pause does not interrupt a transfer or metadata bridge phase that is already running, and if the export finishes before the check, `cas sync` continues with those phases.
 
 ## Read-Only MCP Server
 
