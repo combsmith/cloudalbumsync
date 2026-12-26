@@ -175,15 +175,15 @@ Expected: every step matches, and the pictures you added after night 1 are on th
 
 This simulates travel: the internet works, but the NAS is out of reach.
 
-1. Connect the Mac to a phone hotspot. Turn off any VPN that reaches your home network. Keep the Mac plugged in.
-
-2. Add a test picture, then export it to the local spool folder:
+1. Add a test picture, then export it to the local spool folder while still on your home network:
 
    ```bash
    cas export
    ```
 
    Expected: `spool` has the status `ok`.
+
+2. Now connect the Mac to a phone hotspot, turn off any VPN that reaches your home network, and keep the Mac plugged in. (With `network.on_expensive: flush_only`, exporting after switching to a hotspot reports `paused_network`.)
 
 3. Try to send it:
 
