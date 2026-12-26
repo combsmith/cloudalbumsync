@@ -29,6 +29,7 @@ from .models import (
     RemoteProbeResult,
     SidecarCheckResult,
 )
+from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .remote_probe import Runner
 from .remote_sample import redact_drift
@@ -232,7 +233,10 @@ def _fmt_pause(pause: PauseState) -> str:
 
 
 # Fixed wording per hold status; the text in the file is never shown.
-_HOLD_REASONS = {"paused_power": "on battery or in Low Power Mode"}
+_HOLD_REASONS = {
+    "paused_power": "on battery or in Low Power Mode",
+    "paused_network": "on a hotspot or in Low Data Mode",
+}
 
 
 def _fmt_hold(hold: ExportHold) -> str:
@@ -345,6 +349,7 @@ def run_doctor(
     except CanaryFailedError as exc:
         checks["photos_sqlite"] = f"ERROR: {exc}"
     checks["tcc_identity"] = doctor_check(identity)
+    checks["network_policy"] = network_policy_check(config.state_dir, config.network)
     nas_probe = (
         remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
     )

@@ -23,6 +23,8 @@ On macOS runners (and `ci.yml`'s `macos-smoke` job):
 
 ```bash
 swiftc -warnings-as-errors src/cloudalbumsync/templates/AlbumRemoveHelper.swift -o /tmp/cas-album-remove
+swiftc -warnings-as-errors src/cloudalbumsync/templates/NetworkCostHelper.swift -o /tmp/cas-network-cost
+/tmp/cas-network-cost   # prints {"expensive": bool, "constrained": bool}
 bash -n src/cloudalbumsync/templates/swiftbar.15m.sh
 ```
 
