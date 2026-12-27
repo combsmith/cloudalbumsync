@@ -153,7 +153,7 @@ def push_queue_companions(
         _push_changed_snapshot(config, runner)
     except MetadataBridgeError as exc:
         reason = str(exc)
-    except Exception as exc:  # any problem here must not fail a finished write-back
+    except Exception as exc:  # nosonar S1181 must not fail a finished write-back; redact the message
         reason = type(exc).__name__  # the message can contain private names or paths
     else:
         return ()
