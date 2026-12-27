@@ -53,9 +53,9 @@ H1 to H8 are defaults, to be confirmed or changed by the phase 2 measurement ([#
 | H1 | Which policy applies by default? | New configurations from `cas init` and `cas setup` say `separate_folder`. An existing configuration without the setting keeps `include`, and `cas doctor` points to the setting. |
 | H2 | Where do hidden photos go? | To a folder next to the main one, `<nas.remote_path>-hidden`. |
 | H3 | How visible is the missing backup with `exclude`? | Every export reports the number of hidden photos without a copy on the NAS. |
-| H4 | What about photos already in Immich? | `cas` archives them in Immich and reports it. It never deletes or moves a file. |
-| H5 | What if a photo is unhidden? | `cas` returns it to the timeline only if `cas` archived it. The copy in the hidden folder stays. Note: the design does not record who archived an asset, so this cannot currently be verified if a user manually archived the photo in Immich before unhiding it in Photos. Phase 2 will address this limitation. |
-| H6 | What if someone moves an archived photo back to the timeline in Immich? | `cas` leaves it alone. |
+| H4 | What about photos already in Immich? | `cas` archives them once in Immich, records their asset IDs locally, and reports it. It never deletes or moves a file. |
+| H5 | What if a photo is unhidden? | `cas` returns it to the timeline only if that local record shows `cas` archived it (to be added in Phase 2 alongside H4 and H6, since Immich does not record who archived an asset). The copy in the hidden folder stays. |
+| H6 | What if someone moves an archived photo back to the timeline in Immich? | Because H4 records handled asset IDs, `cas` leaves the photo alone instead of re-archiving it on the next run. |
 | H7 | How does the archive record that a photo was hidden? | By the separate folder and its own manifest. The manifest gets no new field. |
 | H8 | Where do counts of hidden photos appear? | Only in the user's own `cas doctor`, `export` and `sync` output, not in `cas status`, MCP or `cas doctor --redact`. |
 
