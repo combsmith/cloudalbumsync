@@ -34,7 +34,13 @@ from .album_paths import normalize_album_name
 from .exceptions import CloudAlbumSyncError, ConfigError
 from .ledger import CONFIRMED_SNAPSHOT_FILE, LEDGER_FILE, ProvenanceLedger
 from .lock import RunLock
-from .models import AppConfig, LedgerEntry, PhotoSnapshotItem, SyncedAssetRecord
+from .models import (
+    AppConfig,
+    FileStatStamp,
+    LedgerEntry,
+    PhotoSnapshotItem,
+    SyncedAssetRecord,
+)
 from .photos_jxa import SNAPSHOT_FILE, SNAPSHOT_SHA_FILE
 from .reconciler import compute_op_hash
 from .sync_db import (
@@ -76,6 +82,7 @@ class MigrateInputs:
 @dataclass(frozen=True)
 class _LegacyExport:
     relpaths: dict[str, set[str]]
+    sizes: dict[str, int | None]
     photoinfo: dict[str, _Signature]
     install_from: Path | None  # None: `state_dir` already has these rows
 
@@ -136,8 +143,16 @@ def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> dict[str, 
             ledger.save_confirmed_snapshot({**items, **confirmed})
             _save_first_photos_snapshot(state, items)
         store = SyncStateStore(state)
-        imported = _save_synced(store, export, items, saved_signatures)
-        _seed_export_signatures(state, config.spool.dir, imported)
+        spool_manifest = capture_spool_manifest(config.spool.dir)
+        imported = _save_synced(
+            store,
+            export,
+            items,
+            saved_signatures,
+            spool_manifest=spool_manifest,
+            sidecar_xmp=config.spool.sidecar_xmp,
+        )
+        _seed_export_signatures(state, spool_manifest, imported)
         store.add_dedup_uuids(dedup)
         known_problems = {problem.uuid for problem in store.list_problem_assets()}
         for uid in sorted(problems - known_problems):
@@ -160,14 +175,29 @@ def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> dict[str, 
 # --- Reading files ---------------------------------------------------------------------------
 
 
+def _read_error_reason(exc: Exception) -> str:
+    """Return a content-free reason so column values and paths never reach diagnostics."""
+    if isinstance(exc, UnicodeDecodeError):
+        return "invalid UTF-8 encoding"
+    if isinstance(exc, OSError):
+        return exc.strerror or "I/O error"
+    if isinstance(exc, sqlite3.Error):
+        code = getattr(exc, "sqlite_errorname", "")
+        return f"SQLite error ({code})" if code else "invalid or damaged SQLite database"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"invalid JSON at line {exc.lineno} column {exc.colno}"
+    return str(exc)
+
+
 @contextlib.contextmanager
 def _reading(flag: str) -> Iterator[None]:
     """Name the flag, but neither the path nor any content, when its file cannot be read."""
     try:
         yield
     except (OSError, ValueError, sqlite3.Error) as exc:
-        reason = exc.strerror if isinstance(exc, OSError) else exc
-        raise CloudAlbumSyncError(f"{flag}: cannot read the file: {reason}") from exc
+        raise CloudAlbumSyncError(
+            f"{flag}: cannot read the file: {_read_error_reason(exc)}"
+        ) from exc
 
 
 def _locate(path: Path) -> tuple[Path, str]:
@@ -328,31 +358,51 @@ def _read_ledger_state(
 
 def _read_export(config: AppConfig, path: Path | None, state: Path, work: Path) -> _LegacyExport:
     if path is None:
-        return _LegacyExport({}, {}, None)
+        return _LegacyExport({}, {}, {}, None)
     source_dir, name = _locate(path)
     with _reading("--export-db"):
         source = _stage_db(source_dir, name, work / "source")
         with contextlib.closing(sqlite3.connect(sqlite_ro_uri(source), uri=True)) as conn:
-            rows = set(conn.execute("SELECT uuid, filepath FROM export_data"))
-            relpaths = _group_relpaths(rows, config.spool.dir)
+            columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(export_data)")}
+            if "dest_size" in columns:
+                raw_rows = list(conn.execute("SELECT uuid, filepath, dest_size FROM export_data"))
+            else:
+                raw_rows = [
+                    (raw_uuid, raw_path, None)
+                    for raw_uuid, raw_path in conn.execute("SELECT uuid, filepath FROM export_data")
+                ]
+            rows = {(raw_uuid, raw_path) for raw_uuid, raw_path, _raw_size in raw_rows}
+            relpaths, sizes = _group_relpaths(raw_rows, config.spool.dir)
             photoinfo = _read_photoinfo(conn, relpaths)
     in_place = (source_dir, name) == (config.state_dir.resolve(), EXPORT_DB_FILE)
     install = not in_place and _needs_install(rows, state, work / "current")
-    return _LegacyExport(relpaths, photoinfo, source if install else None)
+    return _LegacyExport(relpaths, sizes, photoinfo, source if install else None)
 
 
-def _group_relpaths(rows: set[tuple[Any, Any]], spool_dir: Path) -> dict[str, set[str]]:
+def _group_relpaths(
+    raw_rows: Sequence[tuple[Any, Any, Any]], spool_dir: Path
+) -> tuple[dict[str, set[str]], dict[str, int | None]]:
     grouped: dict[str, set[str]] = {}
+    sizes: dict[str, int | None] = {}
     ignored = 0
-    for raw_uuid, raw_path in rows:
+    for raw_uuid, raw_path, raw_size in raw_rows:
         uid = str(raw_uuid).strip().upper()
         relpath = _spool_relpath(str(raw_path or ""), spool_dir)
         if relpath is None or not is_valid_uuid(uid):
             ignored += 1
-        else:
-            grouped.setdefault(uid, set()).add(relpath)
+            continue
+        grouped.setdefault(uid, set()).add(relpath)
+        valid_size = (
+            raw_size
+            if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size >= 0
+            else None
+        )
+        if relpath not in sizes:
+            sizes[relpath] = valid_size
+        elif sizes[relpath] != valid_size:
+            sizes[relpath] = None
     _warn_ignored("--export-db", ignored, "without a valid UUID or with a path outside spool.dir")
-    return grouped
+    return grouped, sizes
 
 
 def _spool_relpath(raw: str, spool_dir: Path) -> str | None:
@@ -510,16 +560,39 @@ def _save_first_photos_snapshot(state: Path, items: dict[str, PhotoSnapshotItem]
             pinned.write_atomic(SNAPSHOT_SHA_FILE, digest + "\n", mode=0o600)
 
 
+def _is_staged_export_complete(
+    relpaths: set[str],
+    manifest: dict[str, FileStatStamp],
+    sizes: dict[str, int | None],
+    *,
+    sidecar_xmp: bool,
+) -> bool:
+    """True when nothing for this asset is staged, or every staged file matches `export.db`."""
+    if not (relpaths & manifest.keys()):
+        return True
+    if not relpaths <= manifest.keys():
+        return False
+    for relpath in relpaths:
+        expected = sizes.get(relpath)
+        if expected is None or manifest[relpath].st_size != expected:
+            return False
+    return not sidecar_xmp or any(relpath.lower().endswith(".xmp") for relpath in relpaths)
+
+
 def _save_synced(
     store: SyncStateStore,
     export: _LegacyExport,
     items: dict[str, PhotoSnapshotItem],
     saved_signatures: dict[str, _Signature],
+    *,
+    spool_manifest: dict[str, FileStatStamp],
+    sidecar_xmp: bool,
 ) -> list[SyncedAssetRecord]:
     """Record the exported photos, except those that already have a usable record.
 
     Their record belongs to the version `cas` sent last. A signature from a newer snapshot would
-    mark a later edit as sent, and it would never be exported.
+    mark a later edit as sent, and it would never be exported. Incomplete staged exports are also
+    skipped so the next sync re-exports and repairs them.
     """
     signatures = {**export.photoinfo, **saved_signatures}
     for uid, item in items.items():
@@ -536,6 +609,13 @@ def _save_synced(
     now = time.time()
     records = []
     for uid in sorted(export.relpaths.keys() - usable):
+        if not _is_staged_export_complete(
+            export.relpaths[uid],
+            spool_manifest,
+            export.sizes,
+            sidecar_xmp=sidecar_xmp,
+        ):
+            continue
         mod_ts, signature = signatures.get(uid, (0.0, ""))
         relpaths = tuple(sorted(export.relpaths[uid]))
         records.append(SyncedAssetRecord(uid, mod_ts, signature, relpaths, now))
@@ -544,13 +624,12 @@ def _save_synced(
 
 
 def _seed_export_signatures(
-    state: Path, spool_dir: Path, records: Sequence[SyncedAssetRecord]
+    state: Path,
+    manifest: dict[str, FileStatStamp],
+    records: Sequence[SyncedAssetRecord],
 ) -> None:
     """Bind already-staged spool files to newly imported records so transfer preserves them."""
-    if not records:
-        return
-    manifest = capture_spool_manifest(spool_dir)
-    if not manifest:
+    if not records or not manifest:
         return
     existing = load_export_signatures(state)
     updated = dict(existing)

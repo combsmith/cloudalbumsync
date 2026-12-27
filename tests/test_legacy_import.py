@@ -70,6 +70,7 @@ def _export_db(
     rows: dict[str, int],
     *,
     info: dict[int, object] | None = None,
+    sizes: dict[str, int | None] | None = None,
     wal: bool = False,
 ) -> Path:
     """Write `{filepath: photo number}`; `info` maps a photo number to its `photoinfo` value."""
@@ -77,10 +78,17 @@ def _export_db(
     with closing(sqlite3.connect(path)) as conn, conn:
         if wal:
             conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("CREATE TABLE export_data (uuid TEXT, filepath TEXT)")
-        conn.executemany(
-            "INSERT INTO export_data VALUES (?, ?)", [(_uuid(n), p) for p, n in rows.items()]
-        )
+        if sizes is None:
+            conn.execute("CREATE TABLE export_data (uuid TEXT, filepath TEXT)")
+            conn.executemany(
+                "INSERT INTO export_data VALUES (?, ?)", [(_uuid(n), p) for p, n in rows.items()]
+            )
+        else:
+            conn.execute("CREATE TABLE export_data (uuid TEXT, filepath TEXT, dest_size INTEGER)")
+            conn.executemany(
+                "INSERT INTO export_data VALUES (?, ?, ?)",
+                [(_uuid(n), p, sizes.get(p)) for p, n in rows.items()],
+            )
         if info is not None:
             conn.execute("CREATE TABLE photoinfo (uuid TEXT, photoinfo JSON)")
             conn.executemany(
@@ -575,17 +583,24 @@ def test_staged_spool_files_keep_imported_signatures_for_first_transfer(
     cfg: AppConfig, tmp_path: Path
 ) -> None:
     spool_file = cfg.spool.dir / "2024/05/IMG_1.HEIC"
+    xmp_file = cfg.spool.dir / "2024/05/IMG_1.HEIC.xmp"
     spool_file.parent.mkdir(parents=True, exist_ok=True)
     spool_file.write_bytes(b"photo-bytes")
+    xmp_file.write_bytes(b"<xmp/>")
     export_db = _export_db(
         tmp_path / "legacy.db",
-        {"2024/05/IMG_1.HEIC": 1},
+        {"2024/05/IMG_1.HEIC": 1, "2024/05/IMG_1.HEIC.xmp": 1},
         info={1: _photoinfo(1)},
+        sizes={
+            "2024/05/IMG_1.HEIC": len(b"photo-bytes"),
+            "2024/05/IMG_1.HEIC.xmp": len(b"<xmp/>"),
+        },
     )
     assert run_migrate(cfg, MigrateInputs(export_db=export_db))["export_uuids"] == 1
     manifest = capture_spool_manifest(cfg.spool.dir)
     bound = load_export_signatures(cfg.state_dir)
     assert bound["2024/05/IMG_1.HEIC"]["uuid"] == _uuid(1)
+    assert bound["2024/05/IMG_1.HEIC.xmp"]["uuid"] == _uuid(1)
     records = load_completed_export_records(
         cfg.state_dir / "export.db",
         cfg.spool.dir,
@@ -602,12 +617,18 @@ def test_existing_export_signature_binding_is_not_overwritten(
     cfg: AppConfig, tmp_path: Path
 ) -> None:
     spool_file = cfg.spool.dir / "2024/05/IMG_1.HEIC"
+    xmp_file = cfg.spool.dir / "2024/05/IMG_1.HEIC.xmp"
     spool_file.parent.mkdir(parents=True, exist_ok=True)
     spool_file.write_bytes(b"photo-bytes")
+    xmp_file.write_bytes(b"<xmp/>")
     export_db = _export_db(
         tmp_path / "legacy.db",
-        {"2024/05/IMG_1.HEIC": 1},
+        {"2024/05/IMG_1.HEIC": 1, "2024/05/IMG_1.HEIC.xmp": 1},
         info={1: _photoinfo(1)},
+        sizes={
+            "2024/05/IMG_1.HEIC": len(b"photo-bytes"),
+            "2024/05/IMG_1.HEIC.xmp": len(b"<xmp/>"),
+        },
     )
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     sentinel = {
@@ -622,4 +643,66 @@ def test_existing_export_signature_binding_is_not_overwritten(
     }
     (cfg.state_dir / "export_signatures.json").write_text(json.dumps(sentinel), encoding="utf-8")
     assert run_migrate(cfg, MigrateInputs(export_db=export_db))["export_uuids"] == 1
-    assert load_export_signatures(cfg.state_dir) == sentinel
+    updated = load_export_signatures(cfg.state_dir)
+    assert updated["2024/05/IMG_1.HEIC"] == sentinel["2024/05/IMG_1.HEIC"]
+
+
+@pytest.mark.parametrize(
+    ("case", "rows", "sizes", "create_xmp"),
+    [
+        (
+            "truncated",
+            {"2024/05/IMG_1.HEIC": 1, "2024/05/IMG_1.HEIC.xmp": 1},
+            {"2024/05/IMG_1.HEIC": 999, "2024/05/IMG_1.HEIC.xmp": len(b"<xmp/>")},
+            True,
+        ),
+        (
+            "missing_xmp",
+            {"2024/05/IMG_1.HEIC": 1},
+            {"2024/05/IMG_1.HEIC": len(b"photo-bytes")},
+            False,
+        ),
+        (
+            "missing_dest_size",
+            {"2024/05/IMG_1.HEIC": 1, "2024/05/IMG_1.HEIC.xmp": 1},
+            None,
+            True,
+        ),
+    ],
+)
+def test_incomplete_staged_export_is_not_marked_synced(
+    cfg: AppConfig,
+    tmp_path: Path,
+    case: str,
+    rows: dict[str, int],
+    sizes: dict[str, int | None] | None,
+    create_xmp: bool,
+) -> None:
+    spool_file = cfg.spool.dir / "2024/05/IMG_1.HEIC"
+    spool_file.parent.mkdir(parents=True, exist_ok=True)
+    spool_file.write_bytes(b"photo-bytes")
+    if create_xmp:
+        (cfg.spool.dir / "2024/05/IMG_1.HEIC.xmp").write_bytes(b"<xmp/>")
+    export_db = _export_db(
+        tmp_path / f"legacy-{case}.db",
+        rows,
+        info={1: _photoinfo(1)},
+        sizes=sizes,
+    )
+    snapshot = _jsonl(tmp_path / f"snap-{case}.jsonl", [_snapshot_row(1)])
+    run_migrate(cfg, MigrateInputs(export_db=export_db, snapshot_jsonl=snapshot))
+    assert _uuid(1) not in SyncStateStore(cfg.state_dir).list_synced()
+    assert load_export_signatures(cfg.state_dir) == {}
+    assert _uuid(1) not in _skip_uuids(cfg)
+
+
+def test_invalid_utf8_sqlite_error_is_content_free(cfg: AppConfig, tmp_path: Path) -> None:
+    export_db = _export_db(tmp_path / "legacy-utf8.db", {_rel(1): 1}, info={})
+    with closing(sqlite3.connect(export_db)) as conn, conn:
+        conn.execute(
+            "INSERT INTO photoinfo VALUES (?, CAST(? AS TEXT))",
+            (_uuid(1), b'{"original_filename": "PrivateFilename\xff.jpg"}'),
+        )
+    with pytest.raises(CloudAlbumSyncError, match="--export-db") as exc_info:
+        run_migrate(cfg, MigrateInputs(export_db=export_db))
+    assert "PrivateFilename" not in str(exc_info.value)
