@@ -748,10 +748,10 @@ If you named people in Photos, their names are stored in these places:
 
 - **Sidecars:** each `.xmp` file on the NAS holds the names of the people in the photo and the position of their faces. Immich and other photo software can read them.
 - **`cas-manifest.json` on the NAS:** the [list of archived photos](#album-list-on-the-nas) holds the names of the people in each photo.
-- **The `export.db` copy on the NAS:** the database backup in `.cas-dr/<library id>/` under `nas.remote_path`.
+- **The `export.db` copy on the NAS:** the database backup in `.cas-dr/<library id>/` under `nas.remote_path` holds the details of each photo, with its people and faces, and the history of changes to them.
 - **Local files:** `export.db`, `photos_snapshot.json` and the local copy of `cas-manifest.json` in `state_dir`, and the sidecars in the spool until they are transferred.
 
-To write new sidecars without person names and face regions, and `cas-manifest.json` without person names, set this in `config.yaml`:
+To keep person names and face regions out of new sidecars, `cas-manifest.json` and database backups, set this in `config.yaml`:
 
 ```yaml
 spool:
@@ -762,9 +762,12 @@ Title, description, keywords, dates, rating and location are still written. The 
 
 The next transfer replaces `cas-manifest.json` on the NAS with one without names. This also removes the names of photos that are no longer in your library, and turning the setting on again does not bring those back.
 
+The `export.db` copy is then sent without the photo details and the export history that `osxphotos` keeps. The list of exported files, which `osxphotos` uses to decide what to export again, stays in the copy. If the names cannot be removed, no copy is sent: the transfer still succeeds, reports `db_backup_status: failed_name_removal`, and the next transfer tries again.
+
 What the setting does not do:
 
-- The `export.db` copy on the NAS, the local `export.db` and the local `photos_snapshot.json` still hold the names for now.
+- An `export.db` copy with names that is already on the NAS stays there until the next backup replaces it, by default up to 7 days after the last one (`nas.db_backup_interval_days`).
+- The local `export.db` in `state_dir` and the local `photos_snapshot.json` still hold the names.
 - Sidecars that are already on the NAS and people that are already in Immich stay as they are.
 - Names that you use in keywords, titles, captions or album names are still sent.
 
