@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added the optional `immich.remote_sync_dir` for `jsonl_queue` mode: the bridge pulls the write-back queue from this NAS folder over SSH and sends back `mac_bridge_writes.jsonl`, `mac_writeback_ack.json` and, when it changed, the Photos snapshot. If the NAS is unreachable, the local queue is used and the run only shows a warning (#261).
 - `cas setup` now tests what it wrote: it runs the redacted doctor report and the equivalent of `cas sync --dry-run`, shows a short result for each, and exits non-zero with a fix per problem (keeping the files) on a doctor `ERROR` or a failed or unfinished dry run. After a successful dry run it offers to install the LaunchAgents, which also records the TCC identity baseline, and to link the SwiftBar plugin into a folder you choose, never replacing an existing entry without a yes. With `--answers` both stay off unless `install_launch_agents` or `swiftbar_plugin_dir` turns them on; `swiftbar_replace_existing` allows a replacement (#28).
 - Added a test that every `cas` command shown in `README.md` and `skill/SKILL.md` is accepted by the CLI parser (#28).
 - Added `cas pause [--hours N | --indefinite] [--reason TEXT]` (4 hours by default) and `cas resume`. The pause is saved in `pause_state.json` and shown by `cas status`, `cas doctor` and MCP `cas_health_status` (`checks.pause` and the freshness summary); an indefinite pause of 7 days or more, or an invalid file, sets the freshness layer to `warn` (#49).
