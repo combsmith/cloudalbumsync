@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, get_args
 from unittest.mock import MagicMock, patch
 
@@ -45,6 +46,8 @@ LIST = "GET /api/libraries"
 NEEDED = ["library.read", "library.update"]
 WARNING_OUTCOMES = {"no_key", "rejected", "not_permitted", "no_library", "several_libraries"}
 OUTCOMES = get_args(ScanOutcome)
+GIB = 1024**3
+DISK_USAGE = SimpleNamespace(total=1000 * GIB, used=500 * GIB, free=500 * GIB)
 
 Step = httpx.Response | Exception
 
@@ -97,6 +100,7 @@ def _hermetic(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(credentials, "_read_keyring", lambda *_a: None)
     with (
         patch("cloudalbumsync.immich.time.sleep"),
+        patch("cloudalbumsync.health.shutil.disk_usage", return_value=DISK_USAGE),
         patch("cloudalbumsync.health.check_osxphotos_cli", return_value="0.75.0"),
         patch(
             "cloudalbumsync.health.verify_photos_library_schema",
@@ -397,6 +401,18 @@ def test_setting_off_ignores_the_record(cfg: AppConfig) -> None:
     _save(cfg, "rejected", at=NOW)
     assert evaluate_health(off, now_ts=NOW) == before
     assert "last_scan_request" not in run_doctor(off)["checks"]
+
+
+def test_free_disk_change_leaves_the_status_unchanged(cfg: AppConfig) -> None:
+    """Full-report comparisons must not depend on the free space of the test machine."""
+    reports = []
+    for free_gib in (100, 50):
+        disk = SimpleNamespace(f_frsize=GIB, f_blocks=200, f_bfree=free_gib, f_bavail=free_gib)
+        with patch("os.statvfs", return_value=disk):  # what shutil.disk_usage reads
+            reports.append(evaluate_health(cfg, now_ts=NOW))
+    spools = [next(la for la in report.layers if la.layer == "spool") for report in reports]
+    assert [spool.details["free_gb"] for spool in spools] == [DISK_USAGE.free / GIB] * 2
+    assert reports[0] == reports[1]
 
 
 @pytest.mark.parametrize("outcome", ["queued", "rejected"])
