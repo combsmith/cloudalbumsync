@@ -388,6 +388,49 @@ Immich describes this in its [XMP sidecars documentation](https://docs.immich.ap
 
 Each bridge run reminds you to use `:ro`. If the last saved probe found changed sidecars, the warning cites that result instead. If you chose `:rw` on purpose, set `immich.expect_readonly_mount: false` to silence both. The probe still reports changed sidecars.
 
+## Scanning New Photos Right Away
+
+Immich shows new photos on the NAS only after it has scanned the external library, by default once a night. There are two ways to see them sooner:
+
+- **Scan every hour, without a key.** In Immich, open Administration → Settings → External Library and change the scan schedule to hourly (cron expression `0 * * * *`). CloudAlbumSync needs no change.
+- **Scan after each transfer.** `cas sync`, `cas flush` and `cas transfer` ask Immich for a scan as soon as a transfer has completed at least one photo. This is off by default and needs a second API key.
+
+To scan after each transfer:
+
+1. Sign in to Immich **as an administrator**, open Account Settings → API Keys and create a key with only the permissions `library.read` and `library.update`. A key of another user does not work, because Immich lets only administrators manage external libraries.
+
+   > **What this key can do:** Immich has no permission for scanning alone. `library.update` also allows changing the import paths and exclusion patterns of your external libraries, so protect this key like a password. Do not add these permissions to your everyday key.
+
+2. Add the key to `~/.config/cloudalbumsync/secrets.env`, next to the everyday key, and keep the file at mode `0600`:
+
+   ```text
+   CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY=replace-with-immich-scan-api-key
+   ```
+
+   The macOS Keychain also works (service `cloudalbumsync`, account `library-scan`). An environment variable with this name does not reach scheduled runs. A [named profile](#several-photos-libraries-profiles) needs the key in its own `secrets.<name>.env` or in the Keychain account `library-scan-<name>`.
+
+3. Turn the setting on in `config.yaml`:
+
+   ```yaml
+   immich:
+     scan_after_transfer: true
+   ```
+
+CloudAlbumSync scans the library whose import path is `immich.external_root` or a folder above it. If several match, it takes the one with the longest import path. If none matches, or two share that path, it requests no scan.
+
+The metadata bridge does not wait for the scan, so it usually sees the new photos at the next `cas flush`. A failed request prints one `WARN: library scan` line and never changes the result of a run. The time and outcome of the last attempt are in `immich_scan.json` in `state_dir`:
+
+| Outcome | Meaning |
+| --- | --- |
+| `queued` | Immich accepted the request |
+| `no_key` | No scan key is stored, or it could not be read |
+| `rejected` | Immich does not accept the key (HTTP 401) |
+| `not_permitted` | The key is not from an administrator or lacks a permission (HTTP 403) |
+| `no_library` | No import path contains `immich.external_root` |
+| `several_libraries` | Two or more libraries share the longest matching import path |
+| `unreachable` | No connection to Immich, or no answer in time |
+| `failed` | Any other problem, for example an unexpected answer |
+
 ## Nested Photos Folders (Experimental)
 
 By default, an Immich album named `Immich/Travel/2026-Alps` becomes one flat Photos album with that full title. To create new albums inside Photos folders instead (`Immich` > `Travel` > `2026-Alps`), opt in:

@@ -59,7 +59,7 @@ class ImmichConfig:
     expect_readonly_mount: bool = True
     page_size: int = 1000
     full_reconcile_interval_hours: int = 24  # 0 makes every bridge run a full sweep
-    scan_after_transfer: bool = False  # no effect yet; needs a separate scan key
+    scan_after_transfer: bool = False  # needs a separate scan key
 
 
 @dataclass(frozen=True)
