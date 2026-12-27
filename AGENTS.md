@@ -18,7 +18,7 @@ This file is the single source of project-specific agent instructions, complemen
 
 - `src/cloudalbumsync/_safe_io.py`: `PinnedDir` (`O_NOFOLLOW`, `dir_fd`), bounded JSONL reader, SSH/host/path validators, SQLite URI escaping, and trusted-binary resolution.
 - `src/cloudalbumsync/sanitizers.py`: ANSI/OSC stripping, SwiftBar `|` neutralization, MCP `Cf` stripping, CSV formula escaping, and log redaction.
-- `src/cloudalbumsync/credentials.py`: Hierarchical API-key resolution (env → `0600` secrets file → verified `shell=False` helper → macOS Keychain → `keyring`); a named profile never uses the environment variable. Heartbeat ping URLs (`resolve_heartbeat_url`) use the same sources except the helper, which must never run for them, and errors never repeat a URL.
+- `src/cloudalbumsync/credentials.py`: Hierarchical API-key resolution (env → `0600` secrets file → verified `shell=False` helper → macOS Keychain → `keyring`); a named profile never uses the environment variable. Heartbeat ping URLs (`resolve_heartbeat_url`) and the administrator scan key (`resolve_scan_api_key`) use the same sources except the helper, which must never run for them; errors never repeat a value, and the bridge key lookup must never return the scan key.
 - `src/cloudalbumsync/config.py`, `lock.py`, `canary.py`: XDG config validation, boot-time/PID-start run lock, `flock` run slot shared by all configs of a macOS user (taken after the run lock), WAL-safe `Photos.sqlite` canary, and System Photo Library + TCC checks.
 - `src/cloudalbumsync/profiles.py`: Named profiles (`cas --profile`): strict name validation, per-profile default paths and Keychain account, config-path-to-profile mapping, the list of the default config plus all named profiles, and the local-only check that no two of them share folders, a Photos library or a NAS path.
 - `src/cloudalbumsync/photos_contract.py`: Declarative contract of the `Photos.sqlite` tables and columns a sync depends on (join tables matched by pattern), the missing-item check used by the canary, and the display-only `PLModelVersion` reader.
@@ -60,6 +60,7 @@ This file is the single source of project-specific agent instructions, complemen
 ## Required Environment Variables
 
 - `CLOUDALBUMSYNC_IMMICH_API_KEY`: Optional at runtime (recommended via `~/.config/cloudalbumsync/secrets.env` mode `0600` or macOS Keychain for unattended `launchd` runs). Not needed for unit tests or `--sandbox`.
+- `CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY`: Optional administrator key for `immich.scan_after_transfer` (no effect yet), stored like the ping URLs below (Keychain account `library-scan`, plus `-<name>` for a named profile).
 - `CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL`, `CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL`: Optional ping URLs (Keychain `heartbeat-{sync,flush}[-<profile>]`; use `0600` secrets file for `launchd`).
 - `CLOUDALBUMSYNC_SANDBOX`: Set to `1` to serve deterministic synthetic data from `cloudalbumsync-mcp`.
 - Never commit real API keys, personal library paths, household names, or private LAN/Tailscale IP addresses.

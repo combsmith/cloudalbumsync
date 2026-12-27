@@ -18,6 +18,9 @@ from .models import AppConfig
 from .profiles import validate_profile_name
 
 ENV_API_KEY = "CLOUDALBUMSYNC_IMMICH_API_KEY"
+# Administrator key for library scans, kept apart from the everyday bridge key.
+ENV_SCAN_API_KEY = "CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY"
+SCAN_KEYCHAIN_ACCOUNT = "library-scan"
 DEFAULT_KEYCHAIN_SERVICE = "cloudalbumsync"
 DEFAULT_SECRETS_HINT = "~/.config/cloudalbumsync/secrets.env"
 ERR_SEC_INTERACTION_NOT_ALLOWED = 36
@@ -58,21 +61,19 @@ def _read_secrets_file(path: Path, key_name: str = ENV_API_KEY) -> str | None:
 _QUOTE_CHARS = "\"'"
 
 
-def validate_api_key_value(value: str) -> str:
+def validate_api_key_value(value: str, label: str = "The Immich API key") -> str:
     """Reject API keys that would corrupt the secrets file or not read back exactly.
 
-    Error messages never include the value itself.
+    Error messages start with `label` and never include the value itself.
     """
     if not value or not value.strip():
-        raise CredentialError("The Immich API key is empty")
+        raise CredentialError(f"{label} is empty")
     if "\n" in value or "\r" in value:
-        raise CredentialError("The Immich API key must be a single line (line break found)")
+        raise CredentialError(f"{label} must be a single line (line break found)")
     if not value.isprintable():
-        raise CredentialError("The Immich API key contains control characters")
+        raise CredentialError(f"{label} contains control characters")
     if value != value.strip() or value[0] in _QUOTE_CHARS or value[-1] in _QUOTE_CHARS:
-        raise CredentialError(
-            "The Immich API key must not start or end with whitespace or quote characters"
-        )
+        raise CredentialError(f"{label} must not start or end with whitespace or quote characters")
     return value
 
 
@@ -228,6 +229,16 @@ def _refuse_environment_key(profile: str, hint: str, account: str) -> None:
     )
 
 
+def _refuse_scan_account(account: str) -> None:
+    """Fail when the bridge key would be read from an account that holds a scan key."""
+    folded = account.casefold()
+    if folded == SCAN_KEYCHAIN_ACCOUNT or folded.startswith(f"{SCAN_KEYCHAIN_ACCOUNT}-"):
+        raise CredentialError(
+            f"immich.keychain_account must not be {account!r}: that Keychain account is reserved "
+            f"for {ENV_SCAN_API_KEY}. Store the everyday Immich API key under another account"
+        )
+
+
 def resolve_immich_api_key(
     *,
     secrets_file: Path | None = None,
@@ -258,6 +269,7 @@ def resolve_immich_api_key(
 
     # A blank account could match another profile's Keychain item.
     if use_keyring and (profile is None or keychain_account):
+        _refuse_scan_account(keychain_account)
         stored = _read_macos_keychain(
             keychain_service, keychain_account, secrets_hint=hint
         ) or _read_keyring(keychain_service, keychain_account)
@@ -304,9 +316,12 @@ def _check_ping_url(value: str, variable: str) -> str:
     return value
 
 
-def _find_ping_url(config: AppConfig, job: HeartbeatJob) -> str | None:
-    """Return the first stored value for `job`, unchecked."""
-    variable, account = HEARTBEAT_URL_VARS[job], f"heartbeat-{job}"
+def _find_secret(config: AppConfig, variable: str, account: str, label: str) -> str | None:
+    """Return the first stored value of a secret other than the bridge key, unchecked.
+
+    A named profile skips the environment and adds its name to `account`. The credential helper
+    is never run, because it returns the bridge key. `label` names the secret in Keychain errors.
+    """
     if config.profile is None:
         env_val = os.environ.get(variable, "").strip()
         if env_val:
@@ -321,8 +336,20 @@ def _find_ping_url(config: AppConfig, job: HeartbeatJob) -> str | None:
         DEFAULT_KEYCHAIN_SERVICE,
         account,
         secrets_hint=_secrets_hint(config.secrets_file, config.profile),
-        secret_label=f"the ping URL as {variable}",
+        secret_label=f"{label} as {variable}",
     ) or _read_keyring(DEFAULT_KEYCHAIN_SERVICE, account)
+
+
+def resolve_scan_api_key(config: AppConfig) -> str | None:
+    """Resolve the scan key: env -> 0600 secrets file -> macOS Keychain -> keyring, else None.
+
+    It never falls back to the bridge key. A malformed key raises `CredentialError` without
+    repeating it. `immich.scan_after_transfer` is not checked here.
+    """
+    value = _find_secret(config, ENV_SCAN_API_KEY, SCAN_KEYCHAIN_ACCOUNT, "the scan API key")
+    if value is None:
+        return None
+    return validate_api_key_value(value, f"The Immich scan API key {ENV_SCAN_API_KEY}")
 
 
 def resolve_heartbeat_url(config: AppConfig, job: HeartbeatJob) -> str | None:
@@ -332,5 +359,6 @@ def resolve_heartbeat_url(config: AppConfig, job: HeartbeatJob) -> str | None:
     because it returns the Immich API key. A malformed URL raises `CredentialError` without
     repeating it. `monitoring.provider` is not checked here.
     """
-    value = (_find_ping_url(config, job) or "").strip()
-    return _check_ping_url(value, HEARTBEAT_URL_VARS[job]) if value else None
+    variable = HEARTBEAT_URL_VARS[job]
+    value = (_find_secret(config, variable, f"heartbeat-{job}", "the ping URL") or "").strip()
+    return _check_ping_url(value, variable) if value else None

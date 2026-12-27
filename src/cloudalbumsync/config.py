@@ -186,6 +186,15 @@ def _check_full_reconcile_interval(val: Any) -> int:
     return val
 
 
+def _parse_scan_after_transfer(raw: dict[str, Any], mode: str) -> bool:
+    enabled = _as_bool(raw.get("scan_after_transfer", False), "immich.scan_after_transfer")
+    if enabled and mode != "immich_api":
+        raise ConfigError(
+            f"immich.scan_after_transfer: true requires immich.mode 'immich_api', got {mode!r}"
+        )
+    return enabled
+
+
 def _parse_immich(raw: dict[str, Any], default_account: str) -> ImmichConfig:
     mode = str(raw.get("mode", "immich_api")).strip()
     if mode not in VALID_IMMICH_MODES:
@@ -214,6 +223,7 @@ def _parse_immich(raw: dict[str, Any], default_account: str) -> ImmichConfig:
         full_reconcile_interval_hours=_check_full_reconcile_interval(
             raw.get("full_reconcile_interval_hours", DEFAULT_FULL_RECONCILE_INTERVAL_HOURS)
         ),
+        scan_after_transfer=_parse_scan_after_transfer(raw, mode),
     )
 
 
@@ -489,6 +499,12 @@ immich:
   # albums and never remove photos from Photos albums, so a removal made in Immich reaches
   # Photos at the next full sweep. 0 makes every run a full sweep.
   full_reconcile_interval_hours: 24
+  # Ask Immich to scan the external library after new photos reach the NAS. This has no effect yet.
+  # It needs a second API key with administrator rights, so that the everyday key above never
+  # needs them. Never put that key here. Store it in the secrets file named at the top of this
+  # file, as CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY. An environment variable with this name does not
+  # reach scheduled (LaunchAgent) runs. Only available with mode "immich_api".
+  scan_after_transfer: false
 
 photos:
   library_path: "~/Pictures/Photos Library.photoslibrary"
@@ -577,6 +593,8 @@ _CONFIG_HEADER = """# CloudAlbumSync configuration (written by 'cas setup', mode
 # secrets too: store them in the secrets file set as secrets_file below, as
 # CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL and CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL. Environment variables
 # with these names do not reach scheduled (LaunchAgent) runs.
+# immich.scan_after_transfer has no effect yet; its key goes in the secrets file too, as
+# CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY.
 
 """
 
