@@ -362,8 +362,9 @@ def test_scan_after_transfer_needs_the_immich_api_mode(tmp_path: Path, mode: str
 def test_written_configs_turn_scanning_off_and_say_where_the_key_belongs(text: str) -> None:
     assert yaml.safe_load(text)["immich"]["scan_after_transfer"] is False
     comments = "\n".join(ln for ln in text.splitlines() if ln.lstrip().startswith("#"))
-    for words in ("CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY", "secrets file", "no effect yet"):
+    for words in ("CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY", "secrets file"):
         assert words in comments
+    assert "no effect yet" not in comments
 
 
 # --------------------------------------------------------------------------- write-back default
