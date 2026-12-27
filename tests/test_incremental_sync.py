@@ -153,7 +153,7 @@ class EditableImmich:
             return httpx.Response(200, json=self._album(path.rpartition("/")[2]))
         body = json.loads(request.content)
         self.bodies.append(body)
-        if body.get("isOffline"):
+        if body.get("filter", body).get("isOffline"):
             return httpx.Response(200, json={"assets": {"items": []}})
         return self._search(body)
 

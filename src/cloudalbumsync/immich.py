@@ -631,9 +631,12 @@ class ImmichClient:
         Never retried, and a malformed answer raises instead of reading as "nothing offline".
         """
         path = _SEARCH_PATH
-        data = self._request_json(
-            "POST", path, json_body={"isOffline": True, "page": 1, "size": size}, max_attempts=1
-        )
+        body: dict[str, Any] = {"isOffline": True, "page": 1, "size": size}
+        if self._structured_search:
+            # Not from `_search_body`: its `trashedAt` condition would hide nearly every offline
+            # asset, because Immich moves them to the trash.
+            body = {"filter": {"isOffline": {"eq": True}}, "size": size}
+        data = self._request_json("POST", path, json_body=body, max_attempts=1)
         assets = data.get("assets") if isinstance(data, dict) else None
         items = assets.get("items") if isinstance(assets, dict) else None
         if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
