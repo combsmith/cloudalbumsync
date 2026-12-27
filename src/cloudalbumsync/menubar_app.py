@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import plistlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -71,9 +70,10 @@ def uninstall_menubar_app(app_dir: Path | None = None) -> list[str]:
         state = _require_own_or_missing(target_dir)
         messages = [f"Removed {name}" for name in _remove_login_agent()]
         if state == "installed":
-            with PinnedDir(target_dir) as pinned:
-                shutil.rmtree(APP_NAME, dir_fd=pinned.fd)
-            messages.append(f"Removed {target_dir / APP_NAME}")
+            app = target_dir / APP_NAME
+            with tempfile.TemporaryDirectory(prefix=".cas-menubar-", dir=target_dir) as staging:
+                if _displace_checked(app, Path(staging) / "previous.app", action="uninstall"):
+                    messages.append(f"Removed {app}")
     return messages or [f"The menu bar app is not installed in {target_dir}."]
 
 
@@ -260,19 +260,25 @@ def _restore_displaced(previous: Path, app: Path) -> str:
     return f"The unrecognized item was preserved at {rescue}."
 
 
+def _displace_checked(app: Path, previous: Path, *, action: str) -> bool:
+    """Move `app` into private staging and verify its identifier; restore if unrecognized."""
+    if not os.path.lexists(app):
+        return False
+    os.rename(app, previous)
+    with PinnedDir(previous.parent) as staged:
+        is_ours = _has_own_identifier(staged, previous.name)
+    if not is_ours:
+        detail = _restore_displaced(previous, app)
+        raise MenuBarError(
+            f"{app} changed during {action} and is no longer recognized as a "
+            f"CloudAlbumSync menu bar app. {detail}"
+        )
+    return True
+
+
 def _swap_in(built: Path, app: Path, previous: Path) -> None:
     """Move the finished app into place; revalidate and restore if the destination changed."""
-    replaces = os.path.lexists(app)
-    if replaces:
-        os.rename(app, previous)
-        with PinnedDir(previous.parent) as staged:
-            is_ours = _has_own_identifier(staged, previous.name)
-        if not is_ours:
-            detail = _restore_displaced(previous, app)
-            raise MenuBarError(
-                f"{app} changed during install and is no longer recognized as a "
-                f"CloudAlbumSync menu bar app. {detail}"
-            )
+    replaces = _displace_checked(app, previous, action="install")
     try:
         os.rename(built, app)
     except OSError:

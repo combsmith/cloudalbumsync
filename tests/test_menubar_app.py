@@ -346,6 +346,45 @@ def test_uninstall_when_nothing_is_installed(mac: Mac, capsys: pytest.CaptureFix
     assert not mac.app_dir.exists()
 
 
+def test_uninstall_restores_foreign_app_swapped_in_during_agent_removal(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["menubar", "install"]) == 0
+    original_remove = menubar_app._remove_login_agent
+    foreign_snapshot: dict[str, bytes | None] = {}
+
+    def remove_and_swap_foreign() -> list[str]:
+        removed = original_remove()
+        shutil.rmtree(mac.app)
+        _foreign_app(mac)
+        foreign_snapshot.update(_tree(mac.app))
+        return removed
+
+    monkeypatch.setattr(menubar_app, "_remove_login_agent", remove_and_swap_foreign)
+    assert main(["menubar", "uninstall"]) == 1
+    assert "changed during uninstall" in capsys.readouterr().err
+    assert _tree(mac.app) == foreign_snapshot
+    assert os.listdir(mac.app_dir) == ["CloudAlbumSync.app"]
+
+
+def test_uninstall_handles_app_removed_during_agent_removal(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["menubar", "install"]) == 0
+    original_remove = menubar_app._remove_login_agent
+
+    def remove_both() -> list[str]:
+        removed = original_remove()
+        shutil.rmtree(mac.app)
+        return removed
+
+    monkeypatch.setattr(menubar_app, "_remove_login_agent", remove_both)
+    assert main(["menubar", "uninstall"]) == 0
+    out = capsys.readouterr().out
+    assert f"Removed {LABEL}.plist" in out
+    assert f"Removed {mac.app}" not in out
+
+
 def _other_identifier(mac: Mac) -> None:
     _foreign_app(mac)
 
