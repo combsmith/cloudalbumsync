@@ -440,46 +440,83 @@ def build_fixture(report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def check_fixture_target(path: Path, library: Path, *, force: bool) -> None:
-    """Refuse a bad target before the slow part of the report starts."""
+def _dir_inside_by_fd(parent_fd: int, library_fd: int) -> bool:
+    """Return True if `parent_fd` is `library_fd` or a descendant of it, walking `..`."""
+    lib_stat = os.fstat(library_fd)
+    target = (lib_stat.st_dev, lib_stat.st_ino)
+    cur_fd = os.dup(parent_fd)
     try:
-        inside = path.resolve().is_relative_to(library.resolve())
-        exists, has_folder = os.path.lexists(path), path.parent.is_dir()
-    except (OSError, RuntimeError, ValueError):
-        raise ReportError("The fixture path cannot be used.") from None
-    if inside:
-        raise ReportError("The fixture must not be written inside the library.")
-    if exists and not force:
-        raise ReportError("The fixture file already exists; use --force to replace it.")
-    if not has_folder:
-        raise ReportError("The fixture could not be written: its folder does not exist.")
+        while True:
+            cur_stat = os.fstat(cur_fd)
+            cur_id = (cur_stat.st_dev, cur_stat.st_ino)
+            if cur_id == target:
+                return True
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+            next_fd = os.open("..", flags, dir_fd=cur_fd)
+            next_stat = os.fstat(next_fd)
+            if (next_stat.st_dev, next_stat.st_ino) == cur_id:
+                os.close(next_fd)
+                return False
+            os.close(cur_fd)
+            cur_fd = next_fd
+    finally:
+        os.close(cur_fd)
 
 
-def write_fixture(path: Path, report: Mapping[str, Any], *, force: bool) -> None:
-    """Write the fixture without following symlinks; without `force`, never replace."""
-    payload = json.dumps(build_fixture(report), indent=2) + "\n"
+def open_fixture_target(path: Path, library: Path, *, force: bool) -> tuple[PinnedDir, str]:
+    """Validate and pin the fixture parent before the slow part of the report starts."""
     try:
         if path.name in ("", ".", ".."):
             raise ReportError("The fixture file could not be written.")
-        with PinnedDir(path.parent.resolve()) as parent:
-            if force:
-                parent.write_atomic(path.name, payload, mode=0o600)
-            else:
-                flags = (
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_EXCL
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_CLOEXEC", 0)
-                )
-                fd = os.open(path.name, flags, 0o600, dir_fd=parent._require_fd())
-                try:
-                    handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
-                except BaseException:
-                    os.close(fd)
-                    raise
-                with handle:
-                    handle.write(payload)
+        parent_raw = path.parent.resolve()
+        lib_raw = library.resolve()
+        if not parent_raw.is_dir():
+            raise ReportError("The fixture could not be written: its folder does not exist.")
+        parent = PinnedDir(parent_raw)
+    except ReportError:
+        raise
+    except (CloudAlbumSyncError, OSError, RuntimeError, ValueError):
+        raise ReportError("The fixture path cannot be used.") from None
+    try:
+        inside = (parent_raw / path.name).is_relative_to(lib_raw)
+        if not inside and lib_raw.is_dir():
+            with PinnedDir(lib_raw) as lib_pin:
+                inside = _dir_inside_by_fd(parent._require_fd(), lib_pin._require_fd())
+        if inside:
+            raise ReportError("The fixture must not be written inside the library.")
+        if parent.lstat(path.name) is not None and not force:
+            raise ReportError("The fixture file already exists; use --force to replace it.")
+    except ReportError:
+        parent.close()
+        raise
+    except (CloudAlbumSyncError, OSError, RuntimeError, ValueError):
+        parent.close()
+        raise ReportError("The fixture path cannot be used.") from None
+    return parent, path.name
+
+
+def write_fixture(parent: PinnedDir, name: str, report: Mapping[str, Any], *, force: bool) -> None:
+    """Write the fixture through the validated `PinnedDir` without following symlinks."""
+    payload = json.dumps(build_fixture(report), indent=2) + "\n"
+    try:
+        if force:
+            parent.write_atomic(name, payload, mode=0o600)
+        else:
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open(name, flags, 0o600, dir_fd=parent._require_fd())
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                handle.write(payload)
     except (CloudAlbumSyncError, OSError, RuntimeError, ValueError):
         raise ReportError("The fixture file could not be written.") from None
 
@@ -506,15 +543,20 @@ def _parse_arguments(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_arguments(argv)
     library = args.library.absolute()
+    parent: PinnedDir | None = None
+    fixture_name = ""
     try:
         if args.fixture is not None:
-            check_fixture_target(args.fixture, library, force=args.force)
+            parent, fixture_name = open_fixture_target(args.fixture, library, force=args.force)
         report = build_report(library)
-        if args.fixture is not None:
-            write_fixture(args.fixture, report, force=args.force)
+        if parent is not None:
+            write_fixture(parent, fixture_name, report, force=args.force)
     except ReportError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
+    finally:
+        if parent is not None:
+            parent.close()
     print(json.dumps(report, indent=2))
     if args.fixture is not None:
         print("Wrote the fixture. Add its source to the README in its folder.", file=sys.stderr)

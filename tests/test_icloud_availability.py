@@ -623,3 +623,15 @@ def test_fixture_force_replaces_symlink_without_writing_target(
     assert not link.is_symlink()
     assert json.loads(link.read_text(encoding="utf-8"))["format_version"] == 1
     assert victim.read_text(encoding="utf-8") == "keep"
+
+
+def test_symlink_inside_library_pointing_outside_is_refused(
+    library: Library, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep", encoding="utf-8")
+    link = library.originals / "fixture.json"
+    link.symlink_to(outside)
+    code, out, err = _run(library, capsys, "--fixture", str(link), "--force")
+    assert (code, out) == (1, "") and "inside the library" in err
+    assert link.is_symlink() and outside.read_text(encoding="utf-8") == "keep"
