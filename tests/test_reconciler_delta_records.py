@@ -11,9 +11,10 @@ import pytest
 from cloudalbumsync.immich import read_jsonl_queue
 from cloudalbumsync.ledger import ProvenanceLedger
 from cloudalbumsync.models import LedgerEntry, PhotoSnapshotItem, WritebackOperation
-from cloudalbumsync.reconciler import reconcile_operations
+from cloudalbumsync.reconciler import has_valid_name_lists, reconcile_operations
 
 U1 = "11111111-1111-4111-8111-111111111111"
+U2 = "22222222-2222-4222-8222-222222222222"
 TRIPS = "Immich/Trips"
 PETS = "Immich/Pets"
 KEEP = "Immich/Keep"
@@ -199,3 +200,48 @@ def test_delta_already_applied_plans_nothing(tmp_path: Path) -> None:
         },
     )
     assert ops == []
+
+
+# --- Malformed list fields ---
+
+LIST_FIELDS = ("albums", "add_albums", "remove_albums", "keywords", "add_keywords")
+NOT_NAME_LISTS = (TRIPS, "", True, False, 0, 1, 1.5, {TRIPS: 1}, [PETS, 1], [None], [[TRIPS]])
+
+
+@pytest.mark.parametrize("value", NOT_NAME_LISTS, ids=repr)
+@pytest.mark.parametrize("field", LIST_FIELDS)
+def test_record_with_a_malformed_list_is_rejected_alone(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    """Nothing of the record is used, and the records of other photos are still planned."""
+    malformed = {"uuid": U1, "favorite": True, "albums": [PETS], field: value}
+    ops = reconcile_operations(
+        [malformed, {"uuid": U2, "add_albums": [PETS]}],
+        ledger=_ledger(tmp_path, TRIPS),
+        snapshot=_snapshot(TRIPS),
+    )
+    assert [(op.uuid, op.albums_to_add, op.albums_to_remove) for op in ops] == [(U2, (PETS,), ())]
+    assert not has_valid_name_lists(malformed)
+
+
+@pytest.mark.parametrize("malformed_first", [True, False])
+@pytest.mark.parametrize(
+    "valid", [{"albums": [PETS]}, {"albums": [PETS], "remove_albums": [TRIPS]}]
+)
+def test_malformed_record_holds_back_removals_of_its_photo(
+    tmp_path: Path, valid: dict[str, Any], malformed_first: bool
+) -> None:
+    """The rejected record may be the one that names the album, so the album must stay."""
+    records = [{"albums": TRIPS}, valid]
+    (op,) = _plan(
+        _ledger(tmp_path, TRIPS),
+        _snapshot(TRIPS),
+        *(records if malformed_first else reversed(records)),
+    )
+    assert (op.albums_to_add, op.albums_to_remove) == ((PETS,), ())
+
+
+@pytest.mark.parametrize("value", [None, [], [TRIPS]])
+def test_missing_null_and_string_lists_are_valid(value: object) -> None:
+    assert has_valid_name_lists({"uuid": U1})
+    assert has_valid_name_lists(dict.fromkeys(LIST_FIELDS, value))
