@@ -487,6 +487,10 @@ class ImmichClient:
             if strict:
                 raise ImmichApiError(f"Immich returned malformed search for POST {_SEARCH_PATH}")
             return AssetPage([], None)
+        if not all(isinstance(item, dict) for item in assets["items"]):
+            if strict:
+                raise ImmichApiError(f"Immich returned malformed search for POST {_SEARCH_PATH}")
+            return AssetPage([], None)
         items = [dict(item) for item in assets["items"]]
         return AssetPage(items, self._page_next_token(assets, len(items), size, token))
 
