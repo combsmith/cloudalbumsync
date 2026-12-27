@@ -652,7 +652,7 @@ def _seed_export_signatures(
         if not record.metadata_sig or record.apple_mod_ts < 0.0:
             continue
         for relpath in record.exported_relpaths:
-            if relpath in existing:
+            if relpath in updated:
                 continue
             stamp = manifest.get(relpath)
             if stamp is None:

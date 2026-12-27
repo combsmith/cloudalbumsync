@@ -647,6 +647,19 @@ def test_existing_export_signature_binding_is_not_overwritten(
     assert updated["2024/05/IMG_1.HEIC"] == sentinel["2024/05/IMG_1.HEIC"]
 
 
+def test_shared_relpath_keeps_first_export_signature_binding(cfg: AppConfig) -> None:
+    from cloudalbumsync.legacy_import import _seed_export_signatures
+    from cloudalbumsync.models import FileStatStamp
+
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    stamp = FileStatStamp("a/shared.HEIC", st_ino=1, st_size=2, st_mtime_ns=3)
+    records = [
+        SyncedAssetRecord(uid, 5.0, "sig", ("a/shared.HEIC",), 1.0) for uid in ("u-1", "u-2")
+    ]
+    _seed_export_signatures(cfg.state_dir, {"a/shared.HEIC": stamp}, records)
+    assert load_export_signatures(cfg.state_dir)["a/shared.HEIC"]["uuid"] == "u-1"
+
+
 @pytest.mark.parametrize(
     ("case", "rows", "sizes", "create_xmp"),
     [
