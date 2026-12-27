@@ -146,6 +146,15 @@ class FileStatStamp:
 
 
 @dataclass(frozen=True)
+class SentPhotoRecord:
+    """When a new photo reached the NAS and when a bridge run first saw it in Immich."""
+
+    uuid: str
+    sent_at: float
+    first_seen_at: float | None
+
+
+@dataclass(frozen=True)
 class FileExpectation:
     """Durable post-transfer baseline for one spool file (`xmp_sha256` set only for `.xmp`)."""
 
