@@ -1,4 +1,4 @@
-"""The one table that maps each NAS probe, drift, sidecar, Immich and heartbeat finding to its fix.
+"""The one table that maps each NAS, sidecar, Immich, library scan and heartbeat finding to its fix.
 
 Hints are fixed strings: they name settings such as `nas.remote_path`, never configured values,
 and stay under the 240-character limit of `mcp_safe_text`.
@@ -72,6 +72,53 @@ HINTS: Mapping[str, str] = MappingProxyType(
             "an hourly scan (cron 0 * * * *) in Immich under Administration > Settings > "
             "External Library."
         ),
+        "immich_scan.no_key": (
+            "No usable scan key was found. Store CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY in the "
+            "secrets file (mode 0600) or the Keychain. The everyday key is never used instead."
+        ),
+        "immich_scan.rejected": (
+            "Immich rejected the scan key (HTTP 401). Sign in to Immich as an administrator, "
+            "create a new key with library.read and library.update, and store it as the scan key."
+        ),
+        "immich_scan.missing_permission": (
+            "The scan key lacks each permission listed under missing. Edit the key in Immich "
+            "under Account Settings > API Keys so that it has library.read and library.update."
+        ),
+        "immich_scan.not_admin": (
+            "The scan key has both permissions but does not belong to an administrator (HTTP "
+            "403). Create the key while signed in to Immich as an administrator."
+        ),
+        "immich_scan.not_permitted": (
+            "The scan key is not from an administrator or lacks library.read or library.update "
+            "(HTTP 403). Run `cas doctor --probe-immich` to see which."
+        ),
+        "immich_scan.no_library": (
+            "No Immich external library has an import path that is immich.external_root or a "
+            "folder above it. Compare that setting with the import paths in Immich."
+        ),
+        "immich_scan.several_libraries": (
+            "Several Immich external libraries share the import path that matches "
+            "immich.external_root best. Remove that path from all but one of them."
+        ),
+        "immich_scan.unreachable": (
+            "Immich did not answer. Check that it is running, and check immich.url, the network "
+            "and the certificate."
+        ),
+        "immich_scan.failed": (
+            "The last scan request failed for another reason. Run `cas doctor --probe-immich` to "
+            "test the scan key, and check the Immich server log."
+        ),
+        "immich_scan.error": (
+            "The scan key could not be tested. Check immich.url, that the key has no unusual "
+            "characters, and the Immich server log."
+        ),
+        "immich_scan.not_applicable": (
+            "immich.scan_after_transfer is off, so no scan key is used and none was tested."
+        ),
+        "immich_scan.broad_key": (
+            "The scan key works but allows more than it needs. Create a narrower one with only "
+            "library.read and library.update, store it, and delete the old key in Immich."
+        ),
         "heartbeat.no_url": (
             "No ping URL is stored, so nothing is sent. Store CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL "
             "and CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL in the secrets file or the Keychain."
@@ -115,6 +162,11 @@ def delay_hints(median_seconds: float | None) -> list[dict[str, str]]:
     """Hint for new photos that take more than 2 hours to appear in Immich."""
     slow = median_seconds is not None and median_seconds > SLOW_DELAY_SECONDS
     return _hints(["new_photo_delay.slow"] if slow else [])
+
+
+def scan_hints(code: str) -> list[dict[str, str]]:
+    """Hint for a state of the scan key check or an outcome of the last scan request."""
+    return _hints([] if code in ("ok", "queued") else [f"immich_scan.{code}"])
 
 
 def heartbeat_hints(findings: Iterable[str]) -> list[dict[str, str]]:

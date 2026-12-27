@@ -6,7 +6,9 @@ from typing import get_args
 
 import pytest
 
+from cloudalbumsync.health import ScanKeyState
 from cloudalbumsync.immich import CANARY_WARNINGS
+from cloudalbumsync.library_scan import ScanOutcome
 from cloudalbumsync.models import (
     DriftIssue,
     RemoteDriftResult,
@@ -25,6 +27,9 @@ def test_every_finding_has_exactly_one_hint() -> None:
     expected |= {f"immich_canary.{code}" for code in CANARY_WARNINGS}
     expected |= {f"heartbeat.{code}" for code in ("no_url", "url_unreadable", "rejected")}
     expected.add("new_photo_delay.slow")
+    expected |= {f"immich_scan.{code}" for code in get_args(ScanOutcome) if code != "queued"}
+    expected |= {f"immich_scan.{state}" for state in get_args(ScanKeyState) if state != "ok"}
+    expected.add("immich_scan.broad_key")
     assert set(HINTS) == expected
 
 

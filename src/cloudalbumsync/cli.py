@@ -276,7 +276,8 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Also ask Immich which account the configured API key belongs to and how many photos "
-            "hidden in Apple Photos it shows."
+            "hidden in Apple Photos it shows, and test the scan key if "
+            "immich.scan_after_transfer is on."
         ),
     )
     doc_p.add_argument(

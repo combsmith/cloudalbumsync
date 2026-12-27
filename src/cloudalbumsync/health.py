@@ -15,7 +15,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass, replace
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -47,10 +47,19 @@ from .immich import (
     ExportDbPathIndex,
     ImmichCanary,
     ImmichClient,
+    ImmichLibrary,
     iter_external_assets,
     load_immich_canary,
 )
 from .ledger import ProvenanceLedger
+from .library_scan import (
+    NoMatch,
+    ScanRequest,
+    failure_outcome,
+    find_library,
+    load_scan_request,
+    usable_scan_key,
+)
 from .lock import inspect_lock
 from .models import (
     AppConfig,
@@ -64,7 +73,7 @@ from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .photos_jxa import load_mirror_snapshot, snapshot_watermark
 from .profiles import RESERVED_PROFILE_NAME, ProfileEntry, check_isolation, list_profiles
-from .remediation import canary_hints, delay_hints, heartbeat_hints, probe_hints
+from .remediation import canary_hints, delay_hints, heartbeat_hints, probe_hints, scan_hints
 from .remote_probe import Runner
 from .remote_sample import redact_drift
 from .run_gate import ExportHold, load_export_hold
@@ -87,6 +96,19 @@ from .transfer import LAST_BACKUP_STAMP
 
 LAST_PROBE_CHECK = "last_nas_probe"
 NEW_PHOTO_DELAY = "new_photo_delay"
+LAST_SCAN_REQUEST = "last_scan_request"
+_SCAN_PERMISSIONS = ("library.read", "library.update")
+ScanKeyState = Literal[
+    "ok",
+    "not_applicable",
+    "no_key",
+    "rejected",
+    "missing_permission",
+    "not_admin",
+    "unreachable",
+    "error",
+    NoMatch,
+]
 DASHBOARD_FILE = "dashboard.html"
 # SwiftBar passes the program path to a login shell and quotes it only when it has a space.
 _SHELL_SAFE_PATH_RE = re.compile(r"[A-Za-z0-9._/+@-]+")
@@ -203,11 +225,19 @@ def evaluate_health(
     delay = _load_delay(config, store, now)
     # Informational only: the delay never changes a status.
     delay_details = {} if delay is None else {NEW_PHOTO_DELAY: asdict(delay)}
-    checks |= delay_details
-    bridge_status = "warn" if quarantined_ops > 0 or (canary and canary.warnings) else "ok"
+    scan = load_scan_request(config.state_dir) if config.immich.scan_after_transfer else None
+    scan_details = {} if scan is None else {LAST_SCAN_REQUEST: _scan_details(scan, now)}
+    checks |= delay_details | scan_details
+    bridge_status = (
+        "warn"
+        if quarantined_ops > 0
+        or (canary and canary.warnings)
+        or (scan is not None and scan.needs_attention)
+        else "ok"
+    )
     bridge_summary = (
         f"mode={config.immich.mode}; {len(entries)} ledger rows; "
-        f"{quarantined_ops} quarantined ops; {_fmt_immich(canary, delay, now)}"
+        f"{quarantined_ops} quarantined ops; {_fmt_immich(canary, delay, scan, now)}"
     )
     if config.photos.writeback_disabled_reason:
         bridge_summary += f"; write-back off: {config.photos.writeback_disabled_reason}"
@@ -261,6 +291,7 @@ def evaluate_health(
                 "quarantined_ops": quarantined_ops,
                 "immich_canary": canary_details,
                 **delay_details,
+                **scan_details,
                 "writeback_enabled": config.photos.writeback_enabled,
                 "writeback_disabled_reason": config.photos.writeback_disabled_reason,
             },
@@ -372,12 +403,32 @@ def _fmt_delay(delay: PhotoVisibility | None) -> str:
     return "; ".join(parts)
 
 
-def _fmt_immich(canary: ImmichCanary | None, delay: PhotoVisibility | None, now: float) -> str:
-    """Canary and delay text. SwiftBar and MCP cut long summaries, so a warning comes first."""
-    parts = [_fmt_delay(delay), _fmt_canary(canary, now)]
-    if canary is not None and canary.warnings:
-        parts.reverse()
-    return "; ".join(part for part in parts if part)
+def _scan_details(scan: ScanRequest, now: float) -> dict[str, Any]:
+    # No `state` or `status` key: this is history and must not count as a failed check.
+    return {"outcome": scan.outcome, "age_seconds": max(0.0, now - scan.requested_at)}
+
+
+def _fmt_scan(scan: ScanRequest | None, now: float) -> str:
+    if scan is None:
+        return ""
+    age = _fmt_duration(max(0.0, now - scan.requested_at))
+    return f"scan request: {scan.outcome}, {age} ago"
+
+
+def _fmt_immich(
+    canary: ImmichCanary | None,
+    delay: PhotoVisibility | None,
+    scan: ScanRequest | None,
+    now: float,
+) -> str:
+    """Scan, delay and canary text. SwiftBar and MCP cut long summaries, so warnings come first."""
+    parts = [
+        (scan is not None and scan.needs_attention, _fmt_scan(scan, now)),
+        (False, _fmt_delay(delay)),
+        (canary is not None and bool(canary.warnings), _fmt_canary(canary, now)),
+    ]
+    parts.sort(key=lambda part: not part[0])  # stable: otherwise the order above
+    return "; ".join(text for _, text in parts if text)
 
 
 def _canary_details(canary: ImmichCanary | None, now: float) -> dict[str, Any]:
@@ -458,6 +509,7 @@ def run_doctor(
     checks["heartbeat"] = _heartbeat_check(config)
     if probe_immich:
         checks["immich_account"] = _immich_account_check(config, redact=redact)
+        checks["immich_scan_key"] = _immich_scan_key_check(config)
         checks["hidden_exposure"] = _hidden_exposure_check(config, redact=redact)
     nas_probe = (
         remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
@@ -477,8 +529,12 @@ def run_doctor(
             checks["nas_probe"]["save_problem"] = save_problem
     canary = checks.get("immich_canary", {})
     _add_hints(canary, canary_hints(canary.get("warnings", ())))
-    delay = checks.get(NEW_PHOTO_DELAY, {})
-    _add_hints(delay, delay_hints(delay.get("median_delay_seconds")))
+    if not config.immich.scan_after_transfer:  # with it on, an hourly scan is not needed
+        delay = checks.get(NEW_PHOTO_DELAY, {})
+        _add_hints(delay, delay_hints(delay.get("median_delay_seconds")))
+    if LAST_SCAN_REQUEST in checks:
+        last_scan = checks[LAST_SCAN_REQUEST]
+        _add_hints(last_scan, scan_hints(last_scan["outcome"]))
     report["checks"] = checks
     if redact:
         return dict(_redact_obj(report, _configured_literals(config)))
@@ -562,6 +618,52 @@ def _immich_failure(exc: ImmichApiError, *, denied: str, malformed: str) -> dict
     else:
         state, hint = "error", malformed
     return {"state": state, "hint": hint}
+
+
+def _immich_scan_key_check(config: AppConfig) -> dict[str, Any]:
+    """Doctor entry for the scan key; it holds fixed text only and never requests a scan."""
+    if not config.immich.scan_after_transfer:
+        return _scan_key_entry("not_applicable")
+    api_key = usable_scan_key(config)
+    if api_key is None:
+        return _scan_key_entry("no_key")
+    try:
+        with ImmichClient(
+            config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
+        ) as client:
+            return _test_scan_key(client, config.immich.external_root)
+    except ImmichApiError as exc:
+        outcome = failure_outcome(exc)
+        # Every key may read its own permissions, so a 403 from there is no known problem.
+        return _scan_key_entry(outcome if outcome in ("rejected", "unreachable") else "error")
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return _scan_key_entry("error")
+
+
+def _test_scan_key(client: ImmichClient, external_root: str) -> dict[str, Any]:
+    """Check permissions, administrator and library match; other failures raise."""
+    granted = client.get_api_key_permissions()
+    missing = [] if "all" in granted else [p for p in _SCAN_PERMISSIONS if p not in granted]
+    if missing:
+        return {**_scan_key_entry("missing_permission"), "missing": missing}
+    try:
+        library = find_library(client.list_libraries(), external_root)
+    except ImmichApiError as exc:
+        if exc.status_code == 403:
+            return _scan_key_entry("not_admin")
+        raise
+    if not isinstance(library, ImmichLibrary):
+        return _scan_key_entry(library)
+    check = _scan_key_entry("ok")
+    if not granted <= set(_SCAN_PERMISSIONS):
+        _add_hints(check, scan_hints("broad_key"))
+    return check
+
+
+def _scan_key_entry(state: ScanKeyState) -> dict[str, Any]:
+    check: dict[str, Any] = {"state": state}
+    _add_hints(check, scan_hints(state))
+    return check
 
 
 def _hidden_exposure_check(config: AppConfig, *, redact: bool) -> dict[str, Any]:
