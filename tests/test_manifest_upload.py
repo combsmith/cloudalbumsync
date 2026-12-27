@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -524,28 +525,50 @@ def test_read_remote_manifest_states(
     assert (result.manifest is not None) is (state == "present")
 
 
-def test_oversized_remote_manifest_is_rejected(mac: Mac) -> None:
+@pytest.mark.parametrize(("spare", "state"), [(0, "present"), (-1, "damaged")])
+def test_oversized_remote_manifest_is_rejected(mac: Mac, spare: int, state: str) -> None:
+    # Valid apart from its size, and only one byte too long: `ManifestNas` cuts its answer at
+    # limit + 1, and a cut manifest would be damaged even without the size check.
+    payload = _remote(U3)
+    mac.nas.files[REMOTE] = payload
+    limit = len(payload) + spare
     with (
-        patch("cloudalbumsync.archive_manifest.MAX_MANIFEST_BYTES", 10),
-        patch("cloudalbumsync.transfer.MAX_MANIFEST_BYTES", 10),
-        patch(f"{__name__}.MAX_MANIFEST_BYTES", 10),
+        patch("cloudalbumsync.archive_manifest.MAX_MANIFEST_BYTES", limit),
+        patch(f"{__name__}.MAX_MANIFEST_BYTES", limit),
+        patch(TRUSTED, side_effect=lambda n: f"/usr/bin/{n}"),
     ):
-        mac.nas.files[REMOTE] = b"x" * 100
-        with patch(TRUSTED, side_effect=lambda n: f"/usr/bin/{n}"):
-            result = read_remote_manifest(mac.cfg, runner=mac.nas)
-    assert result.state == "damaged"
-    assert result.manifest is None
+        result = read_remote_manifest(mac.cfg, runner=mac.nas)
+    assert result.state == state
+    assert (result.manifest is not None) is (state == "present")
 
 
-def test_bounded_cat_handles_stream_limits_and_errors(mac: Mac) -> None:
+def test_bounded_cat_stops_a_writer_that_exceeds_the_limit(mac: Mac) -> None:
+    # A valid manifest with trailing JSON whitespace, so only its size is wrong. The padding is
+    # larger than a pipe buffer: the writer is still blocked when the limit is reached.
+    payload = _remote(U3)
+    script = (
+        "import sys, time; "
+        f"sys.stdout.buffer.write({payload!r} + b' ' * 1_000_000); "
+        "sys.stdout.flush(); time.sleep(60)"
+    )
+    timeout = 20.0
+    with (
+        patch("cloudalbumsync.transfer.build_ssh_cmd", return_value=[sys.executable, "-c", script]),
+        patch("cloudalbumsync.transfer.MAX_MANIFEST_BYTES", len(payload)),
+    ):
+        started = time.monotonic()
+        res = read_remote_manifest(mac.cfg, runner=subprocess.run, timeout=timeout)
+        elapsed = time.monotonic() - started
+    assert (res.state, res.manifest) == ("damaged", None)
+    # Without the bounded read or the kill, only the timeout would end the writer.
+    assert elapsed < timeout
+
+
+def test_bounded_cat_handles_stream_errors(mac: Mac) -> None:
     def _run_py(script: str, *, timeout: float = 5.0) -> Any:
         cmd = [sys.executable, "-c", script]
         with patch("cloudalbumsync.transfer.build_ssh_cmd", return_value=cmd):
             return read_remote_manifest(mac.cfg, runner=subprocess.run, timeout=timeout)
-
-    with patch("cloudalbumsync.transfer.MAX_MANIFEST_BYTES", 16):
-        res = _run_py("import sys; sys.stdout.buffer.write(b'x' * 1024)")
-        assert (res.state, res.manifest) == ("damaged", None)
 
     assert _run_py("import time; time.sleep(5)", timeout=0.05).state == "unreachable"
 
