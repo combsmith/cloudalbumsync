@@ -292,6 +292,61 @@ def test_install_preserves_foreign_app_when_restore_path_occupied(
     assert plistlib.loads(plist_data)["CFBundleIdentifier"] == "org.example.other"
 
 
+def test_interrupt_during_identifier_check_restores_bundle(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["menubar", "install", "--no-login-agent"]) == 0
+    before = _tree(mac.app)
+
+    def interrupt(_app_dir: Any, _name: str = menubar_app.APP_NAME) -> bool:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(menubar_app, "_has_own_identifier", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        menubar_app.install_menubar_app(mac.app_dir, login_agent=False)
+    assert _tree(mac.app) == before
+
+
+def test_failed_restore_and_rescue_keep_previous_in_staging(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tempfile
+
+    assert main(["menubar", "install", "--no-login-agent"]) == 0
+    original_build = menubar_app._build_bundle
+    real_rename = os.rename
+    real_mkdtemp = tempfile.mkdtemp
+
+    def build_and_swap_foreign(staging: Path, swiftc: str, cas_program: str) -> Path:
+        built = original_build(staging, swiftc, cas_program)
+        shutil.rmtree(mac.app)
+        _foreign_app(mac)
+        return built
+
+    def rename_with_collision(src: Path, dst: Path) -> None:
+        real_rename(src, dst)
+        if Path(src) == mac.app:
+            (mac.app_dir / "CloudAlbumSync.app").mkdir()
+            (mac.app_dir / "CloudAlbumSync.app" / "other").write_text("busy")
+
+    def fail_rescue(*args: Any, **kwargs: Any) -> str:
+        prefix = kwargs.get("prefix", "")
+        if "kept-" in prefix:
+            raise OSError("permission denied")
+        return str(real_mkdtemp(*args, **kwargs))
+
+    monkeypatch.setattr(menubar_app, "_build_bundle", build_and_swap_foreign)
+    monkeypatch.setattr(os, "rename", rename_with_collision)
+    monkeypatch.setattr(tempfile, "mkdtemp", fail_rescue)
+    assert main(["menubar", "install"]) == 1
+    err = capsys.readouterr().err
+    assert "preserved at" in err
+    staged = list(mac.app_dir.glob(".cas-menubar-*/previous.app"))
+    assert len(staged) == 1
+    plist_data = (staged[0] / "Contents/Info.plist").read_bytes()
+    assert plistlib.loads(plist_data)["CFBundleIdentifier"] == "org.example.other"
+
+
 def test_install_needs_macos(
     mac: Mac, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -587,6 +642,7 @@ def test_app_actions_are_accepted_by_the_cli() -> None:
 def test_app_never_uses_a_shell() -> None:
     source = SOURCE.read_text(encoding="utf-8")
     assert '["status", "--all", "--json"]' in source
+    assert "changesPause" in source
     for shell in ("/bin/sh", "/bin/bash", "/bin/zsh", "/usr/bin/env", "NSAppleScript"):
         assert shell not in source
 

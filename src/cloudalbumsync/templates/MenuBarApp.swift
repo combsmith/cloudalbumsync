@@ -155,6 +155,13 @@ enum CasAction: CaseIterable {
         case .pauseFourHours, .pauseIndefinitely, .resume: return 15
         }
     }
+
+    var changesPause: Bool {
+        switch self {
+        case .pauseFourHours, .pauseIndefinitely, .resume: return true
+        case .flush, .dashboard: return false
+        }
+    }
 }
 
 /// Reads a pipe to its end on another thread, so that a full pipe never blocks the program.
@@ -312,6 +319,7 @@ final class StatusModel: ObservableObject {
     }
 
     func perform(_ action: CasAction) {
+        if action.changesPause && runningActions.contains(where: \.changesPause) { return }
         guard runningActions.insert(action).inserted else { return }
         actionError = nil
         Task {
@@ -325,6 +333,7 @@ final class StatusModel: ObservableObject {
     /// The actions change only the default configuration. An unknown status disables nothing.
     func isEnabled(_ action: CasAction) -> Bool {
         if runningActions.contains(action) { return false }
+        if action.changesPause && runningActions.contains(where: \.changesPause) { return false }
         guard let summary else { return true }
         guard let profile = summary.defaultProfile else { return false }
         switch action {

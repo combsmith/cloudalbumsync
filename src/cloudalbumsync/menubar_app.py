@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,9 +55,9 @@ def install_menubar_app(app_dir: Path | None = None, *, login_agent: bool = True
         swiftc = _require_swiftc()
         with PinnedDir(target_dir, create=True):
             pass
-        with tempfile.TemporaryDirectory(prefix=".cas-menubar-", dir=target_dir) as staging:
-            built = _build_bundle(Path(staging), swiftc, cas_program)
-            _swap_in(built, app, Path(staging) / "previous.app")
+        with _staging_dir(target_dir) as (staging, previous):
+            built = _build_bundle(staging, swiftc, cas_program)
+            _swap_in(built, app, previous)
         messages = [f"Installed {app}"]
         if login_agent:
             messages += _install_login_agent(app)
@@ -71,8 +72,9 @@ def uninstall_menubar_app(app_dir: Path | None = None) -> list[str]:
         messages = [f"Removed {name}" for name in _remove_login_agent()]
         if state == "installed":
             app = target_dir / APP_NAME
-            with tempfile.TemporaryDirectory(prefix=".cas-menubar-", dir=target_dir) as staging:
-                if _displace_checked(app, Path(staging) / "previous.app", action="uninstall"):
+            with _staging_dir(target_dir) as (_staging, previous):
+                if _displace_checked(app, previous, action="uninstall"):
+                    shutil.rmtree(previous)
                     messages.append(f"Removed {app}")
     return messages or [f"The menu bar app is not installed in {target_dir}."]
 
@@ -247,6 +249,18 @@ def _make_owner_only(app: Path, program: Path) -> None:
         os.chmod(path, 0o700 if path.is_dir() or path == program else 0o600)
 
 
+@contextmanager
+def _staging_dir(target_dir: Path) -> Iterator[tuple[Path, Path]]:
+    """Create a private staging folder; keep it if `previous.app` could not be moved out."""
+    staging = Path(tempfile.mkdtemp(prefix=".cas-menubar-", dir=target_dir))
+    previous = staging / "previous.app"
+    try:
+        yield staging, previous
+    finally:
+        if not os.path.lexists(previous):
+            shutil.rmtree(staging, ignore_errors=True)
+
+
 def _restore_displaced(previous: Path, app: Path) -> str:
     if not os.path.lexists(app):
         try:
@@ -254,10 +268,13 @@ def _restore_displaced(previous: Path, app: Path) -> str:
             return "Nothing was replaced."
         except OSError:
             pass
-    kept = Path(tempfile.mkdtemp(prefix=f".{APP_NAME}.kept-", dir=app.parent))
-    rescue = kept / APP_NAME
-    os.rename(previous, rescue)
-    return f"The unrecognized item was preserved at {rescue}."
+    try:
+        kept = Path(tempfile.mkdtemp(prefix=f".{APP_NAME}.kept-", dir=app.parent))
+        rescue = kept / APP_NAME
+        os.rename(previous, rescue)
+        return f"The unrecognized item was preserved at {rescue}."
+    except OSError:
+        return f"The unrecognized item was preserved at {previous}."
 
 
 def _displace_checked(app: Path, previous: Path, *, action: str) -> bool:
@@ -265,8 +282,12 @@ def _displace_checked(app: Path, previous: Path, *, action: str) -> bool:
     if not os.path.lexists(app):
         return False
     os.rename(app, previous)
-    with PinnedDir(previous.parent) as staged:
-        is_ours = _has_own_identifier(staged, previous.name)
+    try:
+        with PinnedDir(previous.parent) as staged:
+            is_ours = _has_own_identifier(staged, previous.name)
+    except BaseException:
+        _restore_displaced(previous, app)
+        raise
     if not is_ours:
         detail = _restore_displaced(previous, app)
         raise MenuBarError(
@@ -281,9 +302,11 @@ def _swap_in(built: Path, app: Path, previous: Path) -> None:
     replaces = _displace_checked(app, previous, action="install")
     try:
         os.rename(built, app)
-    except OSError:
         if replaces:
-            os.rename(previous, app)
+            shutil.rmtree(previous)
+    except BaseException:
+        if replaces and os.path.lexists(previous):
+            _restore_displaced(previous, app)
         raise
 
 
