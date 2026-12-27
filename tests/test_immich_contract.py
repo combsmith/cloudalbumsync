@@ -246,7 +246,8 @@ def test_answer_fields_follow_the_version() -> None:
         "locked",
     )
     albums = ("GET", "/api/albums")
+    # The owner fields are read only when the server version is unknown, so no version drops them.
     assert "[].ownerId" in _answer(*albums, (2, 7, 5))
-    assert "[].ownerId" not in _answer(*albums, (3, 0, 0))
+    assert "[].ownerId" in _answer(*albums, (3, 0, 0))
     assert _answer(*albums, (3, 0, 0))["[].albumUsers[].role"].values == ("owner",)
     assert _answer("GET", "/api/albums/{id}", (3, 0, 0)) == {}

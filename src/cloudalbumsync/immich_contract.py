@@ -219,24 +219,20 @@ ENDPOINTS: tuple[Endpoint, ...] = (
             ),
             AnswerField(
                 "[].ownerId",
-                "finds the user's own albums; read if the server version is unknown",
-                until=_ALBUM_ANSWER_VERSION,
+                "finds the user's own albums; read only if the server version is unknown",
             ),
             AnswerField(
                 "[].albumUsers",
-                "its first entry is the owner; read if the server version is unknown",
-                since=_ALBUM_ANSWER_VERSION,
+                "its first entry is the owner; read only if the server version is unknown",
             ),
             AnswerField(
                 "[].albumUsers[].role",
-                "confirms that the first entry is the owner",
+                "confirms the first entry is the owner; read only if the server version is unknown",
                 values=("owner",),
-                since=_ALBUM_ANSWER_VERSION,
             ),
             AnswerField(
                 "[].albumUsers[].user.id",
-                "finds the user's own albums; read if the server version is unknown",
-                since=_ALBUM_ANSWER_VERSION,
+                "finds the user's own albums; read only if the server version is unknown",
             ),
         ),
     ),
