@@ -503,8 +503,8 @@ immich:
   # albums and never remove photos from Photos albums, so a removal made in Immich reaches
   # Photos at the next full sweep. 0 makes every run a full sweep.
   full_reconcile_interval_hours: 24
-  # Ask Immich to scan the external library after new photos reach the NAS. This has no effect yet.
-  # It needs a second API key with administrator rights, so that the everyday key above never
+  # Ask Immich to scan the external library after new photos reach the NAS.
+  # This needs a second API key with administrator rights, so that the everyday key above never
   # needs them. Never put that key here. Store it in the secrets file named at the top of this
   # file, as CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY. An environment variable with this name does not
   # reach scheduled (LaunchAgent) runs. Only available with mode "immich_api".
@@ -597,7 +597,7 @@ _CONFIG_HEADER = """# CloudAlbumSync configuration (written by 'cas setup', mode
 # secrets too: store them in the secrets file set as secrets_file below, as
 # CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL and CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL. Environment variables
 # with these names do not reach scheduled (LaunchAgent) runs.
-# immich.scan_after_transfer has no effect yet; its key goes in the secrets file too, as
+# The separate key for immich.scan_after_transfer goes in the secrets file too, as
 # CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY.
 
 """
