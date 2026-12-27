@@ -27,6 +27,8 @@ from .sync_db import is_valid_uuid
 
 _EMBEDDED_UUID8_RE = re.compile(r"_([0-9A-Fa-f]{8})(?:\.[^./]+)?$")
 MAX_ALBUM_SEARCH_PAGES = 10_000
+PEOPLE_PAGE_SIZE = 1000  # largest page `/api/people` accepts
+MAX_PEOPLE_PAGES = 10_000
 MAX_SCAN_ASSETS = 10_000_000  # bounds a scan whose server never stops handing out tokens
 _SEARCH_PATH = "/api/search/metadata"
 _STRUCTURED_SEARCH_VERSION = (3, 2, 0)  # first release with the `filter` + `cursor` body
@@ -224,6 +226,31 @@ class ImmichUser:
     email: str
 
 
+@dataclass(frozen=True)
+class ImmichPerson:
+    """One person in Immich; `name` is empty for an unnamed one."""
+
+    id: str
+    name: str
+
+
+def _parse_people_page(data: object) -> tuple[list[ImmichPerson], bool]:
+    """Return the people of one page and whether another follows; never guess either."""
+    page = data if isinstance(data, dict) else {}
+    rows, has_next = page.get("people"), page.get("hasNextPage")
+    if not isinstance(rows, list) or not isinstance(has_next, bool):
+        raise ImmichApiError("Immich returned a malformed list of people")
+    people: list[ImmichPerson] = []
+    for row in rows:
+        person = row if isinstance(row, dict) else {}
+        # `name` may be null instead of empty, but a missing one is not an unnamed person.
+        person_id, name = person.get("id"), person.get("name", False)
+        if not isinstance(person_id, str) or not person_id or not isinstance(name, str | None):
+            raise ImmichApiError("Immich returned a malformed person")
+        people.append(ImmichPerson(id=person_id, name=name or ""))
+    return people, has_next
+
+
 @dataclass
 class ImmichRequestStats:
     """Running totals of HTTP traffic; `seconds` excludes waits between retries."""
@@ -351,6 +378,34 @@ class ImmichClient:
         if not user_id or not email:
             raise ImmichApiError(f"Immich returned an incomplete user for GET {path}")
         return ImmichUser(id=user_id, name=name, email=email)
+
+    def list_people(self) -> list[ImmichPerson]:
+        """Return the people of the key's account, hidden ones too; needs `person.read`.
+
+        Immich leaves out unnamed people with few faces. A person that moves to a later page
+        while the list is read is returned once.
+        """
+        people: dict[str, ImmichPerson] = {}
+        for page in range(1, MAX_PEOPLE_PAGES + 1):
+            path = f"/api/people?page={page}&size={PEOPLE_PAGE_SIZE}&withHidden=true"
+            try:
+                data = self._request_json("GET", path)
+            except ImmichApiError as exc:
+                if exc.status_code != 403:
+                    raise
+                raise ImmichApiError(
+                    "The Immich API key may not read people. Give it the person.read permission "
+                    "in Immich, then try again.",
+                    status_code=exc.status_code,
+                ) from exc
+            found, has_next = _parse_people_page(data)
+            known = len(people)
+            people.update((person.id, person) for person in found)
+            if not has_next:
+                return list(people.values())
+            if len(people) == known:
+                raise ImmichApiError("Immich returned a page with no new people before the last")
+        raise ImmichApiError(f"Immich list of people exceeded {MAX_PEOPLE_PAGES} pages")
 
     def list_albums(self) -> list[dict[str, Any]]:
         data = self._request_json("GET", "/api/albums")

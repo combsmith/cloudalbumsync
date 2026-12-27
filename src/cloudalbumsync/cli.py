@@ -10,7 +10,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, get_args
@@ -111,8 +111,10 @@ from .models import (
 )
 from .notify import send_notification
 from .pause import DEFAULT_PAUSE_HOURS, clear_pause, save_pause
+from .people import count_people
 from .photos_jxa import (
     apply_jxa_batches,
+    load_saved_snapshot,
     refresh_photos_snapshot,
     run_photokit_removals,
     snapshot_watermark,
@@ -224,6 +226,11 @@ def _build_parser() -> argparse.ArgumentParser:
                 "--plan-stacks",
                 action="store_true",
                 help="Only count the photos that Immich shows more than once; changes nothing.",
+            )
+            p.add_argument(
+                "--plan-people",
+                action="store_true",
+                help="Only count the named people in Apple Photos and Immich; changes nothing.",
             )
             p.add_argument(
                 "--sandbox",
@@ -675,6 +682,13 @@ def _check_plan_stacks_flags(args: argparse.Namespace) -> None:
         raise ConfigError("cas bridge --sandbox needs --plan-stacks")
 
 
+def _check_plan_people_flags(args: argparse.Namespace) -> None:
+    others = ("dry_run", "full_reconcile", "plan_stacks", "sandbox", "forward_albums")
+    if args.plan_people and any(getattr(args, name) for name in others):
+        flags = ", ".join(f"--{name.replace('_', '-')}" for name in others)
+        raise ConfigError(f"--plan-people cannot be combined with any of {flags}")
+
+
 def _stack_report(
     records: Collection[dict[str, Any]],
     unstacked_ids: Collection[str],
@@ -746,6 +760,51 @@ def _plan_library_stacks(config: AppConfig) -> dict[str, Any]:
         requests=requests,
         warnings=(_MATCHED_NOTHING_WARNING,) if matched_nothing else (),
     )
+
+
+def _plan_people(config: AppConfig) -> dict[str, Any]:
+    """Count the named people in the archive and in Immich without changing anything.
+
+    Like `_plan_library_stacks` it takes no lock. Errors leave out paths, and everything that can
+    be checked on this Mac is checked before the first request.
+    """
+    if config.immich.mode != "immich_api":
+        raise ConfigError(
+            f"--plan-people needs immich.mode immich_api, but it is {config.immich.mode}"
+        )
+    advice = "Run `cas sync` (with the same --profile or --config), then try again."
+    export_db = config.state_dir / "export.db"
+    if not export_db.exists():
+        raise CloudAlbumSyncError(f"There is no export.db in state_dir. {advice}")
+    # Read the time before the content: a replacement in between can only overstate the age.
+    saved_at = snapshot_watermark(config.state_dir)
+    snapshot = load_saved_snapshot(config.state_dir)
+    if not snapshot:
+        raise CloudAlbumSyncError(
+            f"The saved Photos snapshot is missing, empty or damaged. {advice}"
+        )
+    persons = {uuid: item.persons for uuid, item in snapshot.items()}
+    if all(names is None for names in persons.values()):
+        raise CloudAlbumSyncError(f"The saved Photos snapshot has no person names. {advice}")
+    try:
+        archived = ExportDbPathIndex.from_export_db_copy(export_db, config.spool.dir).uuids
+    except ImmichApiError as exc:  # its message holds the path
+        raise CloudAlbumSyncError(
+            "export.db in state_dir cannot be read. If an export is running, try again after it."
+        ) from exc
+    api_key = resolve_config_api_key(config)
+    if not api_key:
+        raise CloudAlbumSyncError("Immich API key not configured.")
+    with ImmichClient(
+        config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
+    ) as client:
+        immich_names = [person.name for person in client.list_people()]
+        requests = client.stats.requests
+    return {
+        **asdict(count_people(persons, archived, immich_names)),
+        "snapshot_age_seconds": max(0, int(time.time() - saved_at)),
+        "immich_requests": requests,
+    }
 
 
 def _handle_status(args: argparse.Namespace) -> None:
@@ -1360,6 +1419,9 @@ def _run_command(cfg: AppConfig, args: argparse.Namespace, heartbeats: _RunHeart
     if getattr(args, "plan_stacks", False):
         _print_phase("stack_plan", _plan_library_stacks(cfg))
         return 0
+    if getattr(args, "plan_people", False):
+        _print_phase("people_plan", _plan_people(cfg))
+        return 0
     if getattr(args, "forward_albums", False):
         _handle_forward_albums(cfg)
         return 0
@@ -1441,6 +1503,7 @@ def main(argv: list[str] | None = None) -> int:
             _handle_resume(args)
             return 0
         if args.command == "bridge":
+            _check_plan_people_flags(args)
             _check_plan_stacks_flags(args)
             if args.sandbox:
                 report = _stack_report(SANDBOX_STACK_RECORDS, SANDBOX_UNSTACKED_IDS, sandbox=True)
@@ -1453,7 +1516,8 @@ def main(argv: list[str] | None = None) -> int:
     except CloudAlbumSyncError as exc:
         msg = redact_sensitive_text(str(exc))
         # A dry run, a report and the sandbox have a reader in front of them.
-        silent = any(getattr(args, name, False) for name in ("dry_run", "plan_stacks", "sandbox"))
+        quiet_flags = ("dry_run", "plan_stacks", "plan_people", "sandbox")
+        silent = any(getattr(args, name, False) for name in quiet_flags)
         if args.command in ("sync", "export", "transfer", "flush", "bridge") and not silent:
             send_notification("CloudAlbumSync", f"{args.command} failed: {msg[:160]}")
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -128,6 +128,7 @@
 | `cas flush [--dry-run] [--ignore-pause] [--full-reconcile]` | Run one reconnect drain tick and opportune bridge tick (scheduled every 30 minutes by the LaunchAgent) |
 | `cas bridge [--dry-run] [--full-reconcile]` | Run Phase 3 metadata reconciliation and Photos write-back |
 | `cas bridge --plan-stacks [--sandbox]` | Count the photos that Immich shows more than once, without changing anything (see [below](#counting-duplicates-in-immich)) |
+| `cas bridge --plan-people` | Count the named people in Apple Photos and Immich, without changing anything (see [below](#counting-named-people-in-immich)) |
 | `cas bridge --forward-albums --dry-run` | Show which Immich albums a mirror of your Photos albums would create and fill, without writing to Immich (see [below](#previewing-the-album-mirror)) |
 | `cas pause [--hours N \| --indefinite] [--reason TEXT]` | Hold `sync`, `export` and `flush`, including scheduled runs, for 4 hours, `N` hours, or until `cas resume` |
 | `cas resume` | Clear the saved pause |
@@ -217,6 +218,33 @@ The command only reads: it changes nothing in Immich, Photos or `state_dir`, doe
 | `mixed_favorite` | Only some of the files are favorites in Immich |
 
 Each skipped photo is counted under one reason, the first that applies in this order. `cas` does not create stacks. `--plan-stacks` cannot be combined with `--dry-run` or `--full-reconcile`.
+
+## Counting Named People in Immich
+
+To see whether the names you gave people in Apple Photos arrived in Immich, and whether Immich has duplicates, run:
+
+```bash
+cas bridge --plan-people
+```
+
+The command only reads: it changes nothing in Immich, Photos or `state_dir`, does not open the Photos library, and also works with `photos.writeback_enabled: false`. It needs `immich.mode: immich_api`, and the `export.db` and saved Photos snapshot of an earlier `cas sync`. The Immich API key needs the `person.read` permission, which only this command uses. The output holds counts only, never names, file names, paths or IDs:
+
+| Field in `people_plan` | Meaning |
+| --- | --- |
+| `archived_photos_with_names` | Photos in `export.db` with at least one named person |
+| `distinct_names` | Different names on these photos |
+| `names_in_immich` | How many of these names a person in Immich has |
+| `names_missing_in_immich` | How many of these names nobody in Immich has |
+| `immich_named_people` | People with a name in Immich, including hidden people |
+| `immich_unnamed_people` | People without a name that Immich lists, including hidden people |
+| `duplicate_names_in_immich` | Names that more than one person in Immich has; each name counts once |
+| `snapshot_age_seconds` | Age of the saved Photos snapshot, which the command does not refresh. Names you changed later are not counted |
+| `immich_requests` | Requests sent to Immich, including retries |
+
+- Names are compared as Immich does when it imports faces: upper and lower case are the same, and nothing else is changed. A name whose accents are encoded differently counts as missing, because Immich would create a second person for it.
+- Photos can name a person without knowing where the face is. The sidecar then has the name but no face region, so Immich cannot import it, and the name counts as missing unless it is on a person in Immich for another reason.
+- Immich lists only the people of the account that the API key belongs to, and leaves out unnamed people with few faces. `immich_unnamed_people` is therefore what you can see in Immich, not every group of faces it found.
+- `--plan-people` cannot be combined with `--dry-run`, `--full-reconcile`, `--plan-stacks`, `--forward-albums` or `--sandbox`.
 
 ## Previewing the Album Mirror
 
