@@ -428,6 +428,15 @@ def load_saved_snapshot(state_dir: Path) -> dict[str, PhotoSnapshotItem]:
         return {}
 
 
+def load_snapshot_uuids(state_dir: Path) -> frozenset[str]:
+    """UUIDs (upper case) in the saved snapshot, without refreshing it.
+
+    Unlike `load_saved_snapshot`, this raises if the file is missing (`FileNotFoundError`) or
+    damaged, so that neither looks like a library without photos.
+    """
+    return frozenset(_load_snapshot_file(state_dir))
+
+
 def _parse_album_paths(value: list[list[str]] | None) -> tuple[tuple[str, ...], ...] | None:
     """Keep a missing field (snapshot from an earlier version) distinct from "in no album"."""
     if value is None:

@@ -33,6 +33,7 @@ from .config import (
     render_profile_config,
 )
 from .credentials import resolve_config_api_key, resolve_heartbeat_url
+from .deleted_photos import NO_MANIFEST
 from .exceptions import (
     CloudAlbumSyncError,
     ConfigError,
@@ -283,7 +284,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Also ask Immich which account the configured API key belongs to and how many photos "
-            "hidden in Apple Photos it shows, and test the scan key if "
+            "hidden in or deleted from Apple Photos it shows, and test the scan key if "
             "immich.scan_after_transfer is on."
         ),
     )
@@ -940,8 +941,9 @@ def _handle_restore(args: argparse.Namespace) -> int:
     return 0 if report.sandbox or report.complete else 1
 
 
-# `exposed` (hidden photos visible in Immich) says nothing about macOS permissions.
-_BENIGN_CHECK_STATES = frozenset({"ok", "not_available", "not_applicable", EXPOSED})
+# `exposed` (hidden or deleted photos visible in Immich) and `no_manifest` (nothing transferred yet)
+# say nothing about macOS permissions.
+_BENIGN_CHECK_STATES = frozenset({"ok", "not_available", "not_applicable", EXPOSED, NO_MANIFEST})
 
 
 def _check_failed(value: Any) -> bool:

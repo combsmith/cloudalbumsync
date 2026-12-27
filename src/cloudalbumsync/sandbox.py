@@ -7,6 +7,7 @@ from typing import Any
 
 from .album_paths import AlbumPath
 from .archive_manifest import ArchiveManifest, AssetMetadata, ManifestAsset
+from .deleted_photos import evaluate_deleted
 from .hidden_photos import evaluate_exposure
 from .models import (
     HealthLayerStatus,
@@ -244,6 +245,22 @@ def _sandbox_hidden_exposure() -> dict[str, Any]:
     return exposure.to_check(snapshot_age_seconds=5400)
 
 
+_GONE_UUIDS = tuple(f"00000000-0000-4000-8000-{number:012d}" for number in range(401, 404))
+# The last deleted photo is archived on the NAS but not in Immich.
+_GONE_EXPORTED = frozenset({*_GONE_UUIDS, _VISIBLE_UUID})
+_GONE_RECORDS: tuple[dict[str, Any], ...] = (
+    {"uuid": _GONE_UUIDS[0], "visibility": "timeline"},
+    {"uuid": _GONE_UUIDS[0], "visibility": "hidden"},  # video half of a Live Photo
+    {"uuid": _GONE_UUIDS[1], "visibility": "archive"},
+    {"uuid": _VISIBLE_UUID, "visibility": "timeline"},
+)
+
+
+def _sandbox_deleted_exposure() -> dict[str, Any]:
+    exposure = evaluate_deleted(frozenset(_GONE_UUIDS), _GONE_EXPORTED, _GONE_RECORDS)
+    return exposure.to_check(snapshot_age_seconds=5400)
+
+
 _SANDBOX_DELAY = PhotoVisibility(
     measured_photos=12,
     median_delay_seconds=80_640.0,  # 22.4 hours, typical of Immich's daily scan
@@ -310,5 +327,6 @@ def sandbox_health_report(now_ts: float) -> HealthReport:
             "immich_sample_match_rate": 1.0,
             "last_scan_request": dict(_SANDBOX_SCAN),
             "hidden_exposure": _sandbox_hidden_exposure(),
+            "deleted_exposure": _sandbox_deleted_exposure(),
         },
     )
