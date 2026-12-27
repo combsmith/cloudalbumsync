@@ -1,4 +1,4 @@
-"""One fixed remediation hint per NAS probe, drift, sidecar, Immich canary and heartbeat finding."""
+"""One fixed remediation hint per NAS probe, drift, sidecar, Immich and heartbeat finding."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from cloudalbumsync.models import (
     RemoteProbeResult,
     SidecarCheckResult,
 )
-from cloudalbumsync.remediation import HINTS, canary_hints, probe_hints
+from cloudalbumsync.remediation import HINTS, canary_hints, delay_hints, probe_hints
 from cloudalbumsync.remote_probe import PROBE_STATES
 from cloudalbumsync.sanitizers import mcp_safe_text, redact_sensitive_text
 
@@ -24,6 +24,7 @@ def test_every_finding_has_exactly_one_hint() -> None:
     expected |= {f"drift.{issue}" for issue in get_args(DriftIssue)}
     expected |= {f"immich_canary.{code}" for code in CANARY_WARNINGS}
     expected |= {f"heartbeat.{code}" for code in ("no_url", "url_unreadable", "rejected")}
+    expected.add("new_photo_delay.slow")
     assert set(HINTS) == expected
 
 
@@ -58,3 +59,15 @@ def test_canary_hints() -> None:
         {"finding": f"immich_canary.{code}", "hint": HINTS[f"immich_canary.{code}"]}
         for code in CANARY_WARNINGS
     ]
+
+
+@pytest.mark.parametrize(("median", "slow"), [(None, False), (7200.0, False), (7200.1, True)])
+def test_delay_hint_needs_more_than_two_hours(median: float | None, slow: bool) -> None:
+    findings = [h["finding"] for h in delay_hints(median)]
+    assert findings == (["new_photo_delay.slow"] if slow else [])
+
+
+def test_delay_hint_names_the_schedule_and_where_to_set_it() -> None:
+    hint = HINTS["new_photo_delay.slow"]
+    assert "hourly" in hint
+    assert "Administration > Settings > External Library" in hint

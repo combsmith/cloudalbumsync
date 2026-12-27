@@ -187,6 +187,31 @@ A full sweep also runs when there is no usable saved state, when the Immich serv
 
 `jsonl_queue` mode has no sweeps: removals requested through the queue are applied on every run.
 
+## How Long New Photos Take to Appear in Immich
+
+Immich shows a new photo only after it has scanned the external library, by default once a day at midnight. With `immich.mode: immich_api` and write-back on, the `bridge` line of `cas status` shows how long that takes for you:
+
+```text
+new photos visible in Immich after 22.4 h; new photos not seen in Immich yet: 3 (oldest sent 5.2 h ago)
+```
+
+- The first number is the median time between sending a photo to the NAS and the first bridge run that saw it in Immich, for photos first seen in the last 7 days. It is an upper limit: the bridge only looks when it runs, every 30 minutes with the default schedule, so the photo may have appeared earlier.
+- The second part counts sent photos that no bridge run has seen yet. Some may never appear, for example because of an exclusion pattern in Immich. They stay in this count until their record expires, 30 days after they were sent.
+- Neither number changes a health status, and showing them sends no request to Immich. The exact values are under `new_photo_delay` in `cas status --json`, `cas doctor` and MCP `cas_health_status`.
+
+### Scanning every hour
+
+When the median is above 2 hours, `cas doctor` suggests an hourly scan. `cas` needs no additional key for this. Set it in Immich in one of two ways:
+
+- As an administrator, open **Administration > Settings > External Library** and change the cron expression of the periodic scan from `0 0 * * *` to `0 * * * *`.
+- On Immich 4 and later, you can instead set this environment variable for the Immich server and restart it. The setting is then locked in the web interface.
+
+  ```bash
+  IMMICH_CONFIG_LIBRARY_SCAN_CRON_EXPRESSION="0 * * * *"
+  ```
+
+Immich measured scans of unchanged libraries in 4.0.0 as up to 14 times faster than in 3.4.2. Older versions can also scan every hour, but each scan of a large library takes longer.
+
 ## Counting Duplicates in Immich
 
 An edited or RAW photo is exported as several files, and Immich shows each file as its own timeline item. To see how many photos this affects, run:

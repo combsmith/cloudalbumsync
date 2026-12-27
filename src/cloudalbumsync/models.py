@@ -155,6 +155,16 @@ class SentPhotoRecord:
 
 
 @dataclass(frozen=True)
+class PhotoVisibility:
+    """How long new photos took to be seen in Immich, and how many are not seen yet."""
+
+    measured_photos: int
+    median_delay_seconds: float | None
+    not_seen_photos: int
+    oldest_not_seen_seconds: float | None
+
+
+@dataclass(frozen=True)
 class FileExpectation:
     """Durable post-transfer baseline for one spool file (`xmp_sha256` set only for `.xmp`)."""
 
