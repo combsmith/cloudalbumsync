@@ -26,7 +26,7 @@ Read from the source of osxphotos v0.78.3 and Immich v4.0.1, not tested on a run
 
 Two earlier decisions also apply:
 
-- The manifest reader refuses unknown fields ([ADR-0006](0006-archive-manifest-and-restore-check.md)). A new field needs a new `schema_version`, which the current release cannot read.
+- The manifest reader refuses unknown fields ([ADR-0006](0006-archive-manifest-and-restore-check.md)). A new field needs a new `schema_version`; older releases refuse a newer version (`ArchiveManifestVersionError`), while newer releases keep reading earlier versions with their own fields.
 - Hidden photos are not added to mirrored albums ([ADR-0007](0007-forward-album-mirror.md), D8). This is currently a proposed default pending confirmation in phase 2 measurement, so it may be revisable with the hidden photos policy.
 
 ## Decision
