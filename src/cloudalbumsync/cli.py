@@ -131,7 +131,7 @@ from .profiles import (
     profile_config_path,
     profile_from_config_path,
 )
-from .reconciler import reconcile_operations
+from .reconciler import has_valid_name_lists, reconcile_operations
 from .remote_probe import load_saved_probe, probe_remote, save_probe
 from .restore_check import render_report
 from .restore_verify import verify_archive
@@ -402,7 +402,12 @@ def _run_bridge_phase(
     )
     # An incremental tick without a changed asset is normal and says nothing about the library.
     matched_nothing = not incremental and _scan_matched_nothing(config, asset_records)
-    warnings = _bridge_warnings(config, unverified_albums, matched_nothing=matched_nothing)
+    warnings = _bridge_warnings(
+        config,
+        unverified_albums,
+        matched_nothing=matched_nothing,
+        malformed_records=sum(not has_valid_name_lists(rec) for rec in asset_records),
+    )
     if dry_run:
         return BridgeRunResult(
             status="dry_run",
@@ -464,7 +469,11 @@ def _scan_matched_nothing(config: AppConfig, records: list[dict[str, object]]) -
 
 
 def _bridge_warnings(
-    config: AppConfig, unverified_albums: frozenset[str], *, matched_nothing: bool = False
+    config: AppConfig,
+    unverified_albums: frozenset[str],
+    *,
+    matched_nothing: bool = False,
+    malformed_records: int = 0,
 ) -> tuple[str, ...]:
     warnings: list[str] = []
     if config.immich.expect_readonly_mount:
@@ -477,6 +486,11 @@ def _bridge_warnings(
         )
     if matched_nothing:
         warnings.append(_MATCHED_NOTHING_WARNING)
+    if malformed_records:
+        warnings.append(
+            f"Skipped {malformed_records} metadata queue record(s) whose album or keyword fields "
+            "are not lists of strings; no album removals were planned for their photos."
+        )
     return tuple(warnings)
 
 

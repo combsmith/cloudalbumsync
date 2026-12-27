@@ -132,6 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Photos snapshot no longer fails when a photo is in both an album without a title and an album with one (#154).
 - `cas doctor --probe-immich` accepts an Immich account whose name is null, which Immich v5 returns instead of an empty string. `immich_account` stays `ok` and shows an empty name (#221).
 - The Immich mount canary now asks the server only for offline assets under `immich.external_root` (except when it is `/` or contains non-ASCII characters or a backslash). Before, 1,000 or more offline assets of another library could hide those of this library or keep the canary at `unknown` (#254).
+- A `jsonl_queue` record whose `albums`, `add_albums`, `remove_albums`, `keywords` or `add_keywords` is not a list of strings no longer removes the album it names or stops the whole reconcile. The record is skipped, no album is removed from its photo in that run, and the bridge warnings give the number of skipped records (#264).
 
 ## [0.1.0] - 2026-12-23
 
