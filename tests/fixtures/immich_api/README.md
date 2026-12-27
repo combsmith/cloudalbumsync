@@ -29,6 +29,6 @@ Each file comes from `open-api/immich-openapi-specs.json` in [immich-app/immich]
 
 2. Run `python scripts/immich_api_fixture.py /tmp/immich-openapi-specs.json`. The script makes no network request. It refuses pre-releases and anything it does not understand, and replaces an existing file only with `--force`.
 3. Add a row to the table above. If the release is the newest, also raise `NEWEST_TESTED_VERSION` in `immich_contract.py`.
-4. Run `pytest tests/test_immich_api_corpus.py`.
+4. Run `pytest tests/test_immich_api_corpus.py tests/test_immich_shapes.py`. The second file runs the bridge against a server of each release here.
 
 Never edit a file by hand. If a file fails the check, fix the client or the contract. After adding a field to the contract, generate every file again with `--force` from the tags above.
