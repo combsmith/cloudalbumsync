@@ -401,12 +401,15 @@ class ImmichClient:
         path = "/api/users/me"
         data = self._request_json("GET", path)
         user = data if isinstance(data, dict) else {}
-        user_id, name, email = user.get("id"), user.get("name"), user.get("email")
-        if not (isinstance(user_id, str) and isinstance(name, str) and isinstance(email, str)):
+        # `name` may be null instead of empty, but a missing one is not an Immich account.
+        user_id, name, email = user.get("id"), user.get("name", False), user.get("email")
+        if not (
+            isinstance(user_id, str) and isinstance(name, str | None) and isinstance(email, str)
+        ):
             raise ImmichApiError(f"Immich returned a malformed user for GET {path}")
         if not user_id or not email:
             raise ImmichApiError(f"Immich returned an incomplete user for GET {path}")
-        return ImmichUser(id=user_id, name=name, email=email)
+        return ImmichUser(id=user_id, name=name or "", email=email)
 
     def get_api_key_permissions(self) -> frozenset[str]:
         """Return the permissions of the API key itself, which every key may ask for.

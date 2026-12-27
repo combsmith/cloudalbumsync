@@ -141,6 +141,10 @@ def test_valid_key_shows_the_account(tmp_path: Path, capsys: pytest.CaptureFixtu
         (_answer(200, []), "error", "immich.url"),
         (_answer(200, {**USER, "email": None}), "error", "immich.url"),
         (_answer(200, {**USER, "id": ""}), "error", "immich.url"),
+        (_answer(200, {**USER, "id": None}), "error", "immich.url"),
+        (_answer(200, {k: v for k, v in USER.items() if k != "name"}), "error", "immich.url"),
+        (_answer(200, {**USER, "name": 7}), "error", "immich.url"),
+        (_answer(200, {**USER, "name": False}), "error", "immich.url"),
         (_raise(httpx.ConnectError("refused")), "unreachable", "immich.url"),
         (_raise(httpx.ReadTimeout("slow")), "unreachable", "immich.url"),
         (_raise(httpx.LocalProtocolError(f"Illegal header value {KEY}")), "error", "API key"),
@@ -155,6 +159,23 @@ def test_failure_states(
     assert check["state"] == state
     assert hint in check["hint"]
     assert KEY not in printed
+
+
+@pytest.mark.parametrize("flags", [(), ("--redact",)])
+def test_null_name_is_an_empty_name(
+    flags: tuple[str, ...], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Immich v5 returns null where older versions return an empty string."""
+    config = _config(tmp_path)
+    empty, _ = _doctor(config, _answer(200, {**USER, "name": ""}), capsys, *flags)
+    check, printed = _doctor(config, _answer(200, {**USER, "name": None}), capsys, *flags)
+    assert check["state"] == "ok"
+    assert check == empty
+    if flags:
+        assert set(check) == {"state", "hint", "fingerprint"}
+        assert EMAIL not in printed
+    else:
+        assert (check["name"], check["email"]) == ("", EMAIL)
 
 
 def test_key_that_cannot_be_a_header(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
