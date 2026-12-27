@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
-from cloudalbumsync._safe_io import resolve_trusted_binary
+from cloudalbumsync._safe_io import PinnedDir, resolve_trusted_binary
 from cloudalbumsync.canary import open_photos_sqlite_readonly
 from cloudalbumsync.exceptions import CloudAlbumSyncError, TCCPermissionError, UnsafePathError
 from cloudalbumsync.photos_contract import read_photos_model_version
@@ -214,12 +214,29 @@ def check_file(originals: Path, original: MainOriginal) -> str:
     relative = _relative_path(original)
     if relative is None:
         return "unsafe_path"
+    root = PinnedDir(originals)
     try:
-        mode = os.lstat(originals / relative).st_mode
+        parts = relative.split(os.sep)
+        current = root
+        try:
+            for component in parts[:-1]:
+                next_dir = current.subdir(component)
+                if current is not root:
+                    current.close()
+                current = next_dir
+            stat_result = current.lstat(parts[-1])
+            if stat_result is None:
+                return "missing"
+            mode = stat_result.st_mode
+        finally:
+            if current is not root:
+                current.close()
     except (FileNotFoundError, NotADirectoryError):
         return "missing"
     except OSError:
         return "unreadable"
+    finally:
+        root.close()
     return "present" if stat.S_ISREG(mode) else "not_a_file"
 
 

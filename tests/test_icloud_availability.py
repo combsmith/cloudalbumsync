@@ -266,15 +266,16 @@ def test_unsafe_path_is_never_looked_up(
     name: object,
 ) -> None:
     library.add(on_disk=False, ZDIRECTORY=directory, ZFILENAME=name)
-    looked_up: list[str] = []
-    real_lstat = os.lstat
+    looked_up: list[int] = []
+    real_stat = os.stat
 
-    def lstat(path: Any, **kwargs: Any) -> os.stat_result:
-        if str(path).startswith(f"{library.originals}{os.sep}") or "secret" in str(path):
-            looked_up.append(str(path))
-        return real_lstat(path, **kwargs)
+    def stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        # PinnedDir uses dir_fd, which indicates a safe lookup.
+        if "dir_fd" in kwargs:
+            looked_up.append(1)
+        return real_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(os, "stat", stat)
     assert _files(_report(library, capsys)) == {(1, "unsafe_path"): 1}
     assert looked_up == []
     library.add()
