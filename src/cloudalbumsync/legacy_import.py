@@ -474,10 +474,24 @@ def _install_export_db(source: Path, state: Path) -> None:
     finally:
         os.close(fd)
     with PinnedDir(source.parent) as staged, PinnedDir(state) as pinned:
-        # SQLite would apply the log of the replaced database to the new one.
-        for suffix in (*_SQLITE_SIDE_FILES, "-shm"):
-            pinned.unlink(EXPORT_DB_FILE + suffix)
-        os.replace(source.name, EXPORT_DB_FILE, src_dir_fd=staged.fd, dst_dir_fd=pinned.fd)
+        # Move side files aside before replacing so a failed replace can restore them,
+        # while a succeeded replace never lets SQLite replay the old WAL onto the new DB.
+        backed_up: list[tuple[str, str]] = []
+        try:
+            for suffix in (*_SQLITE_SIDE_FILES, "-shm"):
+                name = EXPORT_DB_FILE + suffix
+                if pinned.lstat(name) is not None:
+                    backup = f".{name}.{os.getpid()}.bak"
+                    os.replace(name, backup, src_dir_fd=pinned.fd, dst_dir_fd=pinned.fd)
+                    backed_up.append((name, backup))
+            os.replace(source.name, EXPORT_DB_FILE, src_dir_fd=staged.fd, dst_dir_fd=pinned.fd)
+        except OSError:
+            for name, backup in backed_up:
+                with contextlib.suppress(OSError):
+                    os.replace(backup, name, src_dir_fd=pinned.fd, dst_dir_fd=pinned.fd)
+            raise
+        for _name, backup in backed_up:
+            pinned.unlink(backup)
 
 
 # --- Private copies --------------------------------------------------------------------------
@@ -544,7 +558,7 @@ def _with_mod_ts(
     """Fill in the modification times that the legacy snapshot does not have."""
     items = dict(snapshot.items)
     for uid in snapshot.without_mod_ts:
-        known = photoinfo.get(uid) or saved.get(uid)
+        known = saved.get(uid) or photoinfo.get(uid)
         if known is not None:
             items[uid] = replace(items[uid], mod_ts=known[0])
     return items

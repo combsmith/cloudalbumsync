@@ -706,3 +706,55 @@ def test_invalid_utf8_sqlite_error_is_content_free(cfg: AppConfig, tmp_path: Pat
     with pytest.raises(CloudAlbumSyncError, match="--export-db") as exc_info:
         run_migrate(cfg, MigrateInputs(export_db=export_db))
     assert "PrivateFilename" not in str(exc_info.value)
+
+
+def test_install_export_db_restores_wal_on_replace_failure(cfg: AppConfig, tmp_path: Path) -> None:
+    from cloudalbumsync.legacy_import import _install_export_db
+
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    wal_path = cfg.state_dir / "export.db-wal"
+    wal_path.write_bytes(b"existing-wal")
+    source = tmp_path / "new.db"
+    source.write_bytes(b"new-db")
+
+    def fail_replace(*_args: Any, **_kwargs: Any) -> None:
+        if _args[1] == "export.db":
+            raise OSError("EXDEV")
+        real_replace(*_args, **_kwargs)
+
+    real_replace = os.replace
+    with (
+        patch("cloudalbumsync.legacy_import.os.replace", side_effect=fail_replace),
+        pytest.raises(OSError, match="EXDEV"),
+    ):
+        _install_export_db(source, cfg.state_dir)
+    assert wal_path.read_bytes() == b"existing-wal"
+
+
+def test_existing_saved_mod_ts_wins_over_legacy_photoinfo(cfg: AppConfig, tmp_path: Path) -> None:
+    existing_ts = MODIFIED_TS + 3600.0
+    snapshot_file = cfg.state_dir / SNAPSHOT_FILE
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_file.write_text(
+        json.dumps(
+            {
+                _uuid(1): {
+                    "uuid": _uuid(1),
+                    "original_filename": _name(1),
+                    "date": DATE,
+                    "albums": [],
+                    "keywords": [],
+                    "favorite": False,
+                    "mod_ts": existing_ts,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    export_db = _export_db(tmp_path / "legacy.db", {_rel(1): 1}, info={1: _photoinfo(1)})
+    row = _snapshot_row(1)
+    row.pop("mod_ts")
+    legacy_snap = _jsonl(tmp_path / "snap.jsonl", [row])
+    run_migrate(cfg, MigrateInputs(export_db=export_db, snapshot_jsonl=legacy_snap))
+    confirmed = ProvenanceLedger(cfg.state_dir).load_confirmed_snapshot()
+    assert confirmed[_uuid(1)].mod_ts == existing_ts
