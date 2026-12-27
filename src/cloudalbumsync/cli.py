@@ -101,6 +101,7 @@ from .launchd import (
     uninstall_launchd_agents,
 )
 from .ledger import ProvenanceLedger
+from .library_scan import request_scan_after_transfer
 from .lock import RunLock, RunSlot
 from .models import (
     AppConfig,
@@ -1368,6 +1369,8 @@ def _run_phases(
             tx_res = run_transfer(cfg, store, library_uuid=lib_uuid, dry_run=dry_run)
             emit("transfer", tx_res.to_dict())
             lock.heartbeat()
+            if not dry_run:
+                request_scan_after_transfer(cfg, tx_res)
             if command == "transfer":
                 return True
 
