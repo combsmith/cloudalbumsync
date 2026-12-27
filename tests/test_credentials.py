@@ -13,15 +13,19 @@ import pytest
 from cloudalbumsync import credentials
 from cloudalbumsync.credentials import (
     ENV_API_KEY,
+    ENV_SCAN_API_KEY,
     ERR_SEC_INTERACTION_NOT_ALLOWED,
     HEARTBEAT_URL_VARS,
     HeartbeatJob,
     _read_macos_keychain,
+    resolve_config_api_key,
     resolve_heartbeat_url,
     resolve_immich_api_key,
+    resolve_scan_api_key,
 )
 from cloudalbumsync.exceptions import CredentialError, UnsafePathError
 from cloudalbumsync.models import AppConfig, ImmichConfig, NasConfig, PhotosConfig, SpoolConfig
+from cloudalbumsync.profiles import profile_keychain_account
 
 
 def test_resolve_from_env_first(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -125,7 +129,7 @@ def _store_in_file(config: AppConfig, text: str) -> None:
 def keychain(monkeypatch: pytest.MonkeyPatch) -> Stored:
     """Replace the macOS Keychain with a dict, and clear the variables and `keyring`."""
     items: Stored = {}
-    for variable in HEARTBEAT_URL_VARS.values():
+    for variable in (*HEARTBEAT_URL_VARS.values(), ENV_API_KEY, ENV_SCAN_API_KEY):
         monkeypatch.delenv(variable, raising=False)
     monkeypatch.setattr(
         credentials,
@@ -317,3 +321,174 @@ def test_keychain_failure_speaks_of_the_ping_url(
     assert HEARTBEAT_URL_VARS["sync"] in message
     assert "secrets.archive.env" in message
     assert "API key" not in message
+
+
+# --------------------------------------------------------------------------- scan key
+
+SCAN_ACCOUNT = ("cloudalbumsync", "library-scan")
+BRIDGE_ACCOUNT = ("cloudalbumsync", "immich")
+
+
+def _with_account(config: AppConfig, account: str) -> AppConfig:
+    return replace(config, immich=replace(config.immich, keychain_account=account))
+
+
+def test_scan_key_sources_are_tried_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keychain: Stored, keyring_items: Stored
+) -> None:
+    assert ENV_SCAN_API_KEY == "CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY"
+    config = _config(tmp_path.resolve())
+    assert resolve_scan_api_key(config) is None
+    keyring_items[SCAN_ACCOUNT] = "fake-keyring"
+    assert resolve_scan_api_key(config) == "fake-keyring"
+    keychain[SCAN_ACCOUNT] = "fake-keychain"
+    assert resolve_scan_api_key(config) == "fake-keychain"
+    _store_in_file(config, f"{ENV_API_KEY}=fake-bridge\n{ENV_SCAN_API_KEY}=fake-file\n")
+    assert resolve_scan_api_key(config) == "fake-file"
+    monkeypatch.setenv(ENV_SCAN_API_KEY, " ")
+    assert resolve_scan_api_key(config) == "fake-file"
+    monkeypatch.setenv(ENV_SCAN_API_KEY, "fake-env\n")
+    assert resolve_scan_api_key(config) == "fake-env"
+
+
+def test_scan_key_of_a_named_profile_is_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keychain: Stored
+) -> None:
+    root = tmp_path.resolve()
+    default, archive = _config(root), _config(root, profile="archive")
+    monkeypatch.setenv(ENV_SCAN_API_KEY, "fake-env")
+    keychain[SCAN_ACCOUNT] = "fake-default"
+    keychain["cloudalbumsync", "library-scan-family"] = "fake-family"
+    _store_in_file(default, f"{ENV_SCAN_API_KEY}=fake-default-file\n")
+    assert resolve_scan_api_key(archive) is None
+    keychain["cloudalbumsync", "library-scan-archive"] = "fake-archive"
+    assert resolve_scan_api_key(archive) == "fake-archive"
+    _store_in_file(archive, f"{ENV_SCAN_API_KEY}=fake-archive-file\n")
+    assert resolve_scan_api_key(archive) == "fake-archive-file"
+    monkeypatch.delenv(ENV_SCAN_API_KEY)
+    _store_in_file(default, "")
+    assert resolve_scan_api_key(default) == "fake-default"
+
+
+def test_a_profile_named_scan_keeps_both_keys_apart(tmp_path: Path, keychain: Stored) -> None:
+    root = tmp_path.resolve()
+    account = profile_keychain_account("scan")
+    scan = _with_account(_config(root, profile="scan"), account)
+    keychain[SCAN_ACCOUNT] = "fake-default-scan"
+    assert resolve_config_api_key(scan) is None
+    assert resolve_scan_api_key(scan) is None
+    keychain["cloudalbumsync", account] = "fake-bridge"
+    assert resolve_scan_api_key(scan) is None
+    keychain["cloudalbumsync", "library-scan-scan"] = "fake-scan"
+    assert resolve_config_api_key(scan) == "fake-bridge"
+    assert resolve_scan_api_key(scan) == "fake-scan"
+    assert resolve_scan_api_key(_config(root)) == "fake-default-scan"
+
+
+@pytest.mark.parametrize("profile", [None, "archive"])
+def test_scan_key_is_never_replaced_by_the_bridge_key_or_the_helper(
+    profile: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    keychain: Stored,
+    keyring_items: Stored,
+) -> None:
+    config = _config(tmp_path.resolve(), profile=profile, helper="/fake/helper")
+    monkeypatch.setattr(
+        credentials, "_run_credential_helper", lambda *_a: pytest.fail("the helper was run")
+    )
+    for account in ("immich", "immich-archive"):
+        keychain["cloudalbumsync", account] = "fake-bridge"
+        keyring_items["cloudalbumsync", account] = "fake-bridge"
+    _store_in_file(config, f"{ENV_API_KEY}=fake-bridge\n")
+    monkeypatch.setenv(ENV_API_KEY, "fake-bridge")
+    assert resolve_scan_api_key(config) is None
+
+
+def test_bridge_key_lookup_never_returns_the_scan_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, keychain: Stored, keyring_items: Stored
+) -> None:
+    config = _config(tmp_path.resolve())
+    monkeypatch.setenv(ENV_SCAN_API_KEY, "fake-scan")
+    _store_in_file(config, f"{ENV_SCAN_API_KEY}=fake-scan\n")
+    keychain[SCAN_ACCOUNT] = keyring_items[SCAN_ACCOUNT] = "fake-scan"
+    assert resolve_config_api_key(config) is None
+    keychain[BRIDGE_ACCOUNT] = "fake-bridge"
+    assert resolve_config_api_key(config) == "fake-bridge"
+
+
+@pytest.mark.parametrize("account", ["library-scan", "library-scan-archive", "Library-Scan"])
+@pytest.mark.parametrize("profile", [None, "archive"])
+def test_bridge_key_lookup_refuses_a_scan_key_account(
+    profile: str | None, account: str, tmp_path: Path, keychain: Stored
+) -> None:
+    keychain["cloudalbumsync", account] = "fake-scan"
+    config = _with_account(_config(tmp_path.resolve(), profile=profile), account)
+    with pytest.raises(CredentialError, match=r"immich\.keychain_account") as err:
+        resolve_config_api_key(config)
+    assert "fake-scan" not in str(err.value)
+    _store_in_file(config, f"{ENV_API_KEY}=fake-bridge\n")
+    assert resolve_config_api_key(config) == "fake-bridge"  # the account is not used then
+
+
+@pytest.mark.parametrize(
+    ("source", "bad"),
+    [
+        ("env", "fake\nsecret"),
+        ("env", "'fakesecret'"),
+        ("file", "fake\x1bsecret"),
+        ("file", '" fakesecret"'),
+        ("keychain", '"fakesecret"'),
+        ("keychain", "fake\nsecret"),
+        ("keyring", "fakesecret "),
+        ("keyring", "fake\tsecret"),
+        ("keyring", " "),
+    ],
+)
+def test_bad_scan_key_error_names_the_variable_but_not_the_key(
+    source: str,
+    bad: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    keychain: Stored,
+    keyring_items: Stored,
+) -> None:
+    config = _config(tmp_path.resolve())
+    if source == "env":
+        monkeypatch.setenv(ENV_SCAN_API_KEY, bad)
+    elif source == "file":
+        _store_in_file(config, f"{ENV_SCAN_API_KEY}={bad}\n")
+    else:
+        (keychain if source == "keychain" else keyring_items)[SCAN_ACCOUNT] = bad
+    with pytest.raises(CredentialError, match=ENV_SCAN_API_KEY) as err:
+        resolve_scan_api_key(config)
+    assert "fake" not in str(err.value)
+    assert "secret" not in str(err.value)
+    assert "The Immich API key" not in str(err.value)
+
+
+def test_scan_key_lookup_works_without_a_secrets_file_setting(
+    tmp_path: Path, keychain: Stored
+) -> None:
+    config = replace(_config(tmp_path.resolve()), secrets_file=None)
+    assert resolve_scan_api_key(config) is None
+    keychain[SCAN_ACCOUNT] = "fake-scan"
+    assert resolve_scan_api_key(config) == "fake-scan"
+
+
+def test_locked_keychain_error_speaks_of_the_scan_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(ENV_SCAN_API_KEY, raising=False)
+    locked = subprocess.CompletedProcess([], ERR_SEC_INTERACTION_NOT_ALLOWED, "", "")
+    with (
+        patch("cloudalbumsync.credentials.sys.platform", "darwin"),
+        patch(
+            "cloudalbumsync.credentials.resolve_trusted_binary", return_value="/usr/bin/security"
+        ),
+        patch("cloudalbumsync.credentials.subprocess.run", return_value=locked) as run,
+        pytest.raises(CredentialError, match=ENV_SCAN_API_KEY) as err,
+    ):
+        resolve_scan_api_key(_config(tmp_path.resolve(), profile="archive"))
+    assert "library-scan-archive" in run.call_args.args[0]
+    assert "secrets.archive.env" in str(err.value)

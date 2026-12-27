@@ -24,6 +24,7 @@ from cloudalbumsync.config import (
 from cloudalbumsync.exceptions import ConfigError, SystemLibraryMismatchError, UnsafePathError
 from cloudalbumsync.models import (
     ForwardMirrorConfig,
+    ImmichConfig,
     MonitoringConfig,
     NetworkConfig,
     PowerConfig,
@@ -315,6 +316,54 @@ def test_written_configs_document_the_disabled_monitoring_section(text: str) -> 
         "CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL",
     ):
         assert word in comments
+
+
+# --------------------------------------------------------------------------- scan after transfer
+
+
+def _scan_cfg(root: Path, **immich: object) -> Path:
+    settings = starter_settings()
+    settings["immich"].update(immich)
+    return _write_cfg(root / "scan.yaml", yaml.safe_dump(settings))
+
+
+def test_scan_after_transfer_is_off_by_default_and_can_be_turned_on(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    settings = starter_settings()
+    assert settings["immich"].pop("scan_after_transfer") is False
+    assert ImmichConfig().scan_after_transfer is False
+    omitted = load_config(_write_cfg(root / "none.yaml", yaml.safe_dump(settings)))
+    assert omitted.immich.scan_after_transfer is False
+    assert load_config(_scan_cfg(root)).immich == omitted.immich
+    assert load_config(_scan_cfg(root, scan_after_transfer=True)).immich.scan_after_transfer is True
+
+
+@pytest.mark.parametrize("bad", [None, 0, 1, "true", "", [True], {"enabled": True}])
+def test_scan_after_transfer_must_be_a_boolean(tmp_path: Path, bad: object) -> None:
+    with pytest.raises(ConfigError, match=r"immich\.scan_after_transfer must be a YAML boolean"):
+        load_config(_scan_cfg(tmp_path.resolve(), scan_after_transfer=bad))
+
+
+@pytest.mark.parametrize("mode", ["jsonl_queue", "disabled"])
+def test_scan_after_transfer_needs_the_immich_api_mode(tmp_path: Path, mode: str) -> None:
+    root = tmp_path.resolve()
+    other = {"mode": mode, "queue_path": str(root / "queue.jsonl")}
+    config = load_config(_scan_cfg(root, **other, scan_after_transfer=False))
+    assert config.immich.scan_after_transfer is False
+    with pytest.raises(ConfigError, match=r"immich\.scan_after_transfer.*immich_api"):
+        load_config(_scan_cfg(root, **other, scan_after_transfer=True))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [render_default_config(), render_profile_config("archive"), render_config(starter_settings())],
+    ids=["init", "profile-init", "setup"],
+)
+def test_written_configs_turn_scanning_off_and_say_where_the_key_belongs(text: str) -> None:
+    assert yaml.safe_load(text)["immich"]["scan_after_transfer"] is False
+    comments = "\n".join(ln for ln in text.splitlines() if ln.lstrip().startswith("#"))
+    for words in ("CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY", "secrets file", "no effect yet"):
+        assert words in comments
 
 
 # --------------------------------------------------------------------------- write-back default
