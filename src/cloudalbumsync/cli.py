@@ -358,6 +358,9 @@ def _run_bridge_phase(
         stats=stats,
         sweep=sweep,
     )
+    if sweep is not None and not dry_run:
+        # Before any Photos write: these photos are visible in Immich even if a write fails.
+        _record_first_seen(config, asset_records, now_ts=now_ts)
     # Known only now: without a server version, fetching turns an incremental tick into a full one.
     incremental = sweep is not None and not sweep.is_full
     ops = reconcile_operations(
@@ -411,6 +414,17 @@ def _run_bridge_phase(
         immich_request_seconds=round(stats.seconds, 3),
         sweep=sweep.kind if sweep else None,
     )
+
+
+def _record_first_seen(
+    config: AppConfig, records: list[dict[str, object]], *, now_ts: float | None
+) -> None:
+    """Record when new photos were first seen in Immich, without ever failing the bridge."""
+    now = time.time() if now_ts is None else now_ts
+    with contextlib.suppress(OSError, sqlite3.Error):
+        store = SyncStateStore(config.state_dir)
+        store.mark_photos_seen((str(record["uuid"]) for record in records), seen_at=now)
+        store.delete_old_sent_photos(now_ts=now)
 
 
 def _scan_matched_nothing(config: AppConfig, records: list[dict[str, object]]) -> bool:

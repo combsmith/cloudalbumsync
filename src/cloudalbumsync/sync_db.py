@@ -10,18 +10,19 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
 from ._safe_io import PinnedDir, sqlite_ro_uri
 from .exceptions import SkipListAbortError, UnsafePathError
-from .models import FileExpectation, ProblemAssetRecord, SyncedAssetRecord
+from .models import FileExpectation, ProblemAssetRecord, SentPhotoRecord, SyncedAssetRecord
 
 SYNC_STATE_DB_NAME = "sync_state.db"
 SKIP_UUIDS_FILE = "skip_uuids.txt"
 PROBLEM_UUIDS_FILE = "problem_uuids.txt"
 EXPORT_SIGNATURES_FILE = "export_signatures.json"
+SENT_PHOTO_MAX_AGE_SECONDS = 30 * 86400
 BACKOFF_SECONDS: tuple[int, ...] = (3600, 21600, 86400)  # 1h -> 6h -> 24h -> quarantine
 _UUID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
@@ -149,6 +150,11 @@ class SyncStateStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_file_expectations_uuid
                     ON file_expectations (uuid);
+                CREATE TABLE IF NOT EXISTS sent_photos (
+                    uuid TEXT PRIMARY KEY,
+                    sent_at REAL NOT NULL,
+                    first_seen_at REAL
+                );
                 """
             )
         if self.db_path.exists():
@@ -245,9 +251,9 @@ class SyncStateStore:
             )
         return len(expectations)
 
-    def _has_file_expectations_table(self, conn: sqlite3.Connection) -> bool:
+    def _has_table(self, conn: sqlite3.Connection, name: str) -> bool:
         row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'file_expectations'"
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
         ).fetchone()
         return row is not None
 
@@ -257,7 +263,7 @@ class SyncStateStore:
             return {}
         with contextlib.closing(self._connect()) as conn:
             # A read-only store cannot run the schema upgrade; only the absent table is benign.
-            if self.read_only and not self._has_file_expectations_table(conn):
+            if self.read_only and not self._has_table(conn, "file_expectations"):
                 return {}
             rows = conn.execute(
                 "SELECT relpath, uuid, st_size, st_mtime_ns, xmp_sha256, recorded_at "
@@ -271,6 +277,59 @@ class SyncStateStore:
                 st_mtime_ns=int(r["st_mtime_ns"]),
                 xmp_sha256=None if r["xmp_sha256"] is None else str(r["xmp_sha256"]),
                 recorded_at=float(r["recorded_at"]),
+            )
+            for r in rows
+        }
+
+    def add_new_sent_photos(self, records: Sequence[SyncedAssetRecord]) -> None:
+        """Record the send time of each photo that is not in `synced_assets` yet.
+
+        Call this before `upsert_synced_assets`. An existing record keeps its time: a photo sent
+        again after an interrupted run reached the NAS the first time.
+        """
+        if not records:
+            return
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO sent_photos (uuid, sent_at) "
+                "SELECT :uuid, :sent_at "
+                "WHERE NOT EXISTS (SELECT 1 FROM synced_assets WHERE uuid = :uuid)",
+                [{"uuid": r.uuid.upper(), "sent_at": r.synced_at} for r in records],
+            )
+
+    def mark_photos_seen(self, uuids: Iterable[str], *, seen_at: float) -> None:
+        """Set the first-seen time of recorded photos that have none yet."""
+        rows = [(seen_at, uid) for uid in sorted({u.upper() for u in uuids})]
+        if not rows:
+            return
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.executemany(
+                "UPDATE sent_photos SET first_seen_at = ? WHERE uuid = ? AND first_seen_at IS NULL",
+                rows,
+            )
+
+    def delete_old_sent_photos(self, *, now_ts: float) -> None:
+        """Delete records of photos sent more than 30 days ago, seen in Immich or not."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute(
+                "DELETE FROM sent_photos WHERE sent_at < ?", (now_ts - SENT_PHOTO_MAX_AGE_SECONDS,)
+            )
+
+    def list_sent_photos(self) -> dict[str, SentPhotoRecord]:
+        """Return the records keyed by UUID (empty for a read-only database without the table)."""
+        if self.read_only and not self.db_path.is_file():
+            return {}
+        with contextlib.closing(self._connect()) as conn:
+            if self.read_only and not self._has_table(conn, "sent_photos"):
+                return {}
+            rows = conn.execute(
+                "SELECT uuid, sent_at, first_seen_at FROM sent_photos ORDER BY uuid"
+            ).fetchall()
+        return {
+            str(r["uuid"]): SentPhotoRecord(
+                uuid=str(r["uuid"]),
+                sent_at=float(r["sent_at"]),
+                first_seen_at=None if r["first_seen_at"] is None else float(r["first_seen_at"]),
             )
             for r in rows
         }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import json
@@ -1093,6 +1094,13 @@ def update_archive_manifest(
         return failed.status, (failed.warning,)
 
 
+def _record_sent_photos(store: SyncStateStore, records: Sequence[SyncedAssetRecord]) -> None:
+    """Record newly sent photos and drop old records, without ever failing the transfer."""
+    with contextlib.suppress(sqlite3.Error, OSError):
+        store.add_new_sent_photos(records)
+        store.delete_old_sent_photos(now_ts=time.time())
+
+
 def run_transfer(
     config: AppConfig,
     store: SyncStateStore,
@@ -1106,6 +1114,8 @@ def run_transfer(
     warnings = verify_remote_library_marker(config, library_uuid, dry_run=dry_run, runner=runner)
     pre_manifest = capture_spool_manifest(config.spool.dir)
     if not pre_manifest:
+        if not dry_run:
+            _record_sent_photos(store, [])
         manifest_status, manifest_warnings = (
             ("dry_run", ())
             if dry_run
@@ -1160,6 +1170,8 @@ def run_transfer(
     pre_prune_changed = len(changed)
     records = [r for r in records if not changed.intersection(r.exported_relpaths)]
     prior_count = store.synced_count()
+    # Must run first: afterwards every photo is in `synced_assets` and none counts as new.
+    _record_sent_photos(store, records)
     updated = store.upsert_synced_assets(records)
     store.write_skip_and_problem_files(current_signatures=signatures, min_floor=prior_count)
     # Durable NAS baseline must be committed before any spool file is unlinked.
