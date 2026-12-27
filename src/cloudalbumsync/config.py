@@ -104,6 +104,21 @@ def _as_str_tuple(val: Any, label: str) -> tuple[str, ...]:
     return tuple(item for item in val if item)
 
 
+def _check_directory_template(val: Any) -> str:
+    """Return the stripped osxphotos `--directory` template (empty: export by date)."""
+    label = "spool.directory_template"
+    if not isinstance(val, str):
+        raise ConfigError(f"{label} must be a string, got {val!r}")
+    template = val.strip()
+    if template.startswith(("-", "/")):
+        raise ConfigError(f"{label} must be a relative path and not start with '-' or '/'")
+    if "\\" in template or not template.isprintable():
+        raise ConfigError(f"{label} must not contain backslashes or control characters")
+    if any(part.strip() == ".." for part in template.split("/")):
+        raise ConfigError(f"{label} must not contain '..' path components")
+    return template
+
+
 def _parse_spool(raw: dict[str, Any], state_dir: Path, default_dir: Path) -> SpoolConfig:
     spool_dir = _expand_path(raw.get("dir", str(default_dir)), "spool.dir")
     if _paths_overlap(spool_dir, state_dir):
@@ -122,6 +137,7 @@ def _parse_spool(raw: dict[str, Any], state_dir: Path, default_dir: Path) -> Spo
         max_gb=max_gb,
         free_min_gb=free_min_gb,
         filename_template=str(raw.get("filename_template", "{original_name}_{uuid|slice(0:8)}")),
+        directory_template=_check_directory_template(raw.get("directory_template", "")),
         stall_timeout_seconds=max(60, int(raw.get("stall_timeout_seconds", 600))),
         large_video_stall_seconds=max(600, int(raw.get("large_video_stall_seconds", 3600))),
         large_video_threshold_bytes=int(raw.get("large_video_threshold_bytes", 2_000_000_000)),

@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -61,6 +62,21 @@ def test_disk_guard_pauses_cleanly_on_low_space(tmp_path: Path) -> None:
     assert ok is False
     res = run_spool_export(cfg, store)
     assert res.status == "paused_disk_guard"
+
+
+def test_directory_template_replaces_only_export_by_date(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    template = "{created.year}/{created.mm}"
+    custom = replace(cfg, spool=replace(cfg.spool, directory_template=template))
+    with (
+        patch("cloudalbumsync.spool.resolve_trusted_binary", return_value="/opt/osxphotos"),
+        patch("cloudalbumsync.spool.sys.platform", "linux"),
+    ):
+        default_cmd = build_osxphotos_command(cfg)
+        custom_cmd = build_osxphotos_command(custom)
+    assert "--directory" not in default_cmd
+    at = default_cmd.index("--export-by-date")
+    assert custom_cmd == [*default_cmd[:at], "--directory", template, *default_cmd[at + 1 :]]
 
 
 def test_build_osxphotos_command_uses_collision_proof_template(tmp_path: Path) -> None:

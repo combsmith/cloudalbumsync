@@ -60,6 +60,60 @@ def test_load_valid_config_and_default_template(tmp_path: Path) -> None:
     assert isinstance(as_dict["state_dir"], str)
 
 
+def _load_directory_template(root: Path, value: object) -> str:
+    settings = yaml.safe_load(render_default_config())
+    settings["spool"]["directory_template"] = value
+    cfg_file = _write_cfg(root / "config.yaml", yaml.safe_dump(settings))
+    return load_config(cfg_file).spool.directory_template
+
+
+def test_directory_template_defaults_to_empty(tmp_path: Path) -> None:
+    cfg_file = _write_cfg(tmp_path.resolve() / "config.yaml", render_default_config())
+    assert load_config(cfg_file).spool.directory_template == ""
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("{created.year}/{created.mm}", "{created.year}/{created.mm}"),
+        ("  {created.year}  ", "{created.year}"),
+        ("   ", ""),
+        ("Été/{created.year}..{created.mm}", "Été/{created.year}..{created.mm}"),
+    ],
+)
+def test_directory_template_accepts_relative_templates(
+    tmp_path: Path, value: str, expected: str
+) -> None:
+    assert _load_directory_template(tmp_path.resolve(), value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "--library",
+        " -x",
+        "/volume1/{created.year}",
+        "{created.year}\\{created.mm}",
+        "..",
+        "../{created.year}",
+        "{created.year}/../{created.mm}",
+        "{created.year}/..",
+        "{created.year}/ .. /x",
+        "{created.year}\n{created.mm}",
+        "{created.year}\x00",
+        "{created.year}\x1b[31m",
+        "{created.year}\x7f",
+        2026,
+        None,
+        True,
+        ["{created.year}"],
+    ],
+)
+def test_directory_template_rejects_unsafe_values(tmp_path: Path, value: object) -> None:
+    with pytest.raises(ConfigError, match=r"spool\.directory_template"):
+        _load_directory_template(tmp_path.resolve(), value)
+
+
 def test_disjoint_spool_and_state_dir_enforced(tmp_path: Path) -> None:
     root = tmp_path.resolve()
     state_dir = root / "state"

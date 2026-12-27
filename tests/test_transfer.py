@@ -545,6 +545,75 @@ def test_v010_db_upgrade_and_read_only_expectations(tmp_path: Path) -> None:
     assert store.list_file_expectations() == {}
 
 
+def test_dedup_uuids_survive_skip_list_rewrites(tmp_path: Path) -> None:
+    state = tmp_path.resolve() / "state"
+    assert SyncStateStore(state).add_dedup_uuids([U1], now_ts=5.0) == 1
+
+    store = SyncStateStore(state)
+    skip_file = state / SKIP_UUIDS_FILE
+    for _ in range(2):
+        assert store.write_skip_and_problem_files(extra_dedup_uuids=None) == (1, 0)
+        assert skip_file.read_text(encoding="utf-8") == f"{U1}\n"
+    # UUIDs from the caller are added to the stored ones, not saved.
+    assert store.compute_skip_uuids(extra_dedup_uuids={U2}) == [U1, U2]
+    assert store.compute_skip_uuids() == [U1]
+    assert _dump(store.db_path, "dedup_uuids") == [(U1, 5.0)]
+
+
+def test_run_transfer_keeps_dedup_uuids_in_the_skip_list(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    store = SyncStateStore(cfg.state_dir)
+    store.add_dedup_uuids([U2])
+    files = _spool_asset(cfg, {"2026/a_11111111.heic": b"a"})
+    _create_export_db(cfg.state_dir / "export.db", [(U1, str(p), "{}") for p in files.values()])
+    assert _run(cfg, store).synced_uuids_updated == 1
+    skipped = (cfg.state_dir / SKIP_UUIDS_FILE).read_text(encoding="utf-8").splitlines()
+    assert U2 in skipped
+
+
+def test_dedup_uuids_do_not_count_towards_the_safety_floor(tmp_path: Path) -> None:
+    store = SyncStateStore(tmp_path.resolve() / "state")
+    store.add_dedup_uuids([U1, U2])
+    with pytest.raises(SkipListAbortError):
+        store.compute_skip_uuids(min_floor=1)
+
+
+def test_add_dedup_uuids_normalizes_ignores_invalid_and_is_idempotent(tmp_path: Path) -> None:
+    store = SyncStateStore(tmp_path.resolve() / "state")
+    assert store.add_dedup_uuids([]) == 0
+    assert store.add_dedup_uuids(["", "not-a-uuid", f"{U1}/L0/001"]) == 0
+    assert store.dedup_count() == 0
+
+    lower = LIB_UUID.lower()
+    assert store.add_dedup_uuids([f"  {lower}\n", LIB_UUID, "bad", U1], now_ts=1.0) == 2
+    assert store.add_dedup_uuids(iter([lower, U1]), now_ts=9.0) == 0
+    assert store.add_dedup_uuids([U1, U2], now_ts=9.0) == 1
+    assert store.list_dedup_uuids() == {U1, U2, LIB_UUID}
+    assert store.dedup_count() == 3
+    # A repeated import keeps the first time.
+    assert _dump(store.db_path, "dedup_uuids") == [(U1, 1.0), (U2, 9.0), (LIB_UUID, 1.0)]
+    assert set(store.summary()) == {"synced_count", "problem_count", "quarantined_count"}
+
+
+def test_dedup_uuids_on_read_only_and_upgraded_databases(tmp_path: Path) -> None:
+    state = tmp_path.resolve() / "state"
+    _create_v010_db(state)
+    for old in (
+        SyncStateStore(state, read_only=True),
+        SyncStateStore(tmp_path / "absent", read_only=True),
+    ):
+        assert old.list_dedup_uuids() == set()
+        assert old.dedup_count() == 0
+        assert old.compute_skip_uuids() == []
+
+    store = SyncStateStore(state)
+    assert store.dedup_count() == 0
+    store.add_dedup_uuids([U2])
+    reader = SyncStateStore(state, read_only=True)
+    assert reader.list_dedup_uuids() == {U2}
+    assert reader.dedup_count() == 1
+
+
 def test_read_only_corrupt_expectations_schema_still_surfaces(tmp_path: Path) -> None:
     state = tmp_path.resolve() / "state"
     state.mkdir()

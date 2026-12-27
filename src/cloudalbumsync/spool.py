@@ -109,6 +109,8 @@ def build_osxphotos_command(config: AppConfig, *, dry_run: bool = False) -> list
     export_db = config.state_dir / "export.db"
     skip_file = config.state_dir / SKIP_UUIDS_FILE
     problem_file = config.state_dir / PROBLEM_UUIDS_FILE
+    template = config.spool.directory_template
+    layout = ["--directory", template] if template else ["--export-by-date"]
     cmd = [
         osxphotos_bin,
         "export",
@@ -116,7 +118,7 @@ def build_osxphotos_command(config: AppConfig, *, dry_run: bool = False) -> list
         "--library",
         str(config.photos.library_path),
         "--update",
-        "--export-by-date",
+        *layout,
         "--filename",
         config.spool.filename_template,
         "--download-missing",

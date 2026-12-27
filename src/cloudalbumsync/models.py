@@ -21,6 +21,7 @@ class SpoolConfig:
     max_gb: float = 25.0
     free_min_gb: float = 15.0
     filename_template: str = "{original_name}_{uuid|slice(0:8)}"
+    directory_template: str = ""  # empty: osxphotos `--export-by-date` (YYYY/MM/DD)
     stall_timeout_seconds: int = 600
     large_video_stall_seconds: int = 3600
     large_video_threshold_bytes: int = 2_000_000_000
