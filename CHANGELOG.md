@@ -104,6 +104,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Metadata write-back now sends and tracks each album, the favorite and the keyword set of a photo as separate writes. When one fails, the others are still recorded and only the failed one is tried again, and a pending or quarantined write is not repeated when the photo gains another change. Ledger rows and `missing_state.json` files from earlier versions stay valid, and `ops_planned`, `ops_applied` and `ops_missing` still count photos (#64).
 - `cas launchd install` and `uninstall` now use `launchctl bootstrap` / `bootout` instead of `load` / `unload`. Installing again reloads the agents so that changes take effect, which stops a scheduled run in progress, and `install` prints a note when macOS did not load an agent (#70).
 - When the canary finds missing tables or columns, its message now also asks the user to run `cas doctor --schema-fingerprint` and share the result (#81).
+- The offline count of the Immich mount canary now uses the structured `filter` search on Immich 3.2.0 and later, where the old search fields are deprecated, so the warning about a lost mount keeps working if Immich removes them. Older and unknown versions get the same request as before, and the counts do not change (#222).
 
 ### Fixed
 
