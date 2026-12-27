@@ -112,6 +112,9 @@ class FakeNas:
         remote_queue = f"{REMOTE}/queue.jsonl"
         if cmd[-1] == f"cat {remote_queue}":
             return self._answer(cmd, self.queue)
+        if cmd[-1] == f"stat -c %s {remote_queue}":
+            size = len(self.queue.encode("utf-8")) if self.queue else 0
+            return subprocess.CompletedProcess(cmd, 0, str(size), "")
         assert "--whole-file" in cmd
         if cmd[-2] == f"sync@nas.example.invalid:{remote_queue}":
             if self.queue is not None:
@@ -211,7 +214,10 @@ def test_dry_run_reads_the_remote_queue_without_writing(tmp_path: Path) -> None:
     before = _files(tmp_path)
     nas = FakeNas(_jsonl(REMOTE_ROW))
     assert fetch_jsonl_queue_records(cfg, dry_run=True, runner=nas) == ([REMOTE_ROW], ())
-    assert [cmd[-1] for cmd in nas.commands] == [f"cat {REMOTE}/queue.jsonl"]
+    assert [cmd[-1] for cmd in nas.commands] == [
+        f"stat -c %s {REMOTE}/queue.jsonl",
+        f"cat {REMOTE}/queue.jsonl",
+    ]
     assert _files(tmp_path) == before
 
 
@@ -552,7 +558,10 @@ def test_dry_run_bridge_only_reads_from_the_nas(tmp_path: Path) -> None:
     nas = FakeNas(_jsonl(REMOTE_ROW))
     result = _bridge(cfg, nas, dry_run=True)
     assert (result.status, result.ops_planned) == ("dry_run", 1)
-    assert [cmd[-1] for cmd in nas.commands] == [f"cat {REMOTE}/queue.jsonl"]
+    assert [cmd[-1] for cmd in nas.commands] == [
+        f"stat -c %s {REMOTE}/queue.jsonl",
+        f"cat {REMOTE}/queue.jsonl",
+    ]
     assert not _queue(cfg).parent.exists()
 
 
