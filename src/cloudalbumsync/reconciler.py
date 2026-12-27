@@ -14,6 +14,7 @@ from .sync_db import is_valid_uuid
 
 _VIDEO_EXTS = frozenset({".mov", ".mp4", ".m4v"})
 _RAW_EXTS = frozenset({".dng", ".cr2", ".cr3", ".nef", ".arw", ".raf", ".orf", ".rw2"})
+_NAME_LIST_FIELDS = ("albums", "add_albums", "remove_albums", "keywords", "add_keywords")
 
 
 def _as_bool(value: object) -> bool | None:
@@ -113,6 +114,15 @@ def entry_write_keys(entry: LedgerEntry) -> set[tuple[str, str]]:
     return {(entry.uuid, entry.op_hash)} | {(write.uuid, write.op_hash) for write in writes}
 
 
+def _is_name_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(name, str) for name in value)
+
+
+def has_valid_name_lists(rec: dict[str, Any]) -> bool:
+    """True if every album and keyword field is missing, null or a list of strings."""
+    return all(rec.get(key) is None or _is_name_list(rec[key]) for key in _NAME_LIST_FIELDS)
+
+
 def reconcile_operations(
     asset_records: list[dict[str, Any]],
     *,
@@ -129,11 +139,18 @@ def reconcile_operations(
     Album names in `unverified_albums` had membership that could not be read reliably from
     Immich; no operation removes any asset from them (fail closed). `suppress_removals` extends
     that to every album, for runs that did not read all of Immich.
+
+    A record without valid name lists is skipped as a whole. It may have named an album that
+    should stay, so no album removal is planned for its photo either.
     """
     grouped: dict[str, list[dict[str, Any]]] = {}
+    malformed_uuids: set[str] = set()
     for rec in asset_records:
         uid = str(rec.get("uuid", "")).strip().upper()
         if not is_valid_uuid(uid):
+            continue
+        if not has_valid_name_lists(rec):
+            malformed_uuids.add(uid)
             continue
         grouped.setdefault(uid, []).append(rec)
 
@@ -153,7 +170,7 @@ def reconcile_operations(
             written_albums=written_map.get(uid, {}),
             conflict_policy=conflict_policy,
             unverified_albums=unverified_albums,
-            suppress_removals=suppress_removals,
+            suppress_removals=suppress_removals or uid in malformed_uuids,
         )
         if op is None:
             continue
