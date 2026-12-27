@@ -214,6 +214,10 @@ class SyncStateStore:
                     missing_since REAL,  -- NULL: in the library
                     PRIMARY KEY (library_uuid, uuid)
                 );
+                CREATE TABLE IF NOT EXISTS dedup_uuids (
+                    uuid TEXT PRIMARY KEY,
+                    added_at REAL NOT NULL
+                );
                 """
             )
         if self.db_path.exists():
@@ -436,6 +440,38 @@ class SyncStateStore:
             returned=sum(since is not None for uid, (_, since) in known.items() if uid in present),
         )
 
+    def add_dedup_uuids(self, uuids: Iterable[str], *, now_ts: float | None = None) -> int:
+        """Permanently skip photos whose content is already archived under another UUID.
+
+        Invalid UUIDs are ignored. A stored UUID keeps its first time. Returns the number of
+        UUIDs that were not stored before.
+        """
+        now = time.time() if now_ts is None else now_ts
+        rows = [
+            (uid, now) for uid in sorted({u.strip().upper() for u in uuids if is_valid_uuid(u)})
+        ]
+        if not rows:
+            return 0
+        with contextlib.closing(self._connect()) as conn, conn:
+            cur = conn.executemany(
+                "INSERT OR IGNORE INTO dedup_uuids (uuid, added_at) VALUES (?, ?)", rows
+            )
+            return cur.rowcount
+
+    def list_dedup_uuids(self) -> set[str]:
+        """Return the stored UUIDs (empty for a read-only database without the table)."""
+        if self.read_only and not self.db_path.is_file():
+            return set()
+        with contextlib.closing(self._connect()) as conn:
+            if self.read_only and not self._has_table(conn, "dedup_uuids"):
+                return set()
+            rows = conn.execute("SELECT uuid FROM dedup_uuids").fetchall()
+        return {str(r["uuid"]) for r in rows}
+
+    def dedup_count(self) -> int:
+        """Return the number of stored UUIDs (0 for a read-only database without the table)."""
+        return len(self.list_dedup_uuids())
+
     def compute_skip_uuids(
         self,
         current_signatures: dict[str, tuple[float, str]] | None = None,
@@ -443,16 +479,19 @@ class SyncStateStore:
         extra_dedup_uuids: set[str] | None = None,
         min_floor: int | None = None,
     ) -> list[str]:
-        """Emit skip UUIDs only for assets whose Apple mod timestamp and metadata match."""
+        """Emit skip UUIDs only for assets whose Apple mod timestamp and metadata match.
+
+        The UUIDs from `add_dedup_uuids` are always included, whatever their signature.
+        """
         synced = self.list_synced()
         if min_floor is not None and len(synced) < min_floor:
             raise SkipListAbortError(
                 f"Synced asset count ({len(synced)}) dropped below safety floor ({min_floor}); "
                 "refusing to shrink skip list or prune spool."
             )
-        skip: set[str] = set()
-        # Fail closed: without a current Photos signature or bound export signature nothing is
-        # skipped, so edited or unbound assets are re-exported rather than silently frozen.
+        skip = self.list_dedup_uuids()
+        # Fail closed: without a current Photos signature or bound export signature no synced
+        # asset is skipped, so edited or unbound assets are re-exported, not silently frozen.
         for asset_uuid, rec in synced.items():
             if not rec.metadata_sig or rec.apple_mod_ts < 0.0:
                 continue
