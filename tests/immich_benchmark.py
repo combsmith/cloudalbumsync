@@ -14,9 +14,12 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cache
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
+
+if TYPE_CHECKING:
+    from tests.immich_shapes import ImmichShape
 
 BASE_URL = "https://immich.example.invalid"
 EXTERNAL_ROOT = "/ext"
@@ -26,6 +29,8 @@ ALBUM_LIST = "GET /api/albums"
 ALBUM_DETAIL = "GET /api/albums/{id}"
 SEARCH = "POST /api/search/metadata"
 VERSION = "GET /api/server/version"
+USER = "/api/users/me"
+PEOPLE = "/api/people"
 
 AlbumShape = Literal["2.x", "3.x"]
 
@@ -113,6 +118,16 @@ def _library_indexes(spec: LibrarySpec) -> list[int]:
     ]
 
 
+# Fields that only a server with a shape sends.
+_OWNER_ID = "11111111-2222-4333-8444-555555555555"
+_MORE_ASSET_FIELDS = {
+    "isEdited": False,
+    "ownerId": _OWNER_ID,
+    "tags": [{"name": "Lake", "value": "immich:Lake"}],
+    "visibility": "timeline",
+}
+
+
 @dataclass
 class SyntheticImmichServer:
     """In-process Immich answering with the 2.x (`assets`) or 3.x+ (no `assets`) album shape.
@@ -121,6 +136,13 @@ class SyntheticImmichServer:
     the structured `filter` + `cursor` body, which may not be combined with flat fields.
     `edited` gives assets, by timeline index, a newer `updatedAt` than the library has.
     `stacked` holds the timeline indexes that a search with `withStacked: false` leaves out.
+
+    `shape` makes it a server of that release: it sets `version`, rejects request fields the
+    release does not have, noting each in `rejected`, sends complete albums and assets reduced to
+    the fields of the release, and serves `account` and `people`.
+    `offline` holds the paths of offline assets, which are in the trash as in Immich, so only the
+    offline search finds them. Without it that search is rejected.
+    `grown` adds that many members to an album, by its number.
     """
 
     spec: LibrarySpec
@@ -129,21 +151,49 @@ class SyntheticImmichServer:
     requests: Counter[str] = field(default_factory=Counter)
     edited: dict[int, str] = field(default_factory=dict)
     stacked: set[int] = field(default_factory=set)
+    shape: ImmichShape | None = None
+    rejected: list[str] = field(default_factory=list)
+    offline: tuple[str, ...] | None = None
+    grown: dict[int, int] = field(default_factory=dict)
+    account: dict[str, Any] = field(default_factory=dict)
+    people: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.shape is not None:
+            self.version = self.shape.version
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self.handle)
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        if self.shape is None:
+            return self._answer(request)
+        problem = self.shape.rejects(request)
+        if problem is not None:
+            self.rejected.append(f"{request.method} {request.url.path} {problem}")
+            return httpx.Response(404 if problem == "endpoint" else 400)
+        response = self._answer(request)
+        if response.status_code != 200:
+            return response
+        return httpx.Response(200, json=self.shape.reduce(request, response.json()))
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if self.shape is not None and request.method == "GET" and path in (USER, PEOPLE):
+            self.requests[f"GET {path}"] += 1
+            people = {"people": self.people, "hasNextPage": False}
+            return httpx.Response(200, json=self.account if path == USER else people)
         if request.method == "GET" and path == "/api/albums":
             self.requests[ALBUM_LIST] += 1
-            return httpx.Response(200, json=[self.spec.album(n) for n in range(self.spec.albums)])
+            return httpx.Response(200, json=[self._album(n) for n in range(self.spec.albums)])
         if request.method == "GET" and path.startswith("/api/albums/"):
             self.requests[ALBUM_DETAIL] += 1
             return self._album_detail(path.removeprefix("/api/albums/"))
         if request.method == "POST" and path == "/api/search/metadata":
             self.requests[SEARCH] += 1
             body = json.loads(request.content)
+            if self.offline is not None and self._is_offline_search(body):
+                return self._offline_page(self.offline)
             if body.keys() & {"filter", "cursor"}:
                 return self._structured_search(body)
             return self._search(body)
@@ -156,7 +206,26 @@ class SyntheticImmichServer:
 
     def _asset(self, index: int) -> dict[str, Any]:
         asset = self.spec.asset(index)
-        return asset | {"updatedAt": self.edited.get(index, asset["updatedAt"])}
+        asset |= {"updatedAt": self.edited.get(index, asset["updatedAt"])}
+        return asset if self.shape is None else asset | _MORE_ASSET_FIELDS
+
+    def _album_size(self, number: int) -> int:
+        size = self.spec.album_size(number) + self.grown.get(number, 0)
+        return min(size, self.spec.timeline_assets)
+
+    def _album(self, number: int) -> dict[str, Any]:
+        album = self.spec.album(number) | {"assetCount": self._album_size(number)}
+        if self.shape is None:
+            return album
+        album["updatedAt"] = f"2026-12-{25 if number in self.grown else 23}T00:00:00.000Z"
+        album["albumUsers"] = [{"role": "owner", "user": {"id": _OWNER_ID}}]
+        if album["assetCount"]:  # Immich leaves it out for an empty album
+            members = (
+                self._asset(self.spec.album_asset_index(number, position))
+                for position in range(album["assetCount"])
+            )
+            album["lastModifiedAssetTimestamp"] = max(asset["updatedAt"] for asset in members)
+        return album
 
     def _album_number(self, album_id: str) -> int | None:
         try:
@@ -170,13 +239,28 @@ class SyntheticImmichServer:
         number = self._album_number(album_id)
         if number is None:
             return httpx.Response(404)
-        detail = self.spec.album(number)
+        detail = self._album(number)
         if self.album_shape == "2.x":
             detail["assets"] = [
                 self._asset(self.spec.album_asset_index(number, position))
-                for position in range(self.spec.album_size(number))
+                for position in range(self._album_size(number))
             ]
         return httpx.Response(200, json=detail)
+
+    @staticmethod
+    def _is_offline_search(body: dict[str, Any]) -> bool:
+        """Accept only searches that return the trash too, because offline assets are there."""
+        size = body.get("size", 250)
+        return 1 <= size <= MAX_SEARCH_SIZE and body in (
+            {"isOffline": True, "page": 1, "size": size},
+            {"isOffline": True},  # both others are optional
+            {"filter": {"isOffline": {"eq": True}}, "size": size},
+        )
+
+    def _offline_page(self, paths: tuple[str, ...]) -> httpx.Response:
+        asset = self._asset(0)
+        items = [asset | {"id": f"offline-{n}", "originalPath": p} for n, p in enumerate(paths)]
+        return self._page(items)
 
     def _search(self, body: dict[str, Any]) -> httpx.Response:
         page, size = body.get("page", 1), body.get("size", 250)
@@ -202,7 +286,8 @@ class SyntheticImmichServer:
         if found is None:
             return httpx.Response(400)
         indexes, more = found
-        return self._page(indexes, next_page=str(page + 1) if more else None)
+        items = [self._asset(index) for index in indexes]
+        return self._page(items, next_page=str(page + 1) if more else None)
 
     def _structured_search(self, body: dict[str, Any]) -> httpx.Response:
         size, cursor, tree = body.get("size", 250), body.get("cursor", "at-0"), body.get("filter")
@@ -233,7 +318,8 @@ class SyntheticImmichServer:
         if found is None:
             return httpx.Response(400)
         indexes, more = found
-        return self._page(indexes, next_cursor=f"at-{first + size}" if more else None)
+        items = [self._asset(index) for index in indexes]
+        return self._page(items, next_cursor=f"at-{first + size}" if more else None)
 
     def _select(
         self,
@@ -252,7 +338,7 @@ class SyntheticImmichServer:
             number = self._album_number(album_ids[0])
             if number is None or len(album_ids) != 1 or path is not None or since is not None:
                 return None
-            total = self.spec.album_size(number)
+            total = self._album_size(number)
             positions = range(first, min(first + size, total))
             return [self.spec.album_asset_index(number, p) for p in positions], first + size < total
         if path is None and since is None:
@@ -277,11 +363,15 @@ class SyntheticImmichServer:
         return matches[first : first + size], first + size < len(matches)
 
     def _page(
-        self, indexes: list[int], *, next_page: str | None = None, next_cursor: str | None = None
+        self,
+        items: list[dict[str, Any]],
+        *,
+        next_page: str | None = None,
+        next_cursor: str | None = None,
     ) -> httpx.Response:
         assets: dict[str, Any] = {
-            "items": [self._asset(index) for index in indexes],
-            "count": len(indexes),
+            "items": items,
+            "count": len(items),
             "nextPage": next_page,
         }
         if self.version is not None and self.version >= (3, 2, 0):
