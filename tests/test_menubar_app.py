@@ -240,6 +240,58 @@ def test_install_never_replaces_another_app(mac: Mac, capsys: pytest.CaptureFixt
     assert mac.calls == []
 
 
+def test_install_restores_foreign_app_swapped_in_during_build(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["menubar", "install", "--no-login-agent"]) == 0
+    original_build = menubar_app._build_bundle
+    foreign_snapshot: dict[str, bytes | None] = {}
+
+    def build_and_swap_foreign(staging: Path, swiftc: str, cas_program: str) -> Path:
+        built = original_build(staging, swiftc, cas_program)
+        shutil.rmtree(mac.app)
+        _foreign_app(mac)
+        foreign_snapshot.update(_tree(mac.app))
+        return built
+
+    monkeypatch.setattr(menubar_app, "_build_bundle", build_and_swap_foreign)
+    assert main(["menubar", "install"]) == 1
+    assert "no longer recognized" in capsys.readouterr().err
+    assert _tree(mac.app) == foreign_snapshot
+    assert os.listdir(mac.app_dir) == ["CloudAlbumSync.app"]
+    assert not mac.plist.exists()
+
+
+def test_install_preserves_foreign_app_when_restore_path_occupied(
+    mac: Mac, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["menubar", "install", "--no-login-agent"]) == 0
+    original_build = menubar_app._build_bundle
+    real_rename = os.rename
+
+    def build_and_swap_foreign(staging: Path, swiftc: str, cas_program: str) -> Path:
+        built = original_build(staging, swiftc, cas_program)
+        shutil.rmtree(mac.app)
+        _foreign_app(mac)
+        return built
+
+    def rename_with_collision(src: Path, dst: Path) -> None:
+        real_rename(src, dst)
+        if Path(src) == mac.app:
+            (mac.app_dir / "CloudAlbumSync.app").mkdir()
+            (mac.app_dir / "CloudAlbumSync.app" / "other").write_text("busy")
+
+    monkeypatch.setattr(menubar_app, "_build_bundle", build_and_swap_foreign)
+    monkeypatch.setattr(os, "rename", rename_with_collision)
+    assert main(["menubar", "install"]) == 1
+    err = capsys.readouterr().err
+    assert "preserved at" in err
+    kept = list(mac.app_dir.glob(".CloudAlbumSync.app.kept-*"))
+    assert len(kept) == 1
+    plist_data = (kept[0] / "CloudAlbumSync.app/Contents/Info.plist").read_bytes()
+    assert plistlib.loads(plist_data)["CFBundleIdentifier"] == "org.example.other"
+
+
 def test_install_needs_macos(
     mac: Mac, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

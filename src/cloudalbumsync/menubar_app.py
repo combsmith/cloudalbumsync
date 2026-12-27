@@ -153,10 +153,10 @@ def _bundle_state(app_dir: Path) -> BundleState:
         return "not_recognized"
 
 
-def _has_own_identifier(app_dir: PinnedDir) -> bool:
+def _has_own_identifier(app_dir: PinnedDir, name: str = APP_NAME) -> bool:
     try:
         with (
-            app_dir.subdir(APP_NAME) as app,
+            app_dir.subdir(name) as app,
             app.subdir("Contents") as contents,
             contents.open_bytes("Info.plist") as handle,
         ):
@@ -247,11 +247,32 @@ def _make_owner_only(app: Path, program: Path) -> None:
         os.chmod(path, 0o700 if path.is_dir() or path == program else 0o600)
 
 
+def _restore_displaced(previous: Path, app: Path) -> str:
+    if not os.path.lexists(app):
+        try:
+            os.rename(previous, app)
+            return "Nothing was replaced."
+        except OSError:
+            pass
+    kept = Path(tempfile.mkdtemp(prefix=f".{APP_NAME}.kept-", dir=app.parent))
+    rescue = kept / APP_NAME
+    os.rename(previous, rescue)
+    return f"The unrecognized item was preserved at {rescue}."
+
+
 def _swap_in(built: Path, app: Path, previous: Path) -> None:
-    """Move the finished app into place; put the earlier one back if that fails."""
+    """Move the finished app into place; revalidate and restore if the destination changed."""
     replaces = os.path.lexists(app)
     if replaces:
         os.rename(app, previous)
+        with PinnedDir(previous.parent) as staged:
+            is_ours = _has_own_identifier(staged, previous.name)
+        if not is_ours:
+            detail = _restore_displaced(previous, app)
+            raise MenuBarError(
+                f"{app} changed during install and is no longer recognized as a "
+                f"CloudAlbumSync menu bar app. {detail}"
+            )
     try:
         os.rename(built, app)
     except OSError:
