@@ -27,7 +27,9 @@ from cloudalbumsync.sync_db import (
     SyncStateStore,
     asset_signature,
     load_current_signatures,
+    load_export_signatures,
 )
+from cloudalbumsync.transfer import capture_spool_manifest, load_completed_export_records
 
 DATE = "2024-05-01T10:00:00+02:00"
 MODIFIED = "2024-06-01T00:00:00+00:00"
@@ -567,3 +569,57 @@ def test_cli_prints_the_summary(
     assert json.loads(capsys.readouterr().out) == {"migrate": {"dry_run": True, **EXPECTED}}
     assert main(argv) == 0
     assert json.loads(capsys.readouterr().out) == {"migrate": {"dry_run": False, **EXPECTED}}
+
+
+def test_staged_spool_files_keep_imported_signatures_for_first_transfer(
+    cfg: AppConfig, tmp_path: Path
+) -> None:
+    spool_file = cfg.spool.dir / "2024/05/IMG_1.HEIC"
+    spool_file.parent.mkdir(parents=True, exist_ok=True)
+    spool_file.write_bytes(b"photo-bytes")
+    export_db = _export_db(
+        tmp_path / "legacy.db",
+        {"2024/05/IMG_1.HEIC": 1},
+        info={1: _photoinfo(1)},
+    )
+    assert run_migrate(cfg, MigrateInputs(export_db=export_db))["export_uuids"] == 1
+    manifest = capture_spool_manifest(cfg.spool.dir)
+    bound = load_export_signatures(cfg.state_dir)
+    assert bound["2024/05/IMG_1.HEIC"]["uuid"] == _uuid(1)
+    records = load_completed_export_records(
+        cfg.state_dir / "export.db",
+        cfg.spool.dir,
+        set(manifest.keys()),
+        pre_manifest=manifest,
+        export_signatures=bound,
+    )
+    assert len(records) == 1
+    assert records[0].apple_mod_ts == MODIFIED_TS
+    assert records[0].metadata_sig == asset_signature(_name(1), DATE)
+
+
+def test_existing_export_signature_binding_is_not_overwritten(
+    cfg: AppConfig, tmp_path: Path
+) -> None:
+    spool_file = cfg.spool.dir / "2024/05/IMG_1.HEIC"
+    spool_file.parent.mkdir(parents=True, exist_ok=True)
+    spool_file.write_bytes(b"photo-bytes")
+    export_db = _export_db(
+        tmp_path / "legacy.db",
+        {"2024/05/IMG_1.HEIC": 1},
+        info={1: _photoinfo(1)},
+    )
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = {
+        "2024/05/IMG_1.HEIC": {
+            "uuid": _uuid(1),
+            "apple_mod_ts": 123.0,
+            "metadata_sig": "keep-me",
+            "st_ino": 1,
+            "st_size": 2,
+            "st_mtime_ns": 3,
+        }
+    }
+    (cfg.state_dir / "export_signatures.json").write_text(json.dumps(sentinel), encoding="utf-8")
+    assert run_migrate(cfg, MigrateInputs(export_db=export_db))["export_uuids"] == 1
+    assert load_export_signatures(cfg.state_dir) == sentinel

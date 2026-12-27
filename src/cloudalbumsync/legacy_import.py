@@ -38,12 +38,16 @@ from .models import AppConfig, LedgerEntry, PhotoSnapshotItem, SyncedAssetRecord
 from .photos_jxa import SNAPSHOT_FILE, SNAPSHOT_SHA_FILE
 from .reconciler import compute_op_hash
 from .sync_db import (
+    EXPORT_SIGNATURES_FILE,
     SYNC_STATE_DB_NAME,
     SyncStateStore,
     asset_signature,
     is_valid_uuid,
     load_current_signatures,
+    load_export_signatures,
+    save_export_signatures,
 )
+from .transfer import capture_spool_manifest
 
 EXPORT_DB_FILE = "export.db"
 PROBLEM_ERROR = "imported from legacy problem list"
@@ -132,7 +136,8 @@ def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> dict[str, 
             ledger.save_confirmed_snapshot({**items, **confirmed})
             _save_first_photos_snapshot(state, items)
         store = SyncStateStore(state)
-        _save_synced(store, export, items, saved_signatures)
+        imported = _save_synced(store, export, items, saved_signatures)
+        _seed_export_signatures(state, config.spool.dir, imported)
         store.add_dedup_uuids(dedup)
         known_problems = {problem.uuid for problem in store.list_problem_assets()}
         for uid in sorted(problems - known_problems):
@@ -471,7 +476,7 @@ def _stage_db(source_dir: Path, name: str, work: Path) -> Path:
 def _copy_state(state_dir: Path, target: Path, *, with_export_db: bool) -> None:
     databases = [SYNC_STATE_DB_NAME, *([EXPORT_DB_FILE] if with_export_db else [])]
     names = [db + suffix for db in databases for suffix in ("", *_SQLITE_SIDE_FILES)]
-    names += [SNAPSHOT_FILE, CONFIRMED_SNAPSHOT_FILE, LEDGER_FILE]
+    names += [SNAPSHOT_FILE, CONFIRMED_SNAPSHOT_FILE, LEDGER_FILE, EXPORT_SIGNATURES_FILE]
     try:
         _copy_files(state_dir, names, target)
     except FileNotFoundError:
@@ -510,7 +515,7 @@ def _save_synced(
     export: _LegacyExport,
     items: dict[str, PhotoSnapshotItem],
     saved_signatures: dict[str, _Signature],
-) -> None:
+) -> list[SyncedAssetRecord]:
     """Record the exported photos, except those that already have a usable record.
 
     Their record belongs to the version `cas` sent last. A signature from a newer snapshot would
@@ -535,6 +540,41 @@ def _save_synced(
         relpaths = tuple(sorted(export.relpaths[uid]))
         records.append(SyncedAssetRecord(uid, mod_ts, signature, relpaths, now))
     store.upsert_synced_assets(records)
+    return records
+
+
+def _seed_export_signatures(
+    state: Path, spool_dir: Path, records: Sequence[SyncedAssetRecord]
+) -> None:
+    """Bind already-staged spool files to newly imported records so transfer preserves them."""
+    if not records:
+        return
+    manifest = capture_spool_manifest(spool_dir)
+    if not manifest:
+        return
+    existing = load_export_signatures(state)
+    updated = dict(existing)
+    changed = False
+    for record in records:
+        if not record.metadata_sig or record.apple_mod_ts < 0.0:
+            continue
+        for relpath in record.exported_relpaths:
+            if relpath in existing:
+                continue
+            stamp = manifest.get(relpath)
+            if stamp is None:
+                continue
+            updated[relpath] = {
+                "uuid": record.uuid,
+                "apple_mod_ts": record.apple_mod_ts,
+                "metadata_sig": record.metadata_sig,
+                "st_ino": stamp.st_ino,
+                "st_size": stamp.st_size,
+                "st_mtime_ns": stamp.st_mtime_ns,
+            }
+            changed = True
+    if changed:
+        save_export_signatures(state, updated)
 
 
 def _new_ledger_entries(
