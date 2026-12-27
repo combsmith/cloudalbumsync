@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from importlib.resources import files
 from pathlib import Path
@@ -21,6 +21,7 @@ import httpx
 
 from . import remote_probe
 from ._safe_io import PinnedDir, resolve_trusted_binary
+from .archive_manifest import read_manifest
 from .canary import check_osxphotos_cli, verify_photos_library_schema
 from .config import load_config
 from .credentials import (
@@ -29,7 +30,11 @@ from .credentials import (
     resolve_config_api_key,
     resolve_heartbeat_url,
 )
+from .deleted_photos import HINTS as DELETED_HINTS
+from .deleted_photos import NO_MANIFEST, DeletedExposure, evaluate_deleted
 from .exceptions import (
+    ArchiveManifestFormatError,
+    ArchiveManifestVersionError,
     CanaryFailedError,
     CloudAlbumSyncError,
     ConfigError,
@@ -39,7 +44,7 @@ from .exceptions import (
 )
 from .heartbeat_state import load_record
 from .hidden_photos import HINTS as EXPOSURE_HINTS
-from .hidden_photos import evaluate_exposure
+from .hidden_photos import HiddenExposure, evaluate_exposure
 from .immich import (
     NO_LIVE_ASSETS,
     OFFLINE_SPIKE,
@@ -71,7 +76,7 @@ from .models import (
 )
 from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
-from .photos_jxa import load_mirror_snapshot, snapshot_watermark
+from .photos_jxa import load_mirror_snapshot, load_snapshot_uuids, snapshot_watermark
 from .profiles import RESERVED_PROFILE_NAME, ProfileEntry, check_isolation, list_profiles
 from .remediation import canary_hints, delay_hints, heartbeat_hints, probe_hints, scan_hints
 from .remote_probe import Runner
@@ -510,7 +515,7 @@ def run_doctor(
     if probe_immich:
         checks["immich_account"] = _immich_account_check(config, redact=redact)
         checks["immich_scan_key"] = _immich_scan_key_check(config)
-        checks["hidden_exposure"] = _hidden_exposure_check(config, redact=redact)
+        checks.update(_exposure_checks(config, library_uuid, redact=redact))
     nas_probe = (
         remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
     )
@@ -666,21 +671,64 @@ def _scan_key_entry(state: ScanKeyState) -> dict[str, Any]:
     return check
 
 
-def _hidden_exposure_check(config: AppConfig, *, redact: bool) -> dict[str, Any]:
-    """Doctor entry for hidden photos that Immich shows; `redact` leaves out every number."""
-    check = _hidden_exposure(config)
-    return {key: check[key] for key in ("state", "hint")} if redact else check
+@dataclass(frozen=True)
+class _ExternalScan:
+    """One scan of the external library, shared by both exposure checks."""
+
+    exported: frozenset[str]
+    records: tuple[dict[str, Any], ...]
 
 
-def _hidden_exposure(config: AppConfig) -> dict[str, Any]:
-    """Compare the saved snapshot with one scan of the external library; writes nothing."""
+def _exposure_checks(
+    config: AppConfig, library_uuid: str | None, *, redact: bool
+) -> dict[str, dict[str, Any]]:
+    """Doctor entries for hidden and deleted photos that Immich shows; writes nothing.
+
+    `redact` leaves out every number.
+    """
+    checks = _exposures(config, library_uuid)
+    if redact:
+        return {
+            name: {key: check[key] for key in ("state", "hint")} for name, check in checks.items()
+        }
+    return checks
+
+
+def _exposures(config: AppConfig, library_uuid: str | None) -> dict[str, dict[str, Any]]:
+    """Compare the saved snapshot and local manifest with one scan of the external library."""
     if config.immich.mode != "immich_api":
-        return _immich_not_applicable(config)
+        return {
+            name: dict(_immich_not_applicable(config))
+            for name in ("hidden_exposure", "deleted_exposure")
+        }
     # Read the time before the content: a replacement in between can only overstate the age.
     saved_at = snapshot_watermark(config.state_dir)
     hidden = _hidden_uuids(config.state_dir)
-    if isinstance(hidden, str):
-        return _exposure_unknown(hidden)
+    gone = _gone_uuids(config.state_dir, library_uuid)
+    scan: _ExternalScan | dict[str, Any] = {}
+    if not (isinstance(hidden, str) and isinstance(gone, str)):
+        scan = _scan_external(config)
+    age = max(0, int(time.time() - saved_at))
+
+    def entry(
+        uuids: frozenset[str] | str,
+        hints: Mapping[str, str],
+        evaluate: Callable[..., HiddenExposure | DeletedExposure],
+    ) -> dict[str, Any]:
+        if isinstance(uuids, str):
+            return {"state": uuids, "hint": hints[uuids]}
+        if isinstance(scan, dict):
+            return dict(scan)
+        return evaluate(uuids, scan.exported, scan.records).to_check(age)
+
+    return {
+        "hidden_exposure": entry(hidden, EXPOSURE_HINTS, evaluate_exposure),
+        "deleted_exposure": entry(gone, DELETED_HINTS, evaluate_deleted),
+    }
+
+
+def _scan_external(config: AppConfig) -> _ExternalScan | dict[str, Any]:
+    """Every Immich asset that matches `export.db`, or the doctor entry that says why not."""
     index = _export_index(config)
     if isinstance(index, str):
         return _exposure_unknown(index)
@@ -694,14 +742,11 @@ def _hidden_exposure(config: AppConfig) -> dict[str, Any]:
         with ImmichClient(
             config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
         ) as client:
-            exposure = evaluate_exposure(
-                hidden, index.uuids, _matched_assets(client, config, index)
-            )
+            return _ExternalScan(index.uuids, tuple(_matched_assets(client, config, index)))
     except ImmichApiError as exc:
-        return _immich_failure(exc, denied=_SEARCH_DENIED_HINT, malformed=_BAD_SEARCH_HINT)
+        return dict(_immich_failure(exc, denied=_SEARCH_DENIED_HINT, malformed=_BAD_SEARCH_HINT))
     except (httpx.InvalidURL, TypeError, ValueError):
         return {"state": "error", "hint": _BAD_SEARCH_HINT}
-    return exposure.to_check(max(0, int(time.time() - saved_at)))
 
 
 def _exposure_unknown(state: str) -> dict[str, Any]:
@@ -721,6 +766,35 @@ def _hidden_uuids(state_dir: Path) -> frozenset[str] | str:
     if snapshot is None:
         return "snapshot_outdated"
     return frozenset(photo.uuid for photo in snapshot.photos if photo.hidden)
+
+
+def _gone_uuids(state_dir: Path, library_uuid: str | None) -> frozenset[str] | str:
+    """UUIDs of the archived photos that left the library, or the state that says why not.
+
+    The manifest is read first: a photo restored in between is then in the newer snapshot.
+    """
+    try:
+        with PinnedDir(state_dir) as pinned:
+            manifest = read_manifest(pinned)
+    except FileNotFoundError:
+        return NO_MANIFEST
+    except ArchiveManifestVersionError:
+        return "manifest_unsupported"
+    except (OSError, ArchiveManifestFormatError, UnsafePathError):
+        return "manifest_unreadable"
+    if library_uuid is None:
+        return "library_unknown"
+    if manifest.library_uuid.upper() != library_uuid.upper():
+        return "other_library"
+    try:
+        present = load_snapshot_uuids(state_dir)
+    except FileNotFoundError:
+        return "no_snapshot"
+    except (OSError, ValueError, TypeError, AttributeError, UnsafePathError):
+        return "snapshot_unreadable"
+    if not present:
+        return "snapshot_empty"
+    return frozenset(a.uuid for a in manifest.assets if not a.in_library) - present
 
 
 def _export_index(config: AppConfig) -> ExportDbPathIndex | str:

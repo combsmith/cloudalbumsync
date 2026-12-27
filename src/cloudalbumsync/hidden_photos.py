@@ -75,14 +75,20 @@ class HiddenExposure:
         return check
 
 
-def evaluate_exposure(
-    hidden: Set[str], exported: Set[str], records: Iterable[Mapping[str, Any]]
-) -> HiddenExposure:
-    """Count the hidden photos that Immich shows.
+@dataclass(frozen=True)
+class VisibilityTally:
+    """Photos by what Immich says about their files; a photo in `timeline` is not in `archived`."""
 
-    `records` holds the `uuid` and `visibility` of every Immich asset that matches `export.db`,
-    hidden in Photos or not. All UUIDs are upper case. A photo with several files counts once, as
-    in the timeline if any of its files is.
+    matched: bool  # whether there was any record at all
+    timeline: frozenset[str]
+    archived: frozenset[str]
+    unknown: frozenset[str]
+
+
+def tally_visibility(uuids: Set[str], records: Iterable[Mapping[str, Any]]) -> VisibilityTally:
+    """Sort the photos in `uuids` by the visibility of their Immich assets.
+
+    A photo with several files counts once, as in the timeline if any of its files is.
     """
     matched = False
     timeline: set[str] = set()
@@ -91,7 +97,7 @@ def evaluate_exposure(
     for record in records:
         matched = True
         uuid, visibility = record["uuid"], record["visibility"]
-        if uuid not in hidden:
+        if uuid not in uuids:
             continue
         if visibility == "timeline":
             timeline.add(uuid)
@@ -100,14 +106,28 @@ def evaluate_exposure(
         # Immich's `hidden` is the video half of a Live Photo, not a hidden photo.
         elif visibility not in ("hidden", "locked"):
             unknown.add(uuid)
+    return VisibilityTally(
+        matched, frozenset(timeline), frozenset(archived - timeline), frozenset(unknown)
+    )
+
+
+def evaluate_exposure(
+    hidden: Set[str], exported: Set[str], records: Iterable[Mapping[str, Any]]
+) -> HiddenExposure:
+    """Count the hidden photos that Immich shows.
+
+    `records` holds the `uuid` and `visibility` of every Immich asset that matches `export.db`,
+    hidden in Photos or not. All UUIDs are upper case.
+    """
+    tally = tally_visibility(hidden, records)
     hidden_count, exported_count = len(hidden), len(hidden & exported)
-    if not matched:
+    if not tally.matched:
         return HiddenExposure("no_match", hidden_count, exported_count)
     state = "ok"
-    if timeline:
+    if tally.timeline:
         state = EXPOSED
-    elif unknown:
+    elif tally.unknown:
         state = "unknown_visibility"
     return HiddenExposure(
-        state, hidden_count, exported_count, len(timeline), len(archived - timeline)
+        state, hidden_count, exported_count, len(tally.timeline), len(tally.archived)
     )
