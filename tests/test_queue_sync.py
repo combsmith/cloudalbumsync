@@ -29,7 +29,11 @@ from cloudalbumsync.models import (
     PhotosConfig,
     SpoolConfig,
 )
-from cloudalbumsync.queue_sync import fetch_jsonl_queue_records, push_queue_companions
+from cloudalbumsync.queue_sync import (
+    MAX_REMOTE_QUEUE_BYTES,
+    fetch_jsonl_queue_records,
+    push_queue_companions,
+)
 from cloudalbumsync.transfer import build_rsync_cmd
 
 U1 = "11111111-1111-4111-8111-111111111111"
@@ -110,11 +114,13 @@ class FakeNas:
         if self.exit_code:
             return subprocess.CompletedProcess(cmd, self.exit_code, "", "sync@nas: no route")
         remote_queue = f"{REMOTE}/queue.jsonl"
-        if cmd[-1] == f"cat {remote_queue}":
-            return self._answer(cmd, self.queue)
-        if cmd[-1] == f"stat -c %s {remote_queue}":
-            size = len(self.queue.encode("utf-8")) if self.queue else 0
-            return subprocess.CompletedProcess(cmd, 0, str(size), "")
+        if cmd[-1] == f"head -c {MAX_REMOTE_QUEUE_BYTES + 1} {remote_queue}":
+            if self.queue is None:
+                return self._answer(cmd, None)
+            clipped = self.queue.encode("utf-8")[: MAX_REMOTE_QUEUE_BYTES + 1].decode(
+                "utf-8", "ignore"
+            )
+            return subprocess.CompletedProcess(cmd, 0, clipped, "")
         assert "--whole-file" in cmd
         if cmd[-2] == f"sync@nas.example.invalid:{remote_queue}":
             if self.queue is not None:
@@ -215,8 +221,7 @@ def test_dry_run_reads_the_remote_queue_without_writing(tmp_path: Path) -> None:
     nas = FakeNas(_jsonl(REMOTE_ROW))
     assert fetch_jsonl_queue_records(cfg, dry_run=True, runner=nas) == ([REMOTE_ROW], ())
     assert [cmd[-1] for cmd in nas.commands] == [
-        f"stat -c %s {REMOTE}/queue.jsonl",
-        f"cat {REMOTE}/queue.jsonl",
+        f"head -c {MAX_REMOTE_QUEUE_BYTES + 1} {REMOTE}/queue.jsonl",
     ]
     assert _files(tmp_path) == before
 
@@ -559,8 +564,7 @@ def test_dry_run_bridge_only_reads_from_the_nas(tmp_path: Path) -> None:
     result = _bridge(cfg, nas, dry_run=True)
     assert (result.status, result.ops_planned) == ("dry_run", 1)
     assert [cmd[-1] for cmd in nas.commands] == [
-        f"stat -c %s {REMOTE}/queue.jsonl",
-        f"cat {REMOTE}/queue.jsonl",
+        f"head -c {MAX_REMOTE_QUEUE_BYTES + 1} {REMOTE}/queue.jsonl",
     ]
     assert not _queue(cfg).parent.exists()
 
@@ -614,14 +618,26 @@ def test_oversized_staged_queue_line_falls_back_via_streaming(tmp_path: Path) ->
 
 
 def test_dry_run_rejects_oversized_remote_queue(tmp_path: Path) -> None:
-    from cloudalbumsync.queue_sync import MAX_REMOTE_QUEUE_BYTES
-
     cfg = _config(tmp_path)
     _write_local_queue(cfg)
     huge = "x" * (MAX_REMOTE_QUEUE_BYTES + 1)
     records, warnings = fetch_jsonl_queue_records(cfg, dry_run=True, runner=FakeNas(huge))
     assert records == [LOCAL_ROW]
     assert len(warnings) == 1
+
+
+def test_live_pull_rejects_oversized_multi_line_remote_queue(tmp_path: Path) -> None:
+    from cloudalbumsync import queue_sync
+
+    cfg = _config(tmp_path)
+    local = _write_local_queue(cfg)
+    lines = _jsonl(*[REMOTE_ROW for _ in range(10)])
+    assert len(lines.encode("utf-8")) > 256
+    with patch.object(queue_sync, "MAX_REMOTE_QUEUE_BYTES", 256):
+        records, warnings = fetch_jsonl_queue_records(cfg, dry_run=False, runner=FakeNas(lines))
+    assert records == [LOCAL_ROW]
+    assert len(warnings) == 1
+    assert _queue(cfg).read_text(encoding="utf-8") == local
 
 
 def test_profile_isolation_checks_remote_sync_dir(tmp_path: Path) -> None:

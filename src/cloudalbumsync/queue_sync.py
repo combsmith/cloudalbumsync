@@ -94,16 +94,13 @@ def _run(config: AppConfig, cmd: list[str], runner: Runner) -> str:
 
 
 def _read_remote_queue(config: AppConfig, queue_path: Path, runner: Runner) -> list[dict[str, Any]]:
-    cmd = build_ssh_cmd(config, ["stat", "-c", "%s", _remote_file(config, queue_path.name)])
-    size_str = _run(config, cmd, runner).strip()
-    try:
-        size = int(size_str)
-    except ValueError as exc:
-        raise MetadataBridgeError(f"stat output not an integer: {size_str}") from exc
-    if size > MAX_REMOTE_QUEUE_BYTES:
-        raise MetadataBridgeError(f"remote queue exceeds {MAX_REMOTE_QUEUE_BYTES} bytes")
-    cmd = build_ssh_cmd(config, ["cat", _remote_file(config, queue_path.name)])
+    cmd = build_ssh_cmd(
+        config,
+        ["head", "-c", str(MAX_REMOTE_QUEUE_BYTES + 1), _remote_file(config, queue_path.name)],
+    )
     text = _run(config, cmd, runner)
+    if len(text.encode("utf-8")) > MAX_REMOTE_QUEUE_BYTES:
+        raise MetadataBridgeError(f"remote queue exceeds {MAX_REMOTE_QUEUE_BYTES} bytes")
     return list(bounded_iter_jsonl(io.StringIO(text), source="remote queue"))
 
 
@@ -122,10 +119,11 @@ def _pull_remote_queue(config: AppConfig, queue_path: Path, runner: Runner) -> l
                     pull=True,
                 )
                 _run(config, cmd, runner)
-                file_path = staged.path / queue_path.name
-                file_size = file_path.stat().st_size
-                if file_size > MAX_REMOTE_QUEUE_BYTES:
-                    raise MetadataBridgeError(f"remote queue exceeds {MAX_REMOTE_QUEUE_BYTES} bytes")
+                st = staged.lstat(queue_path.name)
+                if st is not None and st.st_size > MAX_REMOTE_QUEUE_BYTES:
+                    raise MetadataBridgeError(
+                        f"remote queue exceeds {MAX_REMOTE_QUEUE_BYTES} bytes"
+                    )
                 with staged.open_text(queue_path.name) as stream:
                     records = list(bounded_iter_jsonl(stream, source="remote queue"))
                 with staged.open_text(queue_path.name) as stream:
@@ -163,7 +161,7 @@ def push_queue_companions(
         _push_changed_snapshot(config, runner)
     except MetadataBridgeError as exc:
         reason = str(exc)
-    except Exception as exc:  # nosonar S1181 must not fail a finished write-back; redact the message
+    except Exception as exc:  # must not fail a finished write-back
         reason = type(exc).__name__  # the message can contain private names or paths
     else:
         return ()
