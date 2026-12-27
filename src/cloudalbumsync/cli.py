@@ -807,6 +807,18 @@ def _plan_people(config: AppConfig) -> dict[str, Any]:
     }
 
 
+def _load_config_for(args: argparse.Namespace) -> AppConfig:
+    """Load the config; for `--plan-people` a failure names no path."""
+    if not getattr(args, "plan_people", False):
+        return load_config(args.config)
+    try:
+        return load_config(args.config)
+    except CloudAlbumSyncError as exc:  # its message can hold the resolved config path
+        raise ConfigError(
+            "The configuration could not be loaded. Run `cas doctor` for details."
+        ) from exc
+
+
 def _handle_status(args: argparse.Namespace) -> None:
     cfg = None if args.sandbox else load_config(args.config)
     nas_probe = None
@@ -1512,7 +1524,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if getattr(args, "forward_albums", False):
             _check_forward_albums_args(args)
-        return _run_monitored(load_config(args.config), args)
+        return _run_monitored(_load_config_for(args), args)
     except CloudAlbumSyncError as exc:
         msg = redact_sensitive_text(str(exc))
         # A dry run, a report and the sandbox have a reader in front of them.

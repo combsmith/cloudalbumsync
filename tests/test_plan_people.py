@@ -371,6 +371,14 @@ def test_failure_before_the_config_is_read_sends_no_notification(tmp_path: Path)
         assert main(["--config", missing, "bridge", "--plan-people"]) == 1
 
 
+def test_config_failure_names_no_path(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    missing = tmp_path / "private-dir" / "missing.yaml"
+    with _no_side_effects():
+        assert main(["--config", str(missing), "bridge", "--plan-people"]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "private-dir" not in err and "could not be loaded" in err
+
+
 def test_connection_error_is_reported_without_private_data(
     config: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
