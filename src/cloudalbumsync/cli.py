@@ -104,6 +104,12 @@ from .launchd import (
 from .ledger import ProvenanceLedger
 from .library_scan import request_scan_after_transfer
 from .lock import RunLock, RunSlot
+from .menubar_app import (
+    install_menubar_app,
+    menubar_status,
+    render_menubar_status,
+    uninstall_menubar_app,
+)
 from .models import (
     AppConfig,
     BridgeRunResult,
@@ -323,6 +329,30 @@ def _build_parser() -> argparse.ArgumentParser:
     ld_sub.add_parser(
         "run-flush", help="Start the flush LaunchAgent, or flush directly if it is not loaded."
     )
+
+    mb = sub.add_parser("menubar", help="Install, uninstall, or inspect the native menu bar app.")
+    mb_sub = mb.add_subparsers(dest="menubar_cmd", required=True)
+    for action, help_text in (
+        ("install", "Build CloudAlbumSync.app on this Mac and start it."),
+        ("uninstall", "Remove CloudAlbumSync.app and its login agent."),
+        ("status", "Show whether the app is installed, signed, and started at login."),
+    ):
+        mb_action = mb_sub.add_parser(action, help=help_text)
+        mb_action.add_argument(
+            "--app-dir",
+            type=Path,
+            default=None,
+            metavar="PATH",
+            help="Folder that holds the app (default: ~/Applications).",
+        )
+        if action == "install":
+            mb_action.add_argument(
+                "--no-login-agent",
+                action="store_true",
+                help="Only build the app; do not start it now or at login.",
+            )
+        if action == "status":
+            mb_action.add_argument("--json", action="store_true")
 
     return parser
 
@@ -993,9 +1023,17 @@ def _handle_init(args: argparse.Namespace, profile: str | None) -> None:
 
 
 def _refuse_for_profile(command: str, profile: str | None) -> None:
-    """Stop `cas setup`, which writes files of the default configuration."""
-    if profile is None or command != "setup":
+    """Stop commands that do not act on one profile.
+
+    `cas setup` writes files of the default configuration; the menu bar app shows all profiles.
+    """
+    if profile is None or command not in ("setup", "menubar"):
         return
+    if command == "menubar":
+        raise ConfigError(
+            "'cas menubar' is not supported for named profiles: one app shows every profile. "
+            "Run it without --profile."
+        )
     raise ConfigError(
         f"'cas setup' is not supported for named profiles. Run "
         f"'{profile_init_command(profile)}' and edit the file it writes."
@@ -1058,6 +1096,24 @@ def _handle_launchd(args: argparse.Namespace, profile: str | None) -> None:
     )
     for path in written:
         print(f"Installed {path}")
+    for message in messages:
+        print(message)
+
+
+def _handle_menubar(args: argparse.Namespace) -> None:
+    """Manage the menu bar app; the configuration is never loaded."""
+    if args.menubar_cmd == "status":
+        status = menubar_status(args.app_dir)
+        if args.json:
+            print(json.dumps(status, indent=2, sort_keys=True))
+        else:
+            sys.stdout.write(render_menubar_status(status))
+        return
+    messages = (
+        install_menubar_app(args.app_dir, login_agent=not args.no_login_agent)
+        if args.menubar_cmd == "install"
+        else uninstall_menubar_app(args.app_dir)
+    )
     for message in messages:
         print(message)
 
@@ -1542,6 +1598,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.launchd_cmd == "run-flush":
                 return _run_flush(args, profile)
             _handle_launchd(args, profile)
+            return 0
+        if args.command == "menubar":
+            _handle_menubar(args)
             return 0
         if args.command == "problems":
             _handle_problems(args)

@@ -21,6 +21,10 @@ class PauseStateError(CloudAlbumSyncError):
     """A pause request is invalid, or `pause_state.json` cannot be read or changed."""
 
 
+class MenuBarError(CloudAlbumSyncError):
+    """The menu bar app could not be built, installed or removed."""
+
+
 class LockHeldError(CloudAlbumSyncError):
     """Another live CloudAlbumSync process holds the run lock."""
 
