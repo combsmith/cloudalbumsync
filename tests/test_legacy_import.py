@@ -7,8 +7,8 @@ import os
 import posixpath
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
