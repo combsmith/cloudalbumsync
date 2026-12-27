@@ -87,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas sync` and `cas export` now record in `sync_state.db` when each photo left Apple Photos and whether it was last in an iCloud Shared Library, separately for each Photos library. For photos that were already gone, the time starts with the first record. The `spool` result shows the number of photos that left and came back as `photos_left` and `photos_returned`. The Photos snapshot has a new `shared_library` field. Nothing changes in Photos, in Immich or on the NAS (#239).
 - Added `immich_contract.py`, a list of every Immich endpoint, request field and answer field that `cas` uses, with the server versions each applies to. A test compares the requests of the Immich client with it. The requests and the results of all commands are unchanged (#224).
 - Added the draft [ADR-0009](docs/adr/0009-supported-immich-versions.md), which sets Immich 3.0 to 4.0 as the range `cas` is tested with, says what "tested" means, and proposes that `cas doctor` only informs about servers outside it. Nothing changes in `cas` yet (#223).
+- Added the development script `scripts/icloud_availability.py`, which compares how Photos marks originals that are only in iCloud with the files on disk and with `osxphotos query --missing`. It only reads the library and prints counts, column values and versions as JSON; `--fixture` writes the value combinations without counts or sizes (#229).
 
 ### Changed
 
