@@ -60,6 +60,7 @@ SNAPSHOT_FIELDS = {
     "mod_ts",
     "user_albums",
     "hidden",
+    "persons",
 }
 
 
@@ -86,6 +87,7 @@ class _Photo:
     selected: bool = True
     intrash: bool = False
     hidden: bool = False
+    persons: list[str] = field(default_factory=list)
     album_info: list[_AlbumInfo] = field(default_factory=list)
     burst_set: list[_Photo] = field(default_factory=list)
 
@@ -263,6 +265,7 @@ def test_snapshot_lists_every_burst_frame_once_with_the_same_fields(
                 selected=False,
                 date_modified=T1,
                 hidden=True,
+                persons=["_UNKNOWN_", "Avery Example"],
                 album_info=[_AlbumInfo("A1", "Best", ["Bursts"])],
             ),
             _Photo(UNSELECTED_2.lower(), "IMG_0004.HEIC", selected=False, intrash=True),
@@ -287,7 +290,9 @@ def test_snapshot_lists_every_burst_frame_once_with_the_same_fields(
         "mod_ts": T1.timestamp(),
         "user_albums": [{"id": "A1", "folders": ["Bursts"], "title": "Best", "shared": False}],
         "hidden": True,
+        "persons": ["Avery Example"],
     }
+    assert rows[SELECTED]["persons"] == []
     assert rows[SELECTED]["user_albums"] == []
     assert rows[SELECTED]["hidden"] is False
     assert rows[SELECTED]["keywords"] == ["key"]
@@ -398,6 +403,7 @@ def test_new_snapshot_fields_do_not_change_confirmation_or_the_skip_list(
     library[0].albums = ["Immich/Trips"]
     library[0].album_info = [_AlbumInfo("A1", "Immich/Trips")]
     library[0].hidden = True
+    library[0].persons = ["Avery Example"]
     present = _snapshot_stdout(monkeypatch, library)
     library[0].albums, library[0].album_info = [], []
     gone = _snapshot_stdout(monkeypatch, library)
@@ -405,7 +411,7 @@ def test_new_snapshot_fields_do_not_change_confirmation_or_the_skip_list(
     def _old(text: str) -> str:
         rows = json.loads(text)
         for row in rows.values():
-            del row["user_albums"], row["hidden"]
+            del row["user_albums"], row["hidden"], row["persons"]
         return json.dumps(rows, sort_keys=True)
 
     root = tmp_path.resolve()

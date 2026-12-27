@@ -21,9 +21,11 @@ from cloudalbumsync.album_paths import AlbumPath
 from cloudalbumsync.archive_manifest import (
     MANIFEST_NAME,
     MAX_MANIFEST_BYTES,
+    SCHEMA_VERSION,
     ArchiveManifest,
     AssetMetadata,
     ManifestAsset,
+    content_digest,
     decode_manifest,
     encode_manifest,
     write_manifest,
@@ -33,6 +35,7 @@ from cloudalbumsync.sync_db import SyncStateStore
 from cloudalbumsync.transfer import (
     MANIFEST_READ_TIMEOUT_SECONDS,
     MANIFEST_UPLOAD_FILE,
+    _manifest_destination,
     read_remote_manifest,
     run_transfer,
 )
@@ -54,7 +57,9 @@ U3 = "33333333-3333-4333-8333-333333333333"
 REMOTE = f"{OWN_DIR}/{MANIFEST_NAME}"
 SNAPSHOT_TS = 1_700_000_000.0
 ALBUM = "Private-Album"
-PRIVATE = ("nas.example.invalid", "photos-sync", OWN_DIR, ALBUM)
+PERSON = "Avery Example"
+PRIVATE = ("nas.example.invalid", "photos-sync", OWN_DIR, ALBUM, PERSON)
+V1_FILE = Path(__file__).parent / "fixtures" / "manifests" / "cas-manifest-v1.json"
 ALPS = AlbumPath(("Immich", "Travel"), "2026-Alps")
 
 
@@ -344,7 +349,7 @@ def test_lost_state_dir_with_equal_content_uploads_nothing(mac: Mac) -> None:
     [
         (b"{damaged", "damaged"),
         (b'{"schema_version":1,"x":"\xff"}', "damaged"),
-        (b'{"schema_version":2}', "newer version"),
+        (b'{"schema_version":3}', "newer version"),
         (_remote(U3, library=OTHER_UUID), "another Photos library"),
     ],
 )
@@ -555,3 +560,106 @@ def test_bounded_cat_handles_stream_limits_and_errors(mac: Mac) -> None:
         "cloudalbumsync.transfer.build_ssh_cmd", return_value=["/nonexistent/cas-no-such-bin"]
     ):
         assert read_remote_manifest(mac.cfg, runner=subprocess.run).state == "unreachable"
+
+
+# --- upgrade to version 2 and person names (#196) ----------------------------------------------
+
+
+def _install_v1(mac: Mac, *, local_copy: bool) -> ArchiveManifest:
+    """Put the version 1 file on the NAS, as an earlier release left it."""
+    data = V1_FILE.read_bytes()
+    old = decode_manifest(data)
+    mac.nas.files[REMOTE] = data
+    if local_copy:
+        mac.local().write_bytes(data)
+        upload = {"destination": _manifest_destination(mac.cfg), "digest": content_digest(old)}
+        mac.local(MANIFEST_UPLOAD_FILE).write_text(json.dumps(upload), "utf-8")
+    return old
+
+
+def _v1_row(**fields: Any) -> dict[str, Any]:
+    """Return the snapshot row of U1 with what the version 1 file says about it."""
+    albums = [["Immich", "Travel", "2026-Alps"], ["Pets"]]
+    return {"album_paths": albums, "keywords": ["dog", "snow"], "favorite": True, **fields}
+
+
+def _persons(mac: Mac) -> dict[str, tuple[str, ...] | None]:
+    return {a.uuid: a.metadata.persons for a in mac.nas.manifest.assets if a.metadata is not None}
+
+
+def _set_person_names(mac: Mac, enabled: bool) -> None:
+    mac.cfg = replace(mac.cfg, spool=replace(mac.cfg.spool, xmp_person_names=enabled))
+
+
+@pytest.mark.parametrize("names", [None, [PERSON]])
+@pytest.mark.parametrize("local_copy", [True, False])
+def test_first_transfer_replaces_a_version_1_manifest(
+    mac: Mac, local_copy: bool, names: list[str] | None
+) -> None:
+    old = _install_v1(mac, local_copy=local_copy)
+    mac.snapshot({U1: _v1_row() if names is None else _v1_row(persons=names)})
+    res = mac.run()
+    assert (res.manifest_status, res.warnings) == ("ok", ())
+    assert mac.nas.steps == (["test", "upload"] if local_copy else ["test", "cat", "upload"])
+    assert mac.nas.manifest.schema_version == SCHEMA_VERSION
+    assert [a.uuid for a in mac.nas.manifest.assets] == [a.uuid for a in old.assets]
+    archived, *left = old.assets
+    assert archived.metadata is not None
+    persons = None if names is None else tuple(names)
+    assert mac.nas.asset(U1).metadata == replace(archived.metadata, persons=persons)
+    # U2 and U3 left the library: nothing about them changes.
+    assert [mac.nas.asset(a.uuid) for a in left] == left
+    assert left[0].metadata is not None
+    assert mac.local().read_bytes() == mac.nas.files[REMOTE]
+    assert (mac.run().manifest_status, mac.nas.steps) == ("unchanged", ["test"])
+
+
+def test_names_survive_a_snapshot_that_does_not_record_them(mac: Mac) -> None:
+    mac.synced(U2)
+    mac.snapshot({U1: {"persons": [PERSON]}, U2: {"persons": [PERSON]}})
+    mac.run()
+    mac.snapshot({U1: {"keywords": ["new"]}}, ts=SNAPSHOT_TS + 10)
+    assert mac.run().manifest_status == "ok"
+    assert mac.nas.asset(U1).metadata == AssetMetadata((), ("new",), False, (PERSON,))
+    assert _persons(mac) == {U1: (PERSON,), U2: (PERSON,)}
+
+
+@pytest.mark.parametrize("lost_state", [False, True])
+def test_turning_names_off_removes_them_from_the_nas(mac: Mac, lost_state: bool) -> None:
+    rows: dict[str, dict[str, Any]] = {U1: {"persons": [PERSON]}, U2: {"persons": [PERSON]}}
+    mac.synced(U2)
+    mac.snapshot(rows)
+    mac.run()
+    del rows[U2]  # leaves the library, so its names exist only in the manifest
+    if lost_state:
+        mac.lose_state()
+        mac.synced(U1)
+    mac.snapshot(rows, ts=SNAPSHOT_TS + 10)
+    _set_person_names(mac, False)
+    assert mac.run().manifest_status == "ok"
+    assert _persons(mac) == {U1: None, U2: None}
+    assert PERSON.encode() not in mac.nas.files[REMOTE] + mac.local().read_bytes()
+    assert mac.run().manifest_status == "unchanged"
+    # The local snapshot still has the names of photos in the library.
+    _set_person_names(mac, True)
+    assert mac.run().manifest_status == "ok"
+    assert _persons(mac) == {U1: (PERSON,), U2: None}
+
+
+def test_names_off_also_replaces_a_version_1_manifest(mac: Mac) -> None:
+    _install_v1(mac, local_copy=True)
+    mac.snapshot({U1: _v1_row(persons=[PERSON])})
+    _set_person_names(mac, False)
+    assert mac.run().manifest_status == "ok"
+    assert mac.nas.manifest.schema_version == SCHEMA_VERSION
+    assert _persons(mac) == {U1: None, U2: None}
+
+
+@pytest.mark.parametrize("step", ["test", "upload"])
+def test_names_stay_out_of_warnings_and_results(mac: Mac, step: str) -> None:
+    mac.snapshot({U1: {"persons": [PERSON]}})
+    mac.nas.broken[step] = OSError(PERSON)
+    res = mac.run()
+    assert res.manifest_status == "failed"
+    _assert_private(res)
+    assert PERSON not in json.dumps(res.to_dict())

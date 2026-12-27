@@ -1053,6 +1053,7 @@ def _sync_manifest(
             snapshot=snapshot,
             snapshot_ts=snapshot_watermark(config.state_dir),
             previous=previous,
+            person_names=config.spool.xmp_person_names,
         )
         digest = content_digest(manifest)
         if previous is not None and content_digest(previous) == digest:
