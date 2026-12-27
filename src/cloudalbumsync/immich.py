@@ -224,6 +224,14 @@ class ImmichUser:
     email: str
 
 
+@dataclass(frozen=True)
+class ImmichLibrary:
+    """An external library, reduced to what is needed to find the right one."""
+
+    id: str
+    import_paths: tuple[str, ...]
+
+
 @dataclass
 class ImmichRequestStats:
     """Running totals of HTTP traffic; `seconds` excludes waits between retries."""
@@ -251,11 +259,31 @@ def _parse_retry_after(raw: str | None) -> float | None:
     return when.timestamp() - time.time()
 
 
-def _decode_response(resp: httpx.Response, target: str) -> Any:
+def _parse_library(raw: object) -> ImmichLibrary:
+    library = raw if isinstance(raw, dict) else {}
+    library_id, paths = library.get("id"), library.get("importPaths")
+    if (
+        not isinstance(library_id, str)
+        or not isinstance(paths, list)
+        or not all(isinstance(path, str) for path in paths)
+    ):
+        raise ImmichApiError("Immich returned a malformed library for GET /api/libraries")
+    return ImmichLibrary(library_id, tuple(paths))
+
+
+def _decode_response(resp: httpx.Response, target: str, *, expect_empty: bool = False) -> Any:
+    """Return the JSON body, or None for the HTTP 204 answer that `expect_empty` requires."""
     if resp.status_code >= 400:
         raise ImmichApiError(
             f"Immich returned HTTP {resp.status_code} for {target}", status_code=resp.status_code
         )
+    if expect_empty:
+        if resp.status_code != 204:
+            raise ImmichApiError(
+                f"Immich returned HTTP {resp.status_code} instead of 204 for {target}",
+                status_code=resp.status_code,
+            )
+        return None
     try:
         return resp.json()
     except ValueError as exc:
@@ -300,6 +328,7 @@ class ImmichClient:
         *,
         json_body: dict[str, Any] | None = None,
         max_attempts: int = _MAX_ATTEMPTS,
+        expect_empty: bool = False,
     ) -> Any:
         """Send one logical request, retrying transient failures within a fixed total wait."""
         target = f"{method} {path}"
@@ -316,7 +345,7 @@ class ImmichClient:
                 reason = str(exc)
             else:
                 if attempt >= max_attempts or resp.status_code not in _RETRYABLE_STATUS:
-                    return _decode_response(resp, target)
+                    return _decode_response(resp, target, expect_empty=expect_empty)
                 retry_after = _parse_retry_after(resp.headers.get("Retry-After")) or 0.0
                 status_code = resp.status_code
                 reason = f"HTTP {status_code}"
@@ -351,6 +380,27 @@ class ImmichClient:
         if not user_id or not email:
             raise ImmichApiError(f"Immich returned an incomplete user for GET {path}")
         return ImmichUser(id=user_id, name=name, email=email)
+
+    def list_libraries(self) -> list[ImmichLibrary]:
+        """Return all external libraries.
+
+        Needs the key of an administrator with the `library.read` permission.
+        """
+        data = self._request_json("GET", "/api/libraries")
+        if not isinstance(data, list):
+            raise ImmichApiError("Immich returned a malformed library list for GET /api/libraries")
+        return [_parse_library(item) for item in data]
+
+    def request_library_scan(self, library_id: str) -> None:
+        """Queue a scan of one library; the key also needs the `library.update` permission.
+
+        Never retried: Immich does not merge scan jobs, so a retry could queue a second scan.
+        """
+        # `is_valid_uuid` ignores surrounding whitespace, which must not reach the URL.
+        if library_id != library_id.strip() or not is_valid_uuid(library_id):
+            raise ImmichApiError("Immich returned a library id that is not a UUID")
+        path = f"/api/libraries/{library_id}/scan"
+        self._request_json("POST", path, max_attempts=1, expect_empty=True)
 
     def list_albums(self) -> list[dict[str, Any]]:
         data = self._request_json("GET", "/api/albums")

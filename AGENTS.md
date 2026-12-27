@@ -38,6 +38,7 @@ This file is the single source of project-specific agent instructions, complemen
 - `src/cloudalbumsync/restore_verify.py`: Read-only `cas restore --verify` collector (30-min budget, `READ_ONLY_PROGRAMS`, no lock, no `state_dir` writes, no host/user/path in errors); keep `split_reply` size checks before assigning sidecar keywords.
 - `src/cloudalbumsync/sidecar_xmp.py`: Pure parser of the `dc:subject` keywords in an XMP sidecar, and splitter of a `cat` reply for several of them. Sidecars are untrusted: it refuses document type and entity declarations, NUL bytes and files above 1 MiB, and returns `None` instead of raising.
 - `src/cloudalbumsync/ledger.py`, `immich.py`, `reconciler.py`, `photos_jxa.py`: NFC `export.db` path index, dual `immich_api`/`jsonl_queue` intake, two-phase WAL-lag confirmation, tombstones, non-interpolated JXA batches, and PhotoKit removal wrapper.
+- `src/cloudalbumsync/library_scan.py`: Library match and the one scan request after a transfer that completed photos (`immich.scan_after_transfer`), sent only with the scan key. It never raises or changes a run: any problem becomes a fixed outcome in `immich_scan.json` (mode `0600`, time and outcome only) and one fixed warning, never error text.
 - `src/cloudalbumsync/forward_mirror.py`: Read-only `cas bridge --forward-albums --dry-run` planner (ADR-0007; read-only Immich calls only). `forward_mirror.json` (`0600`) holds counts only — never plan from it or store names, paths or ids.
 - `src/cloudalbumsync/stacks.py`: Pure planner (no network, file or clock access) that groups the timeline assets of one Apple photo into Immich stacks by UUID (not file names), with cover first by `media_priority` and `_edited` stem from `reconciler.py`, file type by name/extension, and counts skipped photos by reason.
 - `src/cloudalbumsync/hidden_photos.py`: Pure count (no network, file or Photos access) of the photos hidden in Apple Photos that Immich shows, with the states and fixed hints of the `hidden_exposure` check of `cas doctor --probe-immich`. `health.py` collects its data and must never refresh the snapshot for it. Anything that could not be read gets its own state, never `ok`.
@@ -60,7 +61,7 @@ This file is the single source of project-specific agent instructions, complemen
 ## Required Environment Variables
 
 - `CLOUDALBUMSYNC_IMMICH_API_KEY`: Optional at runtime (recommended via `~/.config/cloudalbumsync/secrets.env` mode `0600` or macOS Keychain for unattended `launchd` runs). Not needed for unit tests or `--sandbox`.
-- `CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY`: Optional administrator key for `immich.scan_after_transfer` (no effect yet), stored like the ping URLs below (Keychain account `library-scan`, plus `-<name>` for a named profile).
+- `CLOUDALBUMSYNC_IMMICH_SCAN_API_KEY`: Optional administrator key for `immich.scan_after_transfer`, stored like the ping URLs below (Keychain account `library-scan`, plus `-<name>` for a named profile).
 - `CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL`, `CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL`: Optional ping URLs (Keychain `heartbeat-{sync,flush}[-<profile>]`; use `0600` secrets file for `launchd`).
 - `CLOUDALBUMSYNC_SANDBOX`: Set to `1` to serve deterministic synthetic data from `cloudalbumsync-mcp`.
 - Never commit real API keys, personal library paths, household names, or private LAN/Tailscale IP addresses.
