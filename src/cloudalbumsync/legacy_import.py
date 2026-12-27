@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import posixpath
 import shutil
@@ -21,7 +22,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from ._safe_io import (
     PinnedDir,
@@ -68,6 +69,25 @@ _FAILED_STATUSES = frozenset(
 _Signature = tuple[float, str]
 
 
+class _MigrateCounts(TypedDict):
+    export_uuids: int
+    dedup_uuids: int
+    problem_uuids: int
+    snapshot_uuids: int
+    ledger_entries_imported: int
+    skip_uuids_total: int
+
+
+class _MigrateSummary(TypedDict):
+    dry_run: bool
+    export_uuids: int
+    dedup_uuids: int
+    problem_uuids: int
+    snapshot_uuids: int
+    ledger_entries_imported: int
+    skip_uuids_total: int
+
+
 @dataclass(frozen=True)
 class MigrateInputs:
     """The files given to `cas migrate`; each field is named like its flag."""
@@ -108,7 +128,7 @@ _WriteKey = tuple[str, str]  # UUID and op_hash
 
 def run_migrate(
     config: AppConfig, inputs: MigrateInputs, *, dry_run: bool = False
-) -> dict[str, Any]:
+) -> _MigrateSummary:
     """Import the legacy files into `state_dir` and return the counts of the JSON summary."""
     if not any(astuple(inputs)):
         raise ConfigError(
@@ -124,7 +144,7 @@ def run_migrate(
         return {"dry_run": True, **_import(config, inputs, state)}
 
 
-def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> dict[str, int]:
+def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> _MigrateCounts:
     """Read all inputs, then write them to `state` (the real `state_dir` or a copy of it)."""
     with tempfile.TemporaryDirectory(prefix=".cas-migrate-", dir=state) as work:
         export = _read_export(config, inputs.export_db, state, Path(work))
@@ -144,7 +164,7 @@ def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> dict[str, 
             _save_first_photos_snapshot(state, items)
         store = SyncStateStore(state)
         spool_manifest = capture_spool_manifest(config.spool.dir)
-        _save_synced(
+        newly_synced = _save_synced(
             store,
             export,
             items,
@@ -152,10 +172,11 @@ def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> dict[str, 
             spool_manifest=spool_manifest,
             sidecar_xmp=config.spool.sidecar_xmp,
         )
+        bindable = _bindable_records(store, export, spool_manifest, sidecar_xmp=config.spool.sidecar_xmp)
         _seed_export_signatures(
             state,
             spool_manifest,
-            _bindable_records(store, export, spool_manifest, sidecar_xmp=config.spool.sidecar_xmp),
+            [*newly_synced, *bindable],
         )
         store.add_dedup_uuids(dedup)
         known_problems = {problem.uuid for problem in store.list_problem_assets()}
@@ -212,7 +233,9 @@ def _locate(path: Path) -> tuple[Path, str]:
 
 def _warn_ignored(flag: str, count: int, reason: str) -> None:
     if count:
-        print(f"WARNING: {flag}: ignored {count} row(s) {reason}", file=sys.stderr)
+        logging.getLogger(__name__).warning(
+            "Ignored rows during import", extra={"flag": flag, "count": count, "reason": reason}
+        )
 
 
 def _read_uuid_list(path: Path | None, flag: str) -> set[str]:
@@ -500,6 +523,16 @@ def _install_export_db(source: Path, state: Path) -> None:
     finally:
         os.close(fd)
     with PinnedDir(source.parent) as staged, PinnedDir(state) as pinned:
+        for backup_path in state.glob(f".{EXPORT_DB_FILE}*.bak"):
+            original_name = backup_path.name[1:-4].rsplit(".", 1)[0]
+            with contextlib.suppress(OSError):
+                if pinned.lstat(original_name) is None:
+                    os.replace(
+                        backup_path.name,
+                        original_name,
+                        src_dir_fd=pinned.fd,
+                        dst_dir_fd=pinned.fd,
+                    )
         if pinned.lstat(EXPORT_DB_FILE) is not None:
             # Fold committed WAL rows into the main file first, so that an interruption after
             # the side files move away still leaves a complete old database.
@@ -647,6 +680,12 @@ def _save_synced(
     signatures = {**export.photoinfo, **saved_signatures}
     for uid, item in items.items():
         if item.original_filename and item.date:
+            export_sig = export.photoinfo.get(uid)
+            if export_sig and item.mod_ts > export_sig[0]:
+                logging.getLogger(__name__).warning(
+                    "Snapshot modification time is newer than export time",
+                    extra={"uuid": uid, "snapshot_mod_ts": item.mod_ts, "export_mod_ts": export_sig[0]},
+                )
             signatures[uid] = (
                 item.mod_ts,
                 asset_signature(item.original_filename, item.date),
@@ -740,6 +779,8 @@ def _revoked_entries(
         if len(kept) < len(entry.albums_added):
             ids = {album: album_id for album, album_id in entry.album_ids.items() if album in kept}
             corrections.append(replace(entry, albums_added=kept, album_ids=ids))
+        elif not write.albums and not write.keywords and write.favorite is None and len(kept) == len(entry.albums_added):
+            corrections.append(replace(entry, albums_added=()))
     return corrections
 
 
