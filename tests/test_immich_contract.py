@@ -67,7 +67,7 @@ CASES = [
     ),
     # Older servers never get `withStacked`: the client refuses before it sends anything.
     Case("search_external_assets", {"unstacked_only": True}, since=STRUCTURED_SEARCH_VERSION),
-    Case("search_offline_assets", {"size": 5}),
+    Case("search_offline_assets", {"external_root": "/ext", "size": 5}),
     Case("search_album_assets", {"album_id": ALBUM_ID, "size": 5}),
     Case(
         "probe_sample_match_rate",

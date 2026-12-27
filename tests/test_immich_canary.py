@@ -6,6 +6,7 @@ import json
 import sqlite3
 import stat
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -44,6 +45,11 @@ Version = tuple[int, int, int]
 VERSION_PATH, SEARCH_PATH = "/api/server/version", "/api/search/metadata"
 FLAT_OFFLINE = {"isOffline": True, "page": 1, "size": OFFLINE_PAGE_SIZE}
 STRUCTURED_OFFLINE = {"filter": {"isOffline": {"eq": True}}, "size": OFFLINE_PAGE_SIZE}
+FLAT_OFFLINE_IN_ROOT = FLAT_OFFLINE | {"originalPath": "/ext/"}
+STRUCTURED_OFFLINE_IN_ROOT = {
+    "filter": {"isOffline": {"eq": True}, "originalPath": {"startsWith": "/ext/"}},
+    "size": OFFLINE_PAGE_SIZE,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -95,6 +101,13 @@ def _version_response(version: Version | None) -> httpx.Response:
     return httpx.Response(200, json=dict(zip(("major", "minor", "patch"), version, strict=True)))
 
 
+def _path_matches(path: str, wanted: str | dict[str, str] | None) -> bool:
+    """Match like Immich: a flat search finds the text anywhere, a structured one at the start."""
+    if isinstance(wanted, dict):
+        return path.startswith(wanted["startsWith"])
+    return wanted is None or wanted in path
+
+
 def _server(
     live: list[dict[str, Any]],
     offline: list[dict[str, Any]] | httpx.Response,
@@ -118,6 +131,7 @@ def _server(
                 return offline
             # A flat offline search includes the trash; a structured one unless `trashedAt` is set.
             pool = [a for a in offline if "trashedAt" not in tree or not a.get("isTrashed")]
+            pool = [a for a in pool if _path_matches(a["originalPath"], tree.get("originalPath"))]
         else:
             pool = live
         start = (body.get("page", 1) - 1) * body["size"]
@@ -170,7 +184,7 @@ def test_healthy_tick_records_counts_with_one_extra_request(tmp_path: Path) -> N
     calls = _tick(cfg, _assets(LIBRARY_SIZE) + outside, outside)
 
     offline_calls = [body for body in calls if "isOffline" in body]
-    assert offline_calls == [{"isOffline": True, "page": 1, "size": OFFLINE_PAGE_SIZE}]
+    assert offline_calls == [FLAT_OFFLINE_IN_ROOT]
     path = cfg.state_dir / IMMICH_CANARY_FILE
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     text = path.read_text(encoding="utf-8")
@@ -333,7 +347,8 @@ def test_tick_counts_trashed_offline_assets_without_more_requests(
     paths: list[str] = []
     with patch("cloudalbumsync.immich.time.time", return_value=1000.0):
         calls = _tick(cfg, _assets(LIBRARY_SIZE), offline, version=version, paths=paths)
-    assert calls[-1] == (STRUCTURED_OFFLINE if version == (3, 2, 0) else FLAT_OFFLINE)
+    structured = version == (3, 2, 0)
+    assert calls[-1] == (STRUCTURED_OFFLINE_IN_ROOT if structured else FLAT_OFFLINE_IN_ROOT)
     assert sorted(paths) == ["/api/albums", SEARCH_PATH, SEARCH_PATH, VERSION_PATH]
     raw = json.loads((cfg.state_dir / IMMICH_CANARY_FILE).read_text(encoding="utf-8"))
     assert raw == {
@@ -461,6 +476,63 @@ def test_full_offline_page_outside_external_root_is_not_a_spike(tmp_path: Path) 
     assert record is not None
     assert record.warnings == ()
     assert record.state == "unknown"
+
+
+@pytest.mark.parametrize("version", [None, (3, 1, 9), (3, 2, 0), (4, 0, 1)], ids=str)
+@pytest.mark.parametrize(("gone", "state"), [(0, "ok"), (7, "warn")])
+def test_offline_assets_of_another_library_do_not_fill_the_page(
+    tmp_path: Path, version: Version | None, gone: int, state: str
+) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    other = _assets(OFFLINE_PAGE_SIZE + 5, root="/other", name="else")
+    calls = _tick(cfg, _assets(LIBRARY_SIZE), other + _assets(gone, name="gone"), version=version)
+    assert sum("isOffline" in body.get("filter", body) for body in calls) == 1
+    record = load_immich_canary(cfg.state_dir)
+    assert record is not None
+    assert (record.state, record.offline_count, record.offline_truncated) == (state, gone, False)
+
+
+def test_offline_path_that_only_contains_the_root_is_not_counted(tmp_path: Path) -> None:
+    """The flat filter matches anywhere in the path, so the local check has to stay."""
+    cfg = _cfg(tmp_path.resolve())
+    _tick(cfg, _assets(LIBRARY_SIZE), _assets(20, root="/mnt/ext") + _assets(1, name="gone"))
+    record = load_immich_canary(cfg.state_dir)
+    assert record is not None and (record.state, record.offline_count) == ("ok", 1)
+
+
+@pytest.mark.parametrize(
+    ("version", "scoped", "unscoped"),
+    [
+        (None, FLAT_OFFLINE_IN_ROOT, FLAT_OFFLINE),
+        ((3, 1, 9), FLAT_OFFLINE_IN_ROOT, FLAT_OFFLINE),
+        ((3, 2, 0), STRUCTURED_OFFLINE_IN_ROOT, STRUCTURED_OFFLINE),
+        ((4, 0, 1), STRUCTURED_OFFLINE_IN_ROOT, STRUCTURED_OFFLINE),
+    ],
+)
+def test_offline_body_is_limited_to_a_root_the_server_can_filter(
+    version: Version | None, scoped: dict[str, Any], unscoped: dict[str, Any]
+) -> None:
+    calls: list[dict[str, Any]] = []
+    transport = httpx.MockTransport(_server([], [], calls, version=version))
+    with ImmichClient(BASE_URL, "k", transport=transport) as client:
+        for root in ("/ext", "/ext/", "/", "/Fotos/M\u00fcnchen", "/ext\\photos"):
+            client.search_offline_assets(external_root=root)
+    assert calls == [scoped, scoped, unscoped, unscoped, unscoped]
+
+
+@pytest.mark.parametrize("version", [(3, 1, 9), (3, 2, 0)], ids=str)
+def test_root_the_server_cannot_filter_is_still_checked_locally(
+    tmp_path: Path, version: Version
+) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    root = "/M\u00fcnchen"
+    cfg = replace(cfg, immich=replace(cfg.immich, external_root=root))
+    live = _assets(LIBRARY_SIZE, root=root)
+    # The server may store the other Unicode form of the same root.
+    gone = _assets(7, root="/Mu\u0308nchen", name="gone")
+    _tick(cfg, live, _assets(5, root="/other") + gone, version=version)
+    record = load_immich_canary(cfg.state_dir)
+    assert record is not None and (record.state, record.offline_count) == ("warn", 7)
 
 
 def test_warnings_take_precedence_over_unknown_offline(tmp_path: Path) -> None:

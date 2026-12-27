@@ -611,7 +611,7 @@ def _is_under_root(asset: dict[str, Any], config: AppConfig) -> bool:
 def _count_offline(client: ImmichClient, config: AppConfig) -> tuple[int, bool] | None:
     """Return (offline assets under the root, page was full), or None if the request failed."""
     try:
-        items = client.search_offline_assets()
+        items = client.search_offline_assets(external_root=config.immich.external_root)
     except ImmichApiError:
         return None  # recorded as `unknown`; the canary must never fail the bridge tick
     return sum(_is_under_root(item, config) for item in items), len(items) >= OFFLINE_PAGE_SIZE
