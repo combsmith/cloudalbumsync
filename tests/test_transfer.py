@@ -38,6 +38,7 @@ from cloudalbumsync.sync_db import (
     save_export_signatures,
 )
 from cloudalbumsync.transfer import (
+    LAST_BACKUP_STAMP,
     MARKER_FILENAME,
     build_file_expectations,
     build_rsync_cmd,
@@ -963,3 +964,184 @@ def test_unsupported_readlink_falls_back_to_logical_ancestors(
     with pytest.raises(RemoteLibraryMismatchError, match="'/volume1/photos'"):
         _run_on(nas, tmp_path)
     assert "rsync" not in nas.programs
+
+
+# --- person names in the database backup (issue #195) --------------------------------------------
+
+PERSON = "Zebulina Quackenworth"
+# Tables, indexes and triggers of osxphotos 0.78.3 (export database 11.1) that matter here.
+OSXPHOTOS_SCHEMA = """
+CREATE TABLE version (id INTEGER PRIMARY KEY, osxphotos TEXT, exportdb TEXT);
+CREATE TABLE export_data (
+    id INTEGER PRIMARY KEY, filepath_normalized TEXT NOT NULL, filepath TEXT NOT NULL,
+    uuid TEXT NOT NULL, digest TEXT, export_options INTEGER, timestamp DATETIME, error JSON,
+    UNIQUE(filepath_normalized)
+);
+CREATE INDEX idx_export_data_uuid ON export_data (uuid);
+CREATE TABLE export_results_data (id INTEGER PRIMARY KEY, datetime TEXT, export_results BLOB);
+CREATE TABLE config (id INTEGER PRIMARY KEY, datetime TEXT, config TEXT);
+CREATE TABLE photoinfo (
+    id INTEGER PRIMARY KEY, uuid TEXT NOT NULL, photoinfo JSON, UNIQUE(uuid)
+);
+CREATE UNIQUE INDEX idx_photoinfo_uuid ON photoinfo (uuid);
+CREATE TABLE history_path (
+    id INTEGER PRIMARY KEY, filepath_normalized TEXT NOT NULL, uuid TEXT NOT NULL
+);
+CREATE TABLE history (
+    id INTEGER PRIMARY KEY, filepath_id INTEGER, datetime DATETIME, action TEXT, diff JSON
+);
+CREATE INDEX idx_history_filepath_id ON history (filepath_id);
+CREATE TRIGGER insert_history_datetime_trigger AFTER INSERT ON history
+BEGIN
+    UPDATE history SET datetime = STRFTIME('%Y-%m-%d %H:%M:%f', 'NOW') WHERE id = NEW.id;
+END;
+"""
+NAME_TABLES = {"photoinfo", "history"}
+BLOCK_DELETE = "CREATE TRIGGER block BEFORE DELETE ON {} BEGIN SELECT RAISE(ABORT, 'no'); END"
+
+
+def _create_osxphotos_db(db_path: Path) -> None:
+    """Write an `export.db` in WAL mode, as osxphotos does, with `PERSON` in both name tables.
+
+    One name is in a deleted row, so it is only in the unused space of the file.
+    """
+    info = json.dumps({"persons": [PERSON], "face_info": [{"name": PERSON}], "pad": "x" * 6000})
+    diff = json.dumps([["change", "persons", [PERSON, "_UNKNOWN_"]]])
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript(OSXPHOTOS_SCHEMA)
+    conn.execute("INSERT INTO version (osxphotos, exportdb) VALUES ('0.78.3', '11.1')")
+    conn.execute("INSERT INTO config (datetime, config) VALUES ('2026-12-01', 'update = true')")
+    conn.execute("INSERT INTO export_results_data (export_results) VALUES (x'00ff10')")
+    for i in range(20):
+        path, uuid = f"2026/img_{i}.heic", f"{i:08d}-1111-4111-8111-111111111111"
+        conn.execute(
+            "INSERT INTO export_data (filepath_normalized, filepath, uuid, digest)"
+            " VALUES (?, ?, ?, ?)",
+            (path, path.upper(), uuid, f"digest-{i}"),
+        )
+        conn.execute("INSERT INTO photoinfo (uuid, photoinfo) VALUES (?, ?)", (uuid, info))
+        conn.execute(
+            "INSERT INTO history_path (filepath_normalized, uuid) VALUES (?, ?)", (path, uuid)
+        )
+        conn.execute(
+            "INSERT INTO history (filepath_id, action, diff) VALUES (?, 'update', ?)", (i + 1, diff)
+        )
+    conn.commit()
+    conn.execute("DELETE FROM photoinfo WHERE id = 20")
+    conn.commit()
+    conn.close()
+
+
+def _execute(db_path: Path, sql: str) -> None:
+    conn = sqlite3.connect(db_path)
+    conn.execute(sql)
+    conn.commit()
+    conn.close()
+
+
+def _db_content(db_path: Path) -> tuple[list[Any], dict[str, list[Any]]]:
+    """Return the schema and the rows of every table."""
+    conn = sqlite3.connect(db_path)
+    schema = conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall()
+    tables = {
+        name: conn.execute(f"SELECT * FROM {name} ORDER BY id").fetchall()
+        for kind, name, _sql in schema
+        if kind == "table"
+    }
+    conn.close()
+    return schema, tables
+
+
+class BackupNas(FakeNas):
+    """`FakeNas` that keeps the database file sent by the backup."""
+
+    def __init__(self, received: Path) -> None:
+        super().__init__({OWN_DIR: _marker(LIB_UUID)})
+        self.received = received
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--whole-file" in cmd and cmd[-1].endswith("/export.db"):
+            source = Path(cmd[-2])
+            assert [p.name for p in source.parent.iterdir()] == ["export.db"]
+            self.received.write_bytes(source.read_bytes())
+        return super().__call__(cmd, **kwargs)
+
+
+def _names_cfg(root: Path, *, xmp_person_names: bool) -> AppConfig:
+    cfg = _cfg(root.resolve())
+    return replace(cfg, spool=replace(cfg.spool, xmp_person_names=xmp_person_names))
+
+
+def _backup(cfg: AppConfig, nas: FakeNas) -> str:
+    with patch(TRUSTED, side_effect=lambda n: f"/usr/bin/{n}"):
+        return maybe_backup_export_db(cfg, LIB_UUID, runner=nas, sleeper=lambda _: None)
+
+
+def test_backup_without_person_names_removes_only_details_and_history(tmp_path: Path) -> None:
+    cfg = _names_cfg(tmp_path, xmp_person_names=False)
+    export_db = cfg.state_dir / "export.db"
+    _create_osxphotos_db(export_db)
+    original = export_db.read_bytes()
+    assert PERSON.encode() in original
+    nas = BackupNas(tmp_path / "received.db")
+
+    assert _backup(cfg, nas) == "ok"
+
+    assert PERSON.encode() not in nas.received.read_bytes()
+    assert export_db.read_bytes() == original
+    schema, tables = _db_content(export_db)
+    sent_schema, sent_tables = _db_content(nas.received)
+    assert sent_schema == schema
+    assert all(tables.values())
+    assert sent_tables == {n: [] if n in NAME_TABLES else rows for n, rows in tables.items()}
+
+
+def test_backup_with_person_names_sends_the_whole_database(tmp_path: Path) -> None:
+    cfg = _names_cfg(tmp_path, xmp_person_names=True)
+    export_db = cfg.state_dir / "export.db"
+    _create_osxphotos_db(export_db)
+    nas = BackupNas(tmp_path / "received.db")
+
+    assert _backup(cfg, nas) == "ok"
+
+    assert nas.received.stat().st_size == export_db.stat().st_size
+    assert _db_content(nas.received) == _db_content(export_db)
+
+
+@pytest.mark.parametrize("missing", [("history",), ("photoinfo",), ("history", "photoinfo")])
+def test_backup_without_person_names_accepts_missing_tables(
+    tmp_path: Path, missing: tuple[str, ...]
+) -> None:
+    cfg = _names_cfg(tmp_path, xmp_person_names=False)
+    export_db = cfg.state_dir / "export.db"
+    _create_osxphotos_db(export_db)
+    for table in missing:
+        _execute(export_db, f"DROP TABLE {table}")
+    nas = BackupNas(tmp_path / "received.db")
+
+    assert _backup(cfg, nas) == "ok"
+    assert PERSON.encode() not in nas.received.read_bytes()
+
+
+@pytest.mark.parametrize("table", sorted(NAME_TABLES))
+def test_failed_name_removal_sends_nothing_and_is_retried(tmp_path: Path, table: str) -> None:
+    cfg = _names_cfg(tmp_path, xmp_person_names=False)
+    export_db = cfg.state_dir / "export.db"
+    _create_osxphotos_db(export_db)
+    _execute(export_db, BLOCK_DELETE.format(table))
+    (cfg.spool.dir / "a.heic").write_bytes(b"photo")
+    store = SyncStateStore(cfg.state_dir)
+    nas = BackupNas(tmp_path / "received.db")
+
+    res = _run(cfg, store, runner=nas)
+
+    assert (res.status, res.db_backup_status) == ("ok", "failed_name_removal")
+    assert not nas.received.exists()
+    assert not any(".cas-dr" in arg for argv in nas.commands for arg in argv)
+    assert not (cfg.state_dir / LAST_BACKUP_STAMP).exists()
+    assert not list(cfg.state_dir.glob("cas-db-bak-*"))
+
+    _execute(export_db, "DROP TRIGGER block")
+    assert _run(cfg, store, runner=nas).db_backup_status == "ok"
+    assert PERSON.encode() not in nas.received.read_bytes()
