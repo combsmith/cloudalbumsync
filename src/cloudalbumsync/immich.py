@@ -22,6 +22,7 @@ import httpx
 
 from ._safe_io import PinnedDir, bounded_iter_jsonl, is_count, is_timestamp, sqlite_ro_uri
 from .exceptions import ImmichApiError, UnsafePathError
+from .immich_contract import SHARED_ALBUM_LIST_VERSION, STRUCTURED_SEARCH_VERSION
 from .models import ImmichConfig
 from .sync_db import is_valid_uuid
 
@@ -31,8 +32,6 @@ PEOPLE_PAGE_SIZE = 1000  # largest page `/api/people` accepts
 MAX_PEOPLE_PAGES = 10_000
 MAX_SCAN_ASSETS = 10_000_000  # bounds a scan whose server never stops handing out tokens
 _SEARCH_PATH = "/api/search/metadata"
-_STRUCTURED_SEARCH_VERSION = (3, 2, 0)  # first release with the `filter` + `cursor` body
-_SHARED_LIST_VERSION = (3, 0, 0)  # first release whose album list includes shared albums
 _RETRYABLE_STATUS = frozenset({429, *range(500, 600)})
 _MAX_ATTEMPTS = 3
 _BACKOFF_STEP_SECONDS = 0.5
@@ -483,7 +482,9 @@ class ImmichClient:
         releases return only owned albums and do not know the parameter.
         """
         version = self.server_version
-        query = "?isOwned=true" if version is not None and version >= _SHARED_LIST_VERSION else ""
+        query = (
+            "?isOwned=true" if version is not None and version >= SHARED_ALBUM_LIST_VERSION else ""
+        )
         data = self._request_json("GET", f"/api/albums{query}")
         if not isinstance(data, list) or not all(isinstance(album, dict) for album in data):
             raise ImmichApiError("Immich returned a malformed album list for GET /api/albums")
@@ -513,7 +514,7 @@ class ImmichClient:
         An unknown version means the flat body, which every release accepts.
         """
         version = self.server_version
-        return version is not None and version >= _STRUCTURED_SEARCH_VERSION
+        return version is not None and version >= STRUCTURED_SEARCH_VERSION
 
     @property
     def supports_unstacked_filter(self) -> bool:
@@ -538,7 +539,7 @@ class ImmichClient:
         if unstacked_only and not self.supports_unstacked_filter:
             raise ImmichApiError(
                 "This Immich server does not support filtering out stacked assets "
-                f"(needs {'.'.join(map(str, _STRUCTURED_SEARCH_VERSION))} or newer)"
+                f"(needs {'.'.join(map(str, STRUCTURED_SEARCH_VERSION))} or newer)"
             )
         # A top-level field in both shapes. Leaving it out returns stacked assets too.
         stacks = {"withStacked": False} if unstacked_only else {}
