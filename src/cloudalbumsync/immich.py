@@ -401,12 +401,15 @@ class ImmichClient:
         path = "/api/users/me"
         data = self._request_json("GET", path)
         user = data if isinstance(data, dict) else {}
-        user_id, name, email = user.get("id"), user.get("name"), user.get("email")
-        if not (isinstance(user_id, str) and isinstance(name, str) and isinstance(email, str)):
+        # `name` may be null instead of empty, but a missing one is not an Immich account.
+        user_id, name, email = user.get("id"), user.get("name", False), user.get("email")
+        if not (
+            isinstance(user_id, str) and isinstance(name, str | None) and isinstance(email, str)
+        ):
             raise ImmichApiError(f"Immich returned a malformed user for GET {path}")
         if not user_id or not email:
             raise ImmichApiError(f"Immich returned an incomplete user for GET {path}")
-        return ImmichUser(id=user_id, name=name, email=email)
+        return ImmichUser(id=user_id, name=name or "", email=email)
 
     def get_api_key_permissions(self) -> frozenset[str]:
         """Return the permissions of the API key itself, which every key may ask for.
@@ -628,9 +631,12 @@ class ImmichClient:
         Never retried, and a malformed answer raises instead of reading as "nothing offline".
         """
         path = _SEARCH_PATH
-        data = self._request_json(
-            "POST", path, json_body={"isOffline": True, "page": 1, "size": size}, max_attempts=1
-        )
+        body: dict[str, Any] = {"isOffline": True, "page": 1, "size": size}
+        if self._structured_search:
+            # Not from `_search_body`: its `trashedAt` condition would hide nearly every offline
+            # asset, because Immich moves them to the trash.
+            body = {"filter": {"isOffline": {"eq": True}}, "size": size}
+        data = self._request_json("POST", path, json_body=body, max_attempts=1)
         assets = data.get("assets") if isinstance(data, dict) else None
         items = assets.get("items") if isinstance(assets, dict) else None
         if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):

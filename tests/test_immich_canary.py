@@ -40,6 +40,10 @@ from cloudalbumsync.sync_db import SyncStateStore
 BASE_URL = "https://immich.example.invalid"
 LIBRARY_SIZE = 100
 Handler = Callable[[httpx.Request], httpx.Response]
+Version = tuple[int, int, int]
+VERSION_PATH, SEARCH_PATH = "/api/server/version", "/api/search/metadata"
+FLAT_OFFLINE = {"isOffline": True, "page": 1, "size": OFFLINE_PAGE_SIZE}
+STRUCTURED_OFFLINE = {"filter": {"isOffline": {"eq": True}}, "size": OFFLINE_PAGE_SIZE}
 
 
 @pytest.fixture(autouse=True)
@@ -85,25 +89,38 @@ def _mark_synced(cfg: AppConfig) -> None:
     )
 
 
+def _version_response(version: Version | None) -> httpx.Response:
+    if version is None:
+        return httpx.Response(404)
+    return httpx.Response(200, json=dict(zip(("major", "minor", "patch"), version, strict=True)))
+
+
 def _server(
     live: list[dict[str, Any]],
     offline: list[dict[str, Any]] | httpx.Response,
     calls: list[dict[str, Any]],
+    *,
+    version: Version | None = None,
+    paths: list[str] | None = None,
 ) -> Handler:
     def handler(request: httpx.Request) -> httpx.Response:
+        if paths is not None:
+            paths.append(request.url.path)
         if request.url.path == "/api/albums":
             return httpx.Response(200, json=[])
-        if request.url.path == "/api/server/version":
-            return httpx.Response(404)
+        if request.url.path == VERSION_PATH:
+            return _version_response(version)
         body: dict[str, Any] = json.loads(request.content)
         calls.append(body)
-        if body.get("isOffline"):
+        tree = body.get("filter", body)
+        if tree.get("isOffline"):
             if isinstance(offline, httpx.Response):
                 return offline
-            pool = offline
+            # A flat offline search includes the trash; a structured one unless `trashedAt` is set.
+            pool = [a for a in offline if "trashedAt" not in tree or not a.get("isTrashed")]
         else:
             pool = live
-        start = (body["page"] - 1) * body["size"]
+        start = (body.get("page", 1) - 1) * body["size"]
         items = pool[start : start + body["size"]]
         return httpx.Response(200, json={"assets": {"items": items}})
 
@@ -116,10 +133,12 @@ def _tick(
     offline: list[dict[str, Any]] | httpx.Response,
     *,
     dry_run: bool = False,
+    version: Version | None = None,
+    paths: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Run one bridge tick against a mock Immich; return the search request bodies."""
     calls: list[dict[str, Any]] = []
-    transport = httpx.MockTransport(_server(live, offline, calls))
+    transport = httpx.MockTransport(_server(live, offline, calls, version=version, paths=paths))
 
     def factory(url: str, key: str, *, timeout_seconds: float) -> ImmichClient:
         return ImmichClient(url, key, timeout_seconds=timeout_seconds, transport=transport)
@@ -252,6 +271,8 @@ def test_offline_network_error_is_not_retried() -> None:
     attempts: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == VERSION_PATH:
+            return httpx.Response(404)
         attempts.append(request.url.path)
         raise httpx.ConnectError("down")
 
@@ -261,6 +282,70 @@ def test_offline_network_error_is_not_retried() -> None:
     ):
         client.search_offline_assets()
     assert attempts == ["/api/search/metadata"]
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        (None, FLAT_OFFLINE),
+        ((2, 0, 0), FLAT_OFFLINE),
+        ((3, 1, 9), FLAT_OFFLINE),
+        ((3, 2, 0), STRUCTURED_OFFLINE),
+        ((4, 0, 1), STRUCTURED_OFFLINE),
+    ],
+)
+def test_offline_body_follows_the_server_version(
+    version: Version | None, expected: dict[str, Any]
+) -> None:
+    calls: list[dict[str, Any]] = []
+    transport = httpx.MockTransport(_server([], _assets(2), calls, version=version))
+    with ImmichClient(BASE_URL, "k", transport=transport) as client:
+        assert client.search_offline_assets() == _assets(2)
+    assert calls == [expected]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(503),
+        httpx.Response(200, json={"assets": {}}),
+        httpx.Response(200, json={"assets": {"items": [None]}}),
+        httpx.Response(200, json=[]),
+    ],
+)
+def test_structured_offline_search_raises_and_is_not_retried(response: httpx.Response) -> None:
+    calls: list[dict[str, Any]] = []
+    transport = httpx.MockTransport(_server([], response, calls, version=(3, 2, 0)))
+    with (
+        ImmichClient(BASE_URL, "k", transport=transport) as client,
+        pytest.raises(ImmichApiError),
+    ):
+        client.search_offline_assets()
+    assert calls == [STRUCTURED_OFFLINE]
+
+
+@pytest.mark.parametrize("version", [None, (3, 1, 9), (3, 2, 0)], ids=str)
+def test_tick_counts_trashed_offline_assets_without_more_requests(
+    tmp_path: Path, version: Version | None
+) -> None:
+    cfg = _cfg(tmp_path.resolve())
+    offline = [asset | {"isTrashed": True} for asset in _assets(7, name="gone")]
+    paths: list[str] = []
+    with patch("cloudalbumsync.immich.time.time", return_value=1000.0):
+        calls = _tick(cfg, _assets(LIBRARY_SIZE), offline, version=version, paths=paths)
+    assert calls[-1] == (STRUCTURED_OFFLINE if version == (3, 2, 0) else FLAT_OFFLINE)
+    assert sorted(paths) == ["/api/albums", SEARCH_PATH, SEARCH_PATH, VERSION_PATH]
+    raw = json.loads((cfg.state_dir / IMMICH_CANARY_FILE).read_text(encoding="utf-8"))
+    assert raw == {
+        "state": "warn",
+        "offline_count": 7,
+        "offline_truncated": False,
+        "live_count": LIBRARY_SIZE,
+        "matched_count": LIBRARY_SIZE,
+        "checked_at": 1000.0,
+        "full_sweep_at": 1000.0,
+        "warnings": ["offline_spike"],
+    }
 
 
 def test_failed_offline_request_does_not_hide_an_empty_library(tmp_path: Path) -> None:

@@ -105,6 +105,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Metadata write-back now sends and tracks each album, the favorite and the keyword set of a photo as separate writes. When one fails, the others are still recorded and only the failed one is tried again, and a pending or quarantined write is not repeated when the photo gains another change. Ledger rows and `missing_state.json` files from earlier versions stay valid, and `ops_planned`, `ops_applied` and `ops_missing` still count photos (#64).
 - `cas launchd install` and `uninstall` now use `launchctl bootstrap` / `bootout` instead of `load` / `unload`. Installing again reloads the agents so that changes take effect, which stops a scheduled run in progress, and `install` prints a note when macOS did not load an agent (#70).
 - When the canary finds missing tables or columns, its message now also asks the user to run `cas doctor --schema-fingerprint` and share the result (#81).
+- The offline count of the Immich mount canary now uses the structured `filter` search on Immich 3.2.0 and later, where the old search fields are deprecated, so the warning about a lost mount keeps working if Immich removes them. Older and unknown versions get the same request as before, and the counts do not change (#222).
 
 ### Fixed
 
@@ -121,6 +122,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stop exporting and transferring unselected burst frames again on every run: the Photos snapshot now lists every frame of a burst, so a synced frame stays in `skip_uuids.txt` until it changes. Frames synced by earlier versions are exported one more time and then settle (#80).
 - Remember which Photos writes had started when a run is cut short: each `osascript` batch is saved in `bridge_add_intents.json` (mode `0600`) before it runs, and writes with an unknown result are held back until a newer Photos snapshot shows which albums, keywords and favorites were applied. A batch timeout is now a normal bridge error (exit code 1) instead of a traceback, an album added before a later album failed stays removable, and a crashed `AlbumRemoveHelper` no longer turns its own removals into tombstones (#59).
 - The Photos snapshot no longer fails when a photo is in both an album without a title and an album with one (#154).
+- `cas doctor --probe-immich` accepts an Immich account whose name is null, which Immich v5 returns instead of an empty string. `immich_account` stays `ok` and shows an empty name (#221).
 
 ## [0.1.0] - 2026-12-23
 
