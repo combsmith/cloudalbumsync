@@ -289,6 +289,14 @@ class ProvenanceLedger:
                 live.pop(key, None)
         self._save_bridge_removals(live)
 
+    def completed_bridge_removals(self) -> list[tuple[str, str, float]]:
+        """Return `(uuid, album, completed_at)` of removals that no snapshot has confirmed yet."""
+        return [
+            (uid, album, float(meta["at"]))
+            for (uid, album), meta in sorted(self._load_bridge_removals().items())
+            if meta["status"] == "completed"
+        ]
+
     def _save_bridge_removals(self, live: dict[tuple[str, str], dict[str, Any]]) -> None:
         self.save_json_state(
             BRIDGE_REMOVALS_FILE,
