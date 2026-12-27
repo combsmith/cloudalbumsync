@@ -234,7 +234,11 @@ def _locate(path: Path) -> tuple[Path, str]:
 def _warn_ignored(flag: str, count: int, reason: str) -> None:
     if count:
         logging.getLogger(__name__).warning(
-            "Ignored rows during import", extra={"flag": flag, "count": count, "reason": reason}
+            "Ignored %d rows of %s: %s",
+            count,
+            flag,
+            reason,
+            extra={"flag": flag, "count": count, "reason": reason},
         )
 
 
@@ -795,8 +799,6 @@ def _revoked_entries(
         if len(kept) < len(entry.albums_added):
             ids = {album: album_id for album, album_id in entry.album_ids.items() if album in kept}
             corrections.append(replace(entry, albums_added=kept, album_ids=ids))
-        elif not write.albums and not write.keywords and write.favorite is None and len(kept) == len(entry.albums_added):
-            corrections.append(replace(entry, albums_added=()))
     return corrections
 
 
