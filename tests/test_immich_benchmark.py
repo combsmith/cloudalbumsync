@@ -153,3 +153,44 @@ def test_structured_server_rejects_mixed_or_unmodelled_bodies(body: dict[str, An
     server = SyntheticImmichServer(SMALL, "3.x", (4, 0, 1))
     with httpx.Client(base_url=BASE_URL, transport=server.transport()) as client:
         assert client.post("/api/search/metadata", json=body).status_code == 400
+
+
+IN_ROOT = {"isOffline": {"eq": True}, "originalPath": {"startsWith": "/ext/"}}
+
+
+@pytest.mark.parametrize(
+    ("version", "body", "found"),
+    [
+        (None, {"isOffline": True}, "abc"),
+        (None, {"isOffline": True, "page": 1, "size": 2}, "ab"),
+        (None, {"isOffline": True, "page": 1, "size": 1000, "originalPath": "/ext/"}, "bc"),
+        (None, {"isOffline": True, "page": 1, "size": 1, "originalPath": "/ext/"}, "b"),
+        ((4, 0, 1), {"filter": {"isOffline": {"eq": True}}, "size": 1000}, "abc"),
+        ((4, 0, 1), {"filter": IN_ROOT, "size": 1000}, "bc"),
+        ((4, 0, 1), {"filter": IN_ROOT, "size": 1}, "b"),
+    ],
+)
+def test_offline_search_applies_the_path_and_size(
+    version: tuple[int, int, int] | None, body: dict[str, Any], found: str
+) -> None:
+    offline = ("/other/a", "/ext/b", "/ext/c")
+    server = SyntheticImmichServer(SMALL, "3.x", version, offline=offline)
+    with httpx.Client(base_url=BASE_URL, transport=server.transport()) as client:
+        response = client.post("/api/search/metadata", json=body)
+    items = response.raise_for_status().json()["assets"]["items"]
+    assert "".join(item["originalPath"][-1] for item in items) == found
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"isOffline": True, "page": 2, "size": 5},
+        {"filter": IN_ROOT | {"trashedAt": {"eq": None}}, "size": 5},  # hides the trash
+        {"filter": IN_ROOT | {"originalPath": {"eq": "/ext/"}}, "size": 5},
+        {"filter": IN_ROOT, "size": 5, "originalPath": "/ext/"},
+    ],
+)
+def test_offline_search_rejects_what_it_does_not_model(body: dict[str, Any]) -> None:
+    server = SyntheticImmichServer(SMALL, "3.x", (4, 0, 1), offline=("/ext/b",))
+    with httpx.Client(base_url=BASE_URL, transport=server.transport()) as client:
+        assert client.post("/api/search/metadata", json=body).status_code == 400
