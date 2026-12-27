@@ -507,6 +507,27 @@ def test_queue_mode_still_removes_and_never_touches_the_state(tmp_path: Path) ->
     assert not bridge.state_path.exists()
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_malformed_queue_records_are_counted_in_a_warning(tmp_path: Path, dry_run: bool) -> None:
+    bridge = Bridge(_cfg(tmp_path.resolve(), mode="jsonl_queue"), FakeImmich().handle)
+    _written(bridge, U1, TRIPS)
+    assert bridge.cfg.immich.queue_path is not None
+    records = [
+        {"uuid": U1, "albums": TRIPS},
+        {"uuid": U1, "add_keywords": True},
+        {"uuid": U2, "add_albums": [PETS]},
+    ]
+    bridge.cfg.immich.queue_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    result = bridge.run(dry_run=dry_run)
+    assert (bridge.additions, bridge.removals) == ({U2: (PETS,)}, {})
+    (warning,) = [text for text in result.warnings if "queue" in text]
+    assert "Skipped 2 " in warning
+    assert TRIPS not in warning
+    assert U1 not in warning
+
+
 # --------------------------------------------------------------------------- when state is saved
 
 
