@@ -29,6 +29,7 @@ from .exceptions import (
     CredentialError,
     ImmichApiError,
     LockHeldError,
+    MenuBarError,
     MetadataBridgeError,
     RemoteLibraryMismatchError,
     SkipListAbortError,
@@ -85,6 +86,8 @@ FAILURES: Mapping[type[BaseException], Failure] = MappingProxyType(
         ArchiveManifestVersionError: Failure("transfer", "manifest_version_unsupported"),
         ArchiveManifestFormatError: Failure("transfer", "manifest_format_invalid"),
         ArchiveManifestError: Failure("transfer", "manifest_failed"),
+        # Only `cas menubar` raises this, which sends no heartbeat.
+        MenuBarError: Failure(None, "menubar_app_failed"),
     }
 )
 

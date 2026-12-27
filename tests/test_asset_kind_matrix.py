@@ -341,15 +341,25 @@ def test_album_removal_waits_until_no_file_is_in_the_album(
         assert dict(ops[0].album_ids_to_remove) == {TRIPS: f"ID-{TRIPS}"}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="`remove_albums` on one file's queue record wins over another file of the same photo "
-    "that is still in the album, so a removal is planned (#82, AC 3)",
+@pytest.mark.parametrize(
+    "removal_first",
+    [
+        True,
+        pytest.param(
+            False,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="a later `remove_albums` on one file's queue record wins over another file "
+                "of the same photo that is still in the album, so a removal is planned "
+                "(#82, AC 3)",
+            ),
+        ),
+    ],
 )
 @pytest.mark.parametrize("name", MULTI_FILE)
 def test_album_removal_request_for_one_file_keeps_the_other_files_album(
-    tmp_path: Path, name: str
+    tmp_path: Path, name: str, removal_first: bool
 ) -> None:
     cfg = _cfg(tmp_path.resolve())
     _write_export_db(cfg, MULTI_FILE[name])
@@ -359,8 +369,9 @@ def test_album_removal_request_for_one_file_keeps_the_other_files_album(
     # Only `jsonl_queue` records can carry `remove_albums`.
     removed = _record(index, first) | {"remove_albums": [TRIPS]}
     kept = _record(index, second, albums=[TRIPS])
+    records = [removed, kept] if removal_first else [kept, removed]
 
-    ops = reconcile_operations([removed, kept], ledger=ledger, snapshot=_row(SPECIAL, TRIPS))
+    ops = reconcile_operations(records, ledger=ledger, snapshot=_row(SPECIAL, TRIPS))
 
     assert [op.albums_to_remove for op in ops if op.albums_to_remove] == []
 

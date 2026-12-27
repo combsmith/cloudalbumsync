@@ -93,6 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Test corpus of the Immich API of 3.0.0, 3.2.0, 3.4.3 and 4.0.1 (`tests/fixtures/immich_api/`): CI checks `immich_contract.py` against each release and names every field that is missing, may be null, is deprecated or has another type. `scripts/immich_api_fixture.py` creates the file of a new release from its published API description (#225).
 - The bridge, the mount canary, `cas bridge --plan-stacks` and `--plan-people`, and the `immich_account` check are now tested against a synthetic server of each Immich release in the test corpus, and against a next major version derived from the newest one, which rejects deprecated search fields and returns null for empty names. `cas` itself is unchanged (#226).
 - Added `cas migrate`, which imports the state of an existing `osxphotos` export and JSONL metadata bridge (`--export-db`, `--dedup-uuids`, `--problem-uuids`, `--snapshot-jsonl`, `--bridge-writes-jsonl`), so that the library is not exported again. `--dry-run` prints the same counts without changing `state_dir`, and a repeated import adds only what is missing (#260).
+- Added a native macOS menu bar app and `cas menubar {install,uninstall,status}`. The app is compiled and signed ad hoc on your Mac (macOS 14 or later, Xcode Command Line Tools), shows the health layers of every profile, and offers flush, pause, resume and dashboard actions for the default configuration (#262).
 
 ### Changed
 
@@ -134,6 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cas doctor --probe-immich` accepts an Immich account whose name is null, which Immich v5 returns instead of an empty string. `immich_account` stays `ok` and shows an empty name (#221).
 - The Immich mount canary now asks the server only for offline assets under `immich.external_root` (except when it is `/` or contains non-ASCII characters or a backslash). Before, 1,000 or more offline assets of another library could hide those of this library or keep the canary at `unknown` (#254).
 - A `jsonl_queue` record whose `albums`, `add_albums`, `remove_albums`, `keywords` or `add_keywords` is not a list of strings no longer removes the album it names or stops the whole reconcile. The record is skipped, no album is removed from its photo in that run, and the bridge warnings give the number of skipped records (#264).
+- When several `jsonl_queue` records change the same album of a photo, the last one now wins. Before, an album that was removed and then added again was still removed from the photo, and one that was added and then removed was still added (#263).
 
 ## [0.1.0] - 2026-12-23
 

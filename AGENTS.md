@@ -31,6 +31,7 @@ This file is the single source of project-specific agent instructions, complemen
 - `src/cloudalbumsync/power.py`: Failure-tolerant `pmset` power/Low Power Mode reader (`unknown` off macOS or on failure).
 - `src/cloudalbumsync/network_cost.py`: Metered-network reader (`None` off macOS/failure) via bundled Swift helper; only first gate check compiles (after `xcode-select -p`); status/doctor/MCP never compile/run; no interface names, SSIDs, or addresses.
 - `src/cloudalbumsync/swift_helper.py`: Compile-and-cache helper (`state_dir/bin`, `0700`, source-hash name, atomic move).
+- `src/cloudalbumsync/menubar_app.py`: `cas menubar` builds, ad-hoc signs, installs and removes `CloudAlbumSync.app` (`MenuBarApp.swift`); never touches a bundle with another `CFBundleIdentifier`. The app runs only fixed `cas` arguments, no shell.
 - `src/cloudalbumsync/remote_probe.py`: Opt-in `--probe-remote` NAS probe (fixed read-only allow-list, 20s SSH budget, host/user/path-free); saves `0600` `remote_probe.json` (counts/states only) for doctor, MCP, and mount warning.
 - `src/cloudalbumsync/remediation.py`: Single table of fixed hints for NAS probe, drift, Immich canary, and heartbeat states; every new state needs a hint.
 - `src/cloudalbumsync/remote_sample.py`: Pure weekly rotating sample helpers (selection, screening, bounded batches, `stat` parsing, path redaction).
