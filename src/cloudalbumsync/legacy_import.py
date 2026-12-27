@@ -144,7 +144,7 @@ def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> dict[str, 
             _save_first_photos_snapshot(state, items)
         store = SyncStateStore(state)
         spool_manifest = capture_spool_manifest(config.spool.dir)
-        imported = _save_synced(
+        _save_synced(
             store,
             export,
             items,
@@ -152,12 +152,16 @@ def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> dict[str, 
             spool_manifest=spool_manifest,
             sidecar_xmp=config.spool.sidecar_xmp,
         )
-        _seed_export_signatures(state, spool_manifest, imported)
+        _seed_export_signatures(
+            state,
+            spool_manifest,
+            _bindable_records(store, export, spool_manifest, sidecar_xmp=config.spool.sidecar_xmp),
+        )
         store.add_dedup_uuids(dedup)
         known_problems = {problem.uuid for problem in store.list_problem_assets()}
         for uid in sorted(problems - known_problems):
             store.record_problem_strike(uid, error=PROBLEM_ERROR)
-        entries = _new_ledger_entries(writes, recorded)
+        entries = [*_new_ledger_entries(writes, recorded), *_revoked_entries(writes, recorded)]
         ledger.append_entries(entries)
         skipped, _problems = store.write_skip_and_problem_files(
             current_signatures=load_current_signatures(state)
@@ -336,10 +340,10 @@ def _remove_albums(earlier: list[_Write], removed: tuple[str, ...]) -> None:
 
 def _read_ledger_state(
     ledger: ProvenanceLedger,
-) -> tuple[dict[str, PhotoSnapshotItem], set[_WriteKey]]:
+) -> tuple[dict[str, PhotoSnapshotItem], dict[_WriteKey, LedgerEntry]]:
     """Return the confirmed snapshot and the operations that `state_dir` already has."""
     try:
-        recorded = {(entry.uuid, entry.op_hash) for entry in ledger.read_entries()}
+        recorded = {(entry.uuid, entry.op_hash): entry for entry in ledger.read_entries()}
     except (KeyError, TypeError, ValueError) as exc:
         raise CloudAlbumSyncError(
             f"{LEDGER_FILE} in state_dir was not written by cas. Move it out of state_dir, then "
@@ -376,7 +380,29 @@ def _read_export(config: AppConfig, path: Path | None, state: Path, work: Path) 
             photoinfo = _read_photoinfo(conn, relpaths)
     in_place = (source_dir, name) == (config.state_dir.resolve(), EXPORT_DB_FILE)
     install = not in_place and _needs_install(rows, state, work / "current")
+    if install:
+        with _reading("--export-db"):
+            _normalize_staged_paths(source, raw_rows, config.spool.dir)
     return _LegacyExport(relpaths, sizes, photoinfo, source if install else None)
+
+
+def _normalize_staged_paths(
+    source: Path, raw_rows: Sequence[tuple[Any, Any, Any]], spool_dir: Path
+) -> None:
+    """Store the spool-relative path in the staged copy, as transfer and the bridge match it."""
+    changes = {}
+    for _uid, raw_path, _size in raw_rows:
+        relpath = _spool_relpath(str(raw_path or ""), spool_dir)
+        if relpath is not None and relpath != raw_path:
+            changes[raw_path] = relpath
+    if not changes:
+        return
+    with contextlib.closing(sqlite3.connect(source)) as conn:
+        conn.executemany(
+            "UPDATE export_data SET filepath = ? WHERE filepath = ?",
+            [(new, old) for old, new in changes.items()],
+        )
+        conn.commit()
 
 
 def _group_relpaths(
@@ -474,6 +500,16 @@ def _install_export_db(source: Path, state: Path) -> None:
     finally:
         os.close(fd)
     with PinnedDir(source.parent) as staged, PinnedDir(state) as pinned:
+        if pinned.lstat(EXPORT_DB_FILE) is not None:
+            # Fold committed WAL rows into the main file first, so that an interruption after
+            # the side files move away still leaves a complete old database.
+            try:
+                with contextlib.closing(sqlite3.connect(state / EXPORT_DB_FILE)) as conn:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error as exc:
+                raise CloudAlbumSyncError(
+                    f"The {EXPORT_DB_FILE} in state_dir cannot be read; nothing was imported."
+                ) from exc
         # Move side files aside before replacing so a failed replace can restore them,
         # while a succeeded replace never lets SQLite replay the old WAL onto the new DB.
         backed_up: list[tuple[str, str]] = []
@@ -637,6 +673,26 @@ def _save_synced(
     return records
 
 
+def _bindable_records(
+    store: SyncStateStore,
+    export: _LegacyExport,
+    manifest: dict[str, FileStatStamp],
+    *,
+    sidecar_xmp: bool,
+) -> list[SyncedAssetRecord]:
+    """Usable records of the exported photos, so a retry repairs bindings an earlier run missed."""
+    return [
+        record
+        for uid, record in store.list_synced().items()
+        if uid in export.relpaths
+        and record.metadata_sig
+        and record.apple_mod_ts >= 0.0
+        and _is_staged_export_complete(
+            set(record.exported_relpaths), manifest, export.sizes, sidecar_xmp=sidecar_xmp
+        )
+    ]
+
+
 def _seed_export_signatures(
     state: Path,
     manifest: dict[str, FileStatStamp],
@@ -670,8 +726,25 @@ def _seed_export_signatures(
         save_export_signatures(state, updated)
 
 
+def _revoked_entries(
+    writes: dict[_WriteKey, _Write], recorded: dict[_WriteKey, LedgerEntry]
+) -> list[LedgerEntry]:
+    """Corrections for imported operations whose albums a later legacy row removed again."""
+    corrections = []
+    for key, write in writes.items():
+        entry = recorded.get(key)
+        if entry is None or entry.status != "confirmed_in_sqlite":
+            continue
+        still_owned = {normalize_album_name(album) for album in write.albums}
+        kept = tuple(a for a in entry.albums_added if normalize_album_name(a) in still_owned)
+        if len(kept) < len(entry.albums_added):
+            ids = {album: album_id for album, album_id in entry.album_ids.items() if album in kept}
+            corrections.append(replace(entry, albums_added=kept, album_ids=ids))
+    return corrections
+
+
 def _new_ledger_entries(
-    writes: dict[_WriteKey, _Write], recorded: set[_WriteKey]
+    writes: dict[_WriteKey, _Write], recorded: dict[_WriteKey, LedgerEntry]
 ) -> list[LedgerEntry]:
     return [
         LedgerEntry(

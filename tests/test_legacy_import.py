@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from cloudalbumsync.models import AppConfig, LedgerEntry, PhotoSnapshotItem, Syn
 from cloudalbumsync.photos_jxa import SNAPSHOT_FILE, SNAPSHOT_SHA_FILE, load_saved_snapshot
 from cloudalbumsync.reconciler import compute_op_hash
 from cloudalbumsync.sync_db import (
+    EXPORT_SIGNATURES_FILE,
     SKIP_UUIDS_FILE,
     SyncStateStore,
     asset_signature,
@@ -771,3 +773,51 @@ def test_existing_saved_mod_ts_wins_over_legacy_photoinfo(cfg: AppConfig, tmp_pa
     run_migrate(cfg, MigrateInputs(export_db=export_db, snapshot_jsonl=legacy_snap))
     confirmed = ProvenanceLedger(cfg.state_dir).load_confirmed_snapshot()
     assert confirmed[_uuid(1)].mod_ts == existing_ts
+
+
+def test_installed_export_db_holds_the_normalized_paths(cfg: AppConfig, tmp_path: Path) -> None:
+    export = tmp_path / "legacy.db"
+    export = _export_db(export, {f"./2024/./x/../{_rel(2)}": 2})
+    run_migrate(cfg, MigrateInputs(export_db=export))
+    with sqlite3.connect(cfg.state_dir / "export.db") as conn:
+        paths = [row[0] for row in conn.execute("SELECT filepath FROM export_data")]
+    assert paths == [posixpath.normpath(f"./2024/./x/../{_rel(2)}")]
+
+
+def test_later_import_revokes_earlier_imported_ownership(cfg: AppConfig, tmp_path: Path) -> None:
+    path = tmp_path / "w.jsonl"
+    add = {"uuid": _uuid(1), "op_hash": "a", "albums_added": ["Immich/Trip"]}
+    _jsonl(path, [add])
+    run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
+    ledger = ProvenanceLedger(cfg.state_dir)
+    assert ledger.bridge_written_albums() == {_uuid(1): {"Immich/Trip": ""}}
+    remove = {"uuid": _uuid(1), "op_hash": "b", "albums_removed": ["Immich/Trip"]}
+    _jsonl(path, [add, remove])
+    run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
+    assert ledger.bridge_written_albums().get(_uuid(1), {}) == {}
+    text = (cfg.state_dir / LEDGER_FILE).read_text(encoding="utf-8")
+    again = run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
+    assert again["ledger_entries_imported"] == 0
+    assert (cfg.state_dir / LEDGER_FILE).read_text(encoding="utf-8") == text
+
+
+def test_retry_binds_records_committed_by_an_earlier_attempt(
+    cfg: AppConfig, tmp_path: Path
+) -> None:
+    photo, xmp = "2024/05/IMG_1.HEIC", "2024/05/IMG_1.HEIC.xmp"
+    (cfg.spool.dir / photo).parent.mkdir(parents=True, exist_ok=True)
+    (cfg.spool.dir / photo).write_bytes(b"photo-bytes")
+    (cfg.spool.dir / xmp).write_bytes(b"<xmp/>")
+    export_db = _export_db(
+        tmp_path / "legacy.db",
+        {photo: 1, xmp: 1},
+        info={1: _photoinfo(1)},
+        sizes={photo: len(b"photo-bytes"), xmp: len(b"<xmp/>")},
+    )
+    inputs = MigrateInputs(export_db=export_db)
+    run_migrate(cfg, inputs)
+    before = load_export_signatures(cfg.state_dir)
+    assert set(before) == {photo, xmp}
+    (cfg.state_dir / EXPORT_SIGNATURES_FILE).unlink()  # the earlier attempt stopped before this
+    run_migrate(cfg, inputs)
+    assert load_export_signatures(cfg.state_dir) == before
