@@ -137,7 +137,7 @@
 | `cas dashboard` | Write the HTML dashboard to `dashboard.html` in `state_dir` (mode `0600`) and open it in the default browser; off macOS, print its path |
 | `cas status --all [--json \| --swiftbar]` | Show the status of the default configuration and every [named profile](#several-photos-libraries-profiles) |
 | `cas doctor [--redact] [--json] [--probe-remote]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity, profiles that share paths) and show a fix for each NAS or Immich finding |
-| `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only. `hidden_exposure` counts the photos hidden in Apple Photos that are in the Immich timeline (`exposed`) or archived there, as of the last saved Photos snapshot; it changes nothing, and `--redact` leaves out the counts |
+| `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only. `hidden_exposure` counts the photos hidden in Apple Photos that are in the Immich timeline (`exposed`) or archived there, as of the last saved Photos snapshot; it changes nothing, and `--redact` leaves out the counts. With `immich.scan_after_transfer` on, `immich_scan_key` tests the scan key (see [below](#checking-the-scan-key)) |
 | `cas doctor --schema-fingerprint` | Print only the layout of your Photos database as JSON, safe to post in public (see [below](#sharing-your-photos-database-layout)) |
 | `cas restore --verify [--json]` | Check how much of your files, keywords, albums and favorites the archive on the NAS could restore, without changing anything (see [below](#checking-what-the-archive-can-restore)) |
 | `cas restore --verify --sandbox [--json]` | Show an example of this check with made-up data |
@@ -202,7 +202,7 @@ new photos visible in Immich after 22.4 h; new photos not seen in Immich yet: 3 
 
 ### Scanning every hour
 
-When the median is above 2 hours, `cas doctor` suggests an hourly scan. `cas` needs no additional key for this. Set it in Immich in one of two ways:
+When the median is above 2 hours, `cas doctor` suggests an hourly scan, unless `immich.scan_after_transfer` is on. `cas` needs no additional key for this. Set it in Immich in one of two ways:
 
 - As an administrator, open **Administration > Settings > External Library** and change the cron expression of the periodic scan from `0 0 * * *` to `0 * * * *`.
 - On Immich 4 and later, you can instead set this environment variable for the Immich server and restart it. The setting is then locked in the web interface.
@@ -483,6 +483,30 @@ The metadata bridge does not wait for the scan, so it usually sees the new photo
 | `several_libraries` | Two or more libraries share the longest matching import path |
 | `unreachable` | No connection to Immich, or no answer in time |
 | `failed` | Any other problem, for example an unexpected answer |
+
+The `bridge` line of `cas status` shows this outcome and its age, for example `scan request: queued, 5 min ago`. All outcomes except `queued`, `unreachable` and `failed` set the `bridge` layer to `warn`, because you have to fix something. The warning stays until the next request, which follows the next transfer that completes a photo. `cas doctor` adds a fix to the outcome, under `last_scan_request`.
+
+### Checking the scan key
+
+After you store the key or change it, test it:
+
+```bash
+cas doctor --probe-immich
+```
+
+The `immich_scan_key` check asks Immich for the permissions of the key and for the list of libraries. It never requests a scan. Its `state` is one of these, and `hints` says how to fix a problem:
+
+| State | Meaning |
+| --- | --- |
+| `ok` | The key works and one library matches. A hint appears if the key allows more than it needs |
+| `not_applicable` | `immich.scan_after_transfer` is off |
+| `no_key` | No scan key is stored, or it could not be read |
+| `rejected` | Immich does not accept the key (HTTP 401) |
+| `missing_permission` | The key lacks the permissions listed under `missing` |
+| `not_admin` | The key has both permissions but is not from an administrator |
+| `no_library`, `several_libraries` | As in the table above |
+| `unreachable` | No connection to Immich, or no answer in time |
+| `error` | Any other problem, for example an unexpected answer |
 
 ## Nested Photos Folders (Experimental)
 

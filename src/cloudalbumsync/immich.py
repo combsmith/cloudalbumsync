@@ -408,6 +408,18 @@ class ImmichClient:
             raise ImmichApiError(f"Immich returned an incomplete user for GET {path}")
         return ImmichUser(id=user_id, name=name, email=email)
 
+    def get_api_key_permissions(self) -> frozenset[str]:
+        """Return the permissions of the API key itself, which every key may ask for.
+
+        `all` stands for every permission. The key's name and id in the answer are dropped.
+        """
+        path = "/api/api-keys/me"
+        data = self._request_json("GET", path)
+        permissions = data.get("permissions") if isinstance(data, dict) else None
+        if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
+            raise ImmichApiError(f"Immich returned a malformed API key for GET {path}")
+        return frozenset(permissions)
+
     def list_libraries(self) -> list[ImmichLibrary]:
         """Return all external libraries.
 
