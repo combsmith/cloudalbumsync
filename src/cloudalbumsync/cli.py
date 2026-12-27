@@ -1278,7 +1278,7 @@ def _run_phases(
         if command == "sync" and held.mode == "flush_only":
             _report_held_run(cfg, command, held)  # then continue exactly like `cas flush`
         if command in ("sync", "export") and held.mode == "full":
-            check_osxphotos_cli()
+            check_osxphotos_cli(xmp_person_names=cfg.spool.xmp_person_names)
             meta = verify_photos_library_schema(cfg.photos.library_path)
             if not dry_run:
                 refresh_photos_snapshot(cfg, force=True)  # live signatures for skip list

@@ -27,6 +27,7 @@ class SpoolConfig:
     max_runtime_seconds: int = 14400
     max_attempts: int = 4
     sidecar_xmp: bool = True
+    xmp_person_names: bool = True
 
 
 @dataclass(frozen=True)

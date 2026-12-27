@@ -128,6 +128,7 @@ def _parse_spool(raw: dict[str, Any], state_dir: Path, default_dir: Path) -> Spo
         max_runtime_seconds=max(300, int(raw.get("max_runtime_seconds", 14400))),
         max_attempts=max(1, int(raw.get("max_attempts", 4))),
         sidecar_xmp=_as_bool(raw.get("sidecar_xmp", True), "spool.sidecar_xmp"),
+        xmp_person_names=_as_bool(raw.get("xmp_person_names", True), "spool.xmp_person_names"),
     )
 
 
@@ -478,6 +479,8 @@ spool:
   max_runtime_seconds: 14400
   max_attempts: 4
   sidecar_xmp: true
+  # Set to false to write sidecars without person names and face regions. Needs osxphotos 0.74.2.
+  xmp_person_names: true
 
 nas:
   host: "nas.example.invalid"
