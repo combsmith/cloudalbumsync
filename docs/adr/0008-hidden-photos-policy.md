@@ -27,7 +27,7 @@ Read from the source of osxphotos v0.78.3 and Immich v4.0.1, not tested on a run
 Two earlier decisions also apply:
 
 - The manifest reader refuses unknown fields ([ADR-0006](0006-archive-manifest-and-restore-check.md)). A new field needs a new `schema_version`, which the current release cannot read.
-- Hidden photos are never added to mirrored albums ([ADR-0007](0007-forward-album-mirror.md), D8). That rule stays as it is, whatever the policy.
+- Hidden photos are not added to mirrored albums ([ADR-0007](0007-forward-album-mirror.md), D8). This is currently a proposed default pending confirmation in phase 2 measurement, so it may be revisable with the hidden photos policy.
 
 ## Decision
 
@@ -54,7 +54,7 @@ H1 to H8 are defaults, to be confirmed or changed by the phase 2 measurement ([#
 | H2 | Where do hidden photos go? | To a folder next to the main one, `<nas.remote_path>-hidden`. |
 | H3 | How visible is the missing backup with `exclude`? | Every export reports the number of hidden photos without a copy on the NAS. |
 | H4 | What about photos already in Immich? | `cas` archives them in Immich and reports it. It never deletes or moves a file. |
-| H5 | What if a photo is unhidden? | `cas` returns it to the timeline only if `cas` archived it. The copy in the hidden folder stays. |
+| H5 | What if a photo is unhidden? | `cas` returns it to the timeline only if `cas` archived it. The copy in the hidden folder stays. Note: the design does not record who archived an asset, so this cannot currently be verified if a user manually archived the photo in Immich before unhiding it in Photos. Phase 2 will address this limitation. |
 | H6 | What if someone moves an archived photo back to the timeline in Immich? | `cas` leaves it alone. |
 | H7 | How does the archive record that a photo was hidden? | By the separate folder and its own manifest. The manifest gets no new field. |
 | H8 | Where do counts of hidden photos appear? | Only in the user's own `cas doctor`, `export` and `sync` output, not in `cas status`, MCP or `cas doctor --redact`. |
@@ -79,5 +79,5 @@ H1 to H8 are defaults, to be confirmed or changed by the phase 2 measurement ([#
 
 - **Immich's locked folder.** `cas` could not check the result or return an unhidden photo to the timeline, and the photo would lose its albums (F4).
 - **Deleting files or assets.** The NAS may hold the only other copy, and a photo hidden by mistake would lose its backup.
-- **A hidden flag in the manifest.** It needs a new `schema_version`, which makes the manifest unreadable for the current release. The separate folder already records the same fact.
+- **A hidden flag in the manifest.** It needs a new `schema_version`, which makes the manifest unreadable for the current release. For the `separate_folder` policy, the separate folder and its manifest already record which photos were hidden. For `include` or `exclude`, a manifest flag would be needed to record this fact, but the `schema_version` barrier applies equally.
 - **A subfolder of `nas.remote_path`.** Immich would scan it with the main folder (F8), unless every user added an exclusion pattern.
