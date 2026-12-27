@@ -25,6 +25,14 @@ When a new macOS release changes the Photos database, turn a shared `cas doctor 
 python scripts/photos_schema_fixture.py <fingerprint.json or Photos.sqlite>
 ```
 
+## Adding an Immich Release
+
+When Immich publishes a new minor or major release, or after a field is added to `immich_contract.py`, generate the API excerpt from the published description and record its tag and commit in [the fixtures README](../tests/fixtures/immich_api/README.md), which lists all steps:
+
+```bash
+python scripts/immich_api_fixture.py <immich-openapi-specs.json>
+```
+
 ## macOS-Specific Verification
 
 On macOS runners (and `ci.yml`'s `macos-smoke` job):
