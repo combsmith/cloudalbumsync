@@ -23,7 +23,7 @@ from ._safe_io import (
 from .album_paths import has_album_prefix
 from .canary import detect_system_photo_library
 from .credentials import HEARTBEAT_URL_VARS
-from .exceptions import ConfigError
+from .exceptions import ConfigError, UnsafePathError
 from .models import (
     AppConfig,
     ForwardMirrorConfig,
@@ -65,6 +65,19 @@ NOT_SYSTEM_LIBRARY_REASON = "library is not the System Photo Library"
 MAX_IMMICH_PAGE_SIZE = 1000  # Immich rejects larger search pages
 DEFAULT_FULL_RECONCILE_INTERVAL_HOURS = 24
 FORWARD_MIRROR_KEYS = frozenset({"album_prefix"})
+# Files that `queue_sync.py` sends to `immich.remote_sync_dir`, next to the queue itself.
+BRIDGE_WRITES_COMPANION = "mac_bridge_writes.jsonl"
+WRITEBACK_ACK_COMPANION = "mac_writeback_ack.json"
+SNAPSHOT_COMPANION = "mac_photos_snapshot.jsonl"
+SNAPSHOT_META_COMPANION = "mac_snapshot_meta.json"
+QUEUE_COMPANION_FILES = frozenset(
+    {
+        BRIDGE_WRITES_COMPANION,
+        WRITEBACK_ACK_COMPANION,
+        SNAPSHOT_COMPANION,
+        SNAPSHOT_META_COMPANION,
+    }
+)
 _paths_overlap = paths_overlap
 
 
@@ -212,6 +225,41 @@ def _parse_scan_after_transfer(raw: dict[str, Any], mode: str) -> bool:
     return enabled
 
 
+def _parse_remote_sync_dir(raw: dict[str, Any], mode: str, queue_path: Path | None) -> str:
+    """Return the validated NAS folder of the queue files, or an empty string if it is not set."""
+    label = "immich.remote_sync_dir"
+    value = raw.get("remote_sync_dir")
+    if value is None or value == "":
+        return ""
+    if not isinstance(value, str):
+        raise ConfigError(f"{label} must be a string, got {value!r}")
+    if mode != "jsonl_queue":
+        raise ConfigError(f"{label} requires immich.mode 'jsonl_queue', got {mode!r}")
+    try:
+        remote_dir = validate_remote_posix_path(value.strip())
+    except UnsafePathError as exc:
+        raise ConfigError(f"{label}: {exc}") from exc
+    if queue_path is not None:
+        _check_remote_queue_name(queue_path.name)
+    return remote_dir
+
+
+def _check_remote_queue_name(name: str) -> None:
+    """The queue has the same name on the NAS, where the companion files are stored too."""
+    if name.lower() in QUEUE_COMPANION_FILES:
+        raise ConfigError(
+            f"immich.queue_path must not end in {name!r} when immich.remote_sync_dir is set, "
+            "because the bridge writes a file with this name there"
+        )
+    try:
+        validate_remote_posix_path(f"/{name}")
+    except UnsafePathError as exc:
+        raise ConfigError(
+            f"immich.queue_path: the file name {name!r} cannot be used on the NAS; use only "
+            "letters, digits and . _ - when immich.remote_sync_dir is set"
+        ) from exc
+
+
 def _parse_immich(raw: dict[str, Any], default_account: str) -> ImmichConfig:
     mode = str(raw.get("mode", "immich_api")).strip()
     if mode not in VALID_IMMICH_MODES:
@@ -241,6 +289,7 @@ def _parse_immich(raw: dict[str, Any], default_account: str) -> ImmichConfig:
             raw.get("full_reconcile_interval_hours", DEFAULT_FULL_RECONCILE_INTERVAL_HOURS)
         ),
         scan_after_transfer=_parse_scan_after_transfer(raw, mode),
+        remote_sync_dir=_parse_remote_sync_dir(raw, mode, queue_path),
     )
 
 

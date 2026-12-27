@@ -121,8 +121,12 @@ def build_rsync_cmd(
     *,
     whole_file: bool = False,
     ignore_times: bool = False,
+    pull: bool = False,
 ) -> list[str]:
-    """Build an openrsync-compatible command (no GNU `--info` or `--no-perms` flags)."""
+    """Build an openrsync-compatible command (no GNU `--info` or `--no-perms` flags).
+
+    With `pull`, the direction is reversed: `remote_dest` is copied to the local `src_dir`.
+    """
     rsync_bin = resolve_trusted_binary("rsync")
     ssh_bin = resolve_trusted_binary("ssh")
     user = validate_ssh_user(config.nas.user)
@@ -134,8 +138,10 @@ def build_rsync_cmd(
     )
     if ignore_times:
         flags.append("--ignore-times")
-    src = f"{src_dir}/" if src_dir.is_dir() else str(src_dir)
-    cmd = [rsync_bin, *flags, "-e", rsh, "--", src, f"{user}@{host}:{dest_path}"]
+    remote = f"{user}@{host}:{dest_path}"
+    local = f"{src_dir}/" if src_dir.is_dir() else str(src_dir)
+    operands = [remote, local] if pull else [local, remote]
+    cmd = [rsync_bin, *flags, "-e", rsh, "--", *operands]
     if whole_file and sys.platform == "darwin":
         try:
             return [resolve_trusted_binary("caffeinate"), "-i", *cmd]
