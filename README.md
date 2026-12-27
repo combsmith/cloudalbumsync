@@ -737,6 +737,7 @@ Exposed read-only tools: `cas_health_status`, `cas_doctor_report`, `cas_spool_su
 ## Privacy & Security
 
 - Secrets, local spool directories, and state databases stay on your machine and are excluded by `.gitignore`.
+- `sync_state.db` in `state_dir` also records which photos are in your Photos library, when a photo left it, and whether it was in an iCloud Shared Library. It holds the ids of the library and the photos, but no names and not who shared a photo. `cas sync` and `cas export` update it and show in their `spool` result how many photos left (`photos_left`) and came back (`photos_returned`) since the last record; `null` means that nothing was recorded.
 - `cas doctor --redact` scrubs API keys, emails, IP addresses, usernames, and UUIDs before sharing logs.
 - Heartbeats to a monitoring service are off by default. If you turn them on, they send only fixed status codes, times and the version; see [What is sent](#what-is-sent) and [Heartbeat Monitoring](#heartbeat-monitoring).
 - The names of people in your photos are written to the NAS by default; see [Person names](#person-names).

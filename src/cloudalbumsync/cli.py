@@ -108,6 +108,7 @@ from .models import (
     AppConfig,
     BridgeRunResult,
     HealthReport,
+    LibraryChanges,
     SpoolRunResult,
     TransferRunResult,
 )
@@ -117,6 +118,7 @@ from .people import count_people
 from .photos_jxa import (
     apply_jxa_batches,
     load_saved_snapshot,
+    load_shared_library_flags,
     refresh_photos_snapshot,
     run_photokit_removals,
     snapshot_watermark,
@@ -150,7 +152,7 @@ from .spool import run_spool_export
 from .stacks import StackKind, plan_stacks
 from .sync_db import SyncStateStore, load_current_signatures
 from .tcc_identity import BaselineStatus, check_identity, load_baseline, record_baseline
-from .transfer import run_transfer
+from .transfer import read_local_manifest, run_transfer
 
 _PAUSABLE_COMMANDS = ("sync", "export", "flush")
 # Export results that end a recorded hold: the export made all the progress one run allows.
@@ -1299,6 +1301,29 @@ def _print_phase(name: str, result: dict[str, Any]) -> None:
     print(json.dumps({name: result}, indent=2, sort_keys=True))
 
 
+def _record_library_presence(
+    cfg: AppConfig, store: SyncStateStore, library_uuid: str
+) -> LibraryChanges | None:
+    """Record which photos the new snapshot has and lacks, without ever failing the run."""
+    try:
+        with PinnedDir(cfg.state_dir) as state:
+            manifest = read_local_manifest(state, library_uuid)
+        return store.update_library_presence(
+            library_uuid,
+            load_shared_library_flags(cfg.state_dir),
+            snapshot_ts=snapshot_watermark(cfg.state_dir),
+            gone_before=[a.uuid for a in manifest.assets if not a.in_library] if manifest else (),
+        )
+    except Exception:  # the export matters more than this record
+        # Fixed text: the error can contain private names or paths.
+        print(
+            "WARNING: could not record which photos left Apple Photos; "
+            "the export continues and the next run tries again",
+            file=sys.stderr,
+        )
+        return None
+
+
 def _run_phases(
     cfg: AppConfig,
     command: str,
@@ -1339,9 +1364,15 @@ def _run_phases(
         if command in ("sync", "export") and held.mode == "full":
             check_osxphotos_cli(xmp_person_names=cfg.spool.xmp_person_names)
             meta = verify_photos_library_schema(cfg.photos.library_path)
+            changes = None
             if not dry_run:
                 refresh_photos_snapshot(cfg, force=True)  # live signatures for skip list
+                changes = _record_library_presence(cfg, store, str(meta["library_uuid"]))
             spool_res = run_spool_export(cfg, store, dry_run=dry_run, gate=gate)
+            if changes is not None:
+                spool_res = replace(
+                    spool_res, photos_left=changes.left, photos_returned=changes.returned
+                )
             emit("spool", spool_res.to_dict())
             if not dry_run:
                 _update_export_hold(cfg, spool_res.status)

@@ -995,7 +995,8 @@ def _fetch_trusted_manifest(
     return remote.manifest
 
 
-def _read_local_manifest(state: PinnedDir, library_uuid: str) -> ArchiveManifest | None:
+def read_local_manifest(state: PinnedDir, library_uuid: str) -> ArchiveManifest | None:
+    """Return the local manifest, or None if it is missing, damaged or of another library."""
     try:
         manifest = read_manifest(state)
     except (OSError, ArchiveManifestError, UnsafePathError):
@@ -1065,7 +1066,7 @@ def _sync_manifest(
 
     destination = _manifest_destination(config)
     with PinnedDir(config.state_dir) as state:
-        local = _read_local_manifest(state, library_uuid)
+        local = read_local_manifest(state, library_uuid)
         uploaded = None if local is None else _read_uploaded_digest(state, destination)
         on_nas = _remote_manifest_exists(config, runner)
         previous = local
