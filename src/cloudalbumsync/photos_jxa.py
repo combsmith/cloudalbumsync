@@ -438,9 +438,9 @@ def load_snapshot_uuids(state_dir: Path) -> frozenset[str]:
 
     Unlike `load_saved_snapshot`, this raises if the file is missing (`FileNotFoundError`) or
     damaged, so that neither looks like a library without photos.
-
     """
     return frozenset(_load_snapshot_file(state_dir))
+
 
 def load_shared_library_flags(state_dir: Path) -> dict[str, bool | None]:
     """Return for each photo in the saved snapshot whether it is in an iCloud Shared Library.
