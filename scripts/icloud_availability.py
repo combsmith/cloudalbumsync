@@ -204,39 +204,39 @@ def _relative_path(original: MainOriginal) -> str | None:
         return None
     if filename in ("", ".", "..") or "/" in filename or "\0" in directory + filename:
         return None
-    if directory.startswith("/") or ".." in directory.split("/"):
+    if directory.startswith("/"):
+        return None
+    if directory and any(part in ("", ".", "..") for part in directory.split("/")):
         return None
     return os.path.join(directory, filename)
 
 
-def check_file(originals: Path, original: MainOriginal) -> str:
+def check_file(root: PinnedDir, original: MainOriginal) -> str:
     """Tell whether the file exists, without opening it or following a link to it."""
     relative = _relative_path(original)
     if relative is None:
         return "unsafe_path"
-    root = PinnedDir(originals)
+    current = root
     try:
         parts = relative.split(os.sep)
-        current = root
-        try:
-            for component in parts[:-1]:
-                next_dir = current.subdir(component)
-                if current is not root:
-                    current.close()
-                current = next_dir
-            stat_result = current.lstat(parts[-1])
-            if stat_result is None:
-                return "missing"
-            mode = stat_result.st_mode
-        finally:
+        for component in parts[:-1]:
+            next_dir = current.subdir(component)
             if current is not root:
                 current.close()
+            current = next_dir
+        stat_result = current.lstat(parts[-1])
+        if stat_result is None:
+            return "missing"
+        mode = stat_result.st_mode
+    except UnsafePathError:
+        return "unsafe_path"
     except (FileNotFoundError, NotADirectoryError):
         return "missing"
     except OSError:
         return "unreadable"
     finally:
-        root.close()
+        if current is not root:
+            current.close()
     return "present" if stat.S_ISREG(mode) else "not_a_file"
 
 
@@ -268,23 +268,35 @@ def _count_rows(counts: Counter[tuple[int | None, str]], name: str) -> list[dict
     ]
 
 
+def _open_originals_dir(folder: Path) -> PinnedDir:
+    _require_originals_folder(folder)
+    try:
+        # Resolve only parent so `/var -> /private/var` works on macOS while `originals`
+        # itself stays guarded by `O_NOFOLLOW`.
+        return PinnedDir(folder.parent.resolve() / folder.name)
+    except PermissionError:
+        raise ReportError(_ACCESS_MESSAGE) from None
+    except _READ_ERRORS:
+        raise ReportError(_ORIGINALS_MESSAGE) from None
+
+
 def compare_with_disk(library: Path, originals: Iterable[MainOriginal]) -> dict[str, Any]:
     """Count each local availability value together with what was found on disk."""
     folder = library / "originals"
-    _require_originals_folder(folder)
     files: Counter[tuple[int | None, str]] = Counter()
     outside: Counter[tuple[int | None, str]] = Counter()
-    for original in originals:
-        local = original.local_availability
-        location = _outside_location(original)
-        result = check_file(folder, original) if location is None else ""
-        # A photo of a shared moment can be in either place.
-        if result == "missing" and original.shared_moment:
-            location = "shared_moment"
-        if location is None:
-            files[local, result] += 1
-        else:
-            outside[local, location] += 1
+    with _open_originals_dir(folder) as root:
+        for original in originals:
+            local = original.local_availability
+            location = _outside_location(original)
+            result = check_file(root, original) if location is None else ""
+            # A photo of a shared moment can be in either place.
+            if result == "missing" and original.shared_moment:
+                location = "shared_moment"
+            if location is None:
+                files[local, result] += 1
+            else:
+                outside[local, location] += 1
     return {
         "files": _count_rows(files, "file"),
         "outside_originals_folder": _count_rows(outside, "location"),

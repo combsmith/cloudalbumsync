@@ -576,3 +576,37 @@ def test_wrong_arguments_are_not_repeated(capsys: pytest.CaptureFixture[str]) ->
     assert excinfo.value.code == 2
     err = capsys.readouterr().err
     assert "Family" not in err and "quote" in err
+
+
+def test_symlink_dir_and_empty_component_are_unsafe_path(
+    library: Library, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "a.jpg").write_bytes(b"img")
+    link = library.originals / "linkdir"
+    link.symlink_to(target)
+    library.add(on_disk=False, ZDIRECTORY="linkdir", ZFILENAME="a.jpg")
+    library.add(on_disk=False, ZDIRECTORY="A//B", ZFILENAME="b.jpg")
+    library.add(on_disk=False, ZDIRECTORY=".", ZFILENAME="c.jpg")
+    assert _files(_report(library, capsys)) == {(1, "unsafe_path"): 3}
+
+
+def test_symlinked_originals_folder_is_refused_without_path(
+    library: Library, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    outside = tmp_path / "real-originals"
+    outside.mkdir()
+    library.originals.rmdir()
+    library.originals.symlink_to(outside)
+    code, out, err = _run(library, capsys)
+    assert (code, out) == (1, "") and "`originals`" in err
+    assert str(tmp_path) not in err
+
+
+def test_file_as_directory_component_is_unsafe_path(
+    library: Library, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (library.originals / "notadir").write_bytes(b"x")
+    library.add(on_disk=False, ZDIRECTORY="notadir", ZFILENAME="a.jpg")
+    assert _files(_report(library, capsys)) == {(1, "unsafe_path"): 1}
