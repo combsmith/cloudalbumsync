@@ -30,6 +30,7 @@ def test_every_finding_has_exactly_one_hint() -> None:
     expected |= {f"immich_scan.{code}" for code in get_args(ScanOutcome) if code != "queued"}
     expected |= {f"immich_scan.{state}" for state in get_args(ScanKeyState) if state != "ok"}
     expected.add("immich_scan.broad_key")
+    expected |= {"immich_api.newer", "immich_api.older"}
     assert set(HINTS) == expected
 
 

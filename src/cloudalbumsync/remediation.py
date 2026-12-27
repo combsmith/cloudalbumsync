@@ -67,6 +67,14 @@ HINTS: Mapping[str, str] = MappingProxyType(
             "Check that the NAS folder is mounted in the Immich container and that "
             "immich.external_root matches it, then scan the external library in Immich."
         ),
+        "immich_api.newer": (
+            "This Immich version is newer than the newest release cas was tested with. cas may "
+            "still work. If something fails, update cas and read its release notes."
+        ),
+        "immich_api.older": (
+            "This Immich version is older than the oldest release cas was tested with. cas may "
+            "still work. If something fails, update Immich."
+        ),
         "new_photo_delay.slow": (
             "Immich scans external libraries once a day by default. To see new photos sooner, set "
             "an hourly scan (cron 0 * * * *) in Immich under Administration > Settings > "
@@ -156,6 +164,11 @@ def probe_hints(probe: RemoteProbeResult) -> list[dict[str, str]]:
 def canary_hints(warnings: Iterable[str]) -> list[dict[str, str]]:
     """Hints for the warning codes of a recorded Immich canary."""
     return _hints(f"immich_canary.{code}" for code in warnings)
+
+
+def version_hints(state: str) -> list[dict[str, str]]:
+    """Hint for an Immich version outside the tested range."""
+    return _hints([] if state == "ok" else [f"immich_api.{state}"])
 
 
 def delay_hints(median_seconds: float | None) -> list[dict[str, str]]:

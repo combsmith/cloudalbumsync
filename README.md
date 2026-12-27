@@ -137,7 +137,7 @@
 | `cas dashboard` | Write the HTML dashboard to `dashboard.html` in `state_dir` (mode `0600`) and open it in the default browser; off macOS, print its path |
 | `cas status --all [--json \| --swiftbar]` | Show the status of the default configuration and every [named profile](#several-photos-libraries-profiles) |
 | `cas doctor [--redact] [--json] [--probe-remote]` | Run preflight checks (`osxphotos`, `Photos.sqlite`, lock, Python binary identity, profiles that share paths) and show a fix for each NAS or Immich finding |
-| `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only. `hidden_exposure` counts the photos hidden in Apple Photos that are in the Immich timeline (`exposed`) or archived there, as of the last saved Photos snapshot; it changes nothing, and `--redact` leaves out the counts. `deleted_exposure` counts, in the same way, the photos that are archived on the NAS but no longer in Apple Photos; `cas` keeps those on purpose. It needs the `cas-manifest.json` that `cas sync` saves in `state_dir`. With `immich.scan_after_transfer` on, `immich_scan_key` tests the scan key (see [below](#checking-the-scan-key)) |
+| `cas doctor --probe-immich` | Also ask Immich which account the API key belongs to and show its name and email as `immich_account` (`--redact` leaves both out). The key needs the `user.read` permission for this check only. The `immich_api` check says whether your Immich version was tested with `cas` (see [below](#tested-immich-versions)). `hidden_exposure` counts the photos hidden in Apple Photos that are in the Immich timeline (`exposed`) or archived there, as of the last saved Photos snapshot; it changes nothing, and `--redact` leaves out the counts. `deleted_exposure` counts, in the same way, the photos that are archived on the NAS but no longer in Apple Photos; `cas` keeps those on purpose. It needs the `cas-manifest.json` that `cas sync` saves in `state_dir`. With `immich.scan_after_transfer` on, `immich_scan_key` tests the scan key (see [below](#checking-the-scan-key)) |
 | `cas doctor --schema-fingerprint` | Print only the layout of your Photos database as JSON, safe to post in public (see [below](#sharing-your-photos-database-layout)) |
 | `cas restore --verify [--json]` | Check how much of your files, keywords, albums and favorites the archive on the NAS could restore, without changing anything (see [below](#checking-what-the-archive-can-restore)) |
 | `cas restore --verify --sandbox [--json]` | Show an example of this check with made-up data |
@@ -212,6 +212,29 @@ When the median is above 2 hours, `cas doctor` suggests an hourly scan, unless `
   ```
 
 Immich measured scans of unchanged libraries in 4.0.0 as up to 14 times faster than in 3.4.2. Older versions can also scan every hour, but each scan of a large library takes longer.
+
+## Tested Immich Versions
+
+`cas` is tested with Immich 3.0 to 4.0. Tested means that everything `cas` needs is in the published API of these versions. It does not mean that `cas` was run against each of them, or that nothing else can go wrong.
+
+To compare your server with this range, run:
+
+```bash
+cas doctor --probe-immich
+```
+
+The `immich_api` check asks Immich for its version, without using your API key. This is the name of a check; the setting `immich.mode` also has a value `immich_api`, and the check needs that mode. It shows `server_version`, `oldest_tested` and `newest_tested`, also with `--redact`. Its `state` is one of these:
+
+| State | Meaning |
+| --- | --- |
+| `ok` | The version is in the tested range. Only the first two numbers count, so a newer patch release of the newest tested version is `ok` too |
+| `newer` | The version is newer than the tested range. `cas` may still work; if something fails, update `cas` and read its release notes |
+| `older` | The version is older than the tested range. `cas` may still work; if something fails, update Immich |
+| `unreachable` | No connection to Immich, or no answer in time |
+| `error` | The version could not be read for another reason, for example an unexpected answer |
+| `not_applicable` | `immich.mode` is not `immich_api`, so no request is sent |
+
+No state changes the health status or the exit code, and no command refuses to run because of the range. [ADR-0009](docs/adr/0009-supported-immich-versions.md) explains the rule.
 
 ## Counting Duplicates in Immich
 

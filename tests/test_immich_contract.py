@@ -52,6 +52,7 @@ CASES = [
     Case("list_albums"),
     Case("list_owned_albums"),
     Case("get_album", {"album_id": ALBUM_ID}),
+    Case("get_server_version"),
     Case("server_version"),
     Case("supports_unstacked_filter"),
     Case(
