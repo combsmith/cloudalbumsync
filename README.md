@@ -329,11 +329,12 @@ These folders remain. The spool can hold photos that are not on your NAS yet, so
 
 ## Album List on the NAS
 
-After each successful `cas sync`, `cas transfer` or `cas flush`, CloudAlbumSync keeps `cas-manifest.json` up to date in `nas.remote_path`, next to `.cas-library.json`. It lists every archived photo with its files, albums (with their folders), keywords and favorite flag, so this organization is not lost with your Mac and Immich. No command restores it to a Photos library yet; the [format](docs/adr/0006-archive-manifest-and-restore-check.md) is documented JSON.
+After each successful `cas sync`, `cas transfer` or `cas flush`, CloudAlbumSync keeps `cas-manifest.json` up to date in `nas.remote_path`, next to `.cas-library.json`. It lists every archived photo with its files, albums (with their folders), keywords, favorite flag and the names of the people in it, so this organization is not lost with your Mac and Immich. No command restores it to a Photos library yet; the [format](docs/adr/0006-archive-manifest-and-restore-check.md) is documented JSON.
 
 - The file is uploaded only when its content changed, or when it is missing or empty on the NAS. Changes made in Photos appear after the next `cas sync` or snapshot refresh.
-- A photo you delete from Photos stays listed with its last known albums, keywords and favorite flag, and is marked as no longer in the library.
-- It holds album names, keywords and file names and is not encrypted. The file on the NAS and the local copy in `state_dir` have mode `0600`.
+- A photo you delete from Photos stays listed with its last known albums, keywords, favorite flag and person names, and is marked as no longer in the library.
+- It holds album names, keywords, file names and person names and is not encrypted. To leave out the person names, see [Person names](#person-names). The file on the NAS and the local copy in `state_dir` have mode `0600`.
+- The first transfer after an upgrade from a version without person names replaces the file once and keeps all its entries. An older CloudAlbumSync version cannot read the new file; it leaves it alone and asks you to update.
 - The `transfer` result shows `manifest_status`: `ok` (uploaded), `unchanged`, `dry_run`, or one of these:
 
 | `manifest_status` | Meaning |
@@ -623,13 +624,14 @@ Exposed read-only tools: `cas_health_status`, `cas_doctor_report`, `cas_spool_su
 
 ### Person names
 
-If you named people in Photos, their names are stored in three places:
+If you named people in Photos, their names are stored in these places:
 
 - **Sidecars:** each `.xmp` file on the NAS holds the names of the people in the photo and the position of their faces. Immich and other photo software can read them.
+- **`cas-manifest.json` on the NAS:** the [list of archived photos](#album-list-on-the-nas) holds the names of the people in each photo.
 - **The `export.db` copy on the NAS:** the database backup in `.cas-dr/<library id>/` under `nas.remote_path`.
-- **Local files:** `export.db` in `state_dir`, and the sidecars in the spool until they are transferred.
+- **Local files:** `export.db`, `photos_snapshot.json` and the local copy of `cas-manifest.json` in `state_dir`, and the sidecars in the spool until they are transferred.
 
-To write new sidecars without person names and face regions, set this in `config.yaml`:
+To write new sidecars without person names and face regions, and `cas-manifest.json` without person names, set this in `config.yaml`:
 
 ```yaml
 spool:
@@ -638,9 +640,11 @@ spool:
 
 Title, description, keywords, dates, rating and location are still written. The setting needs `osxphotos` 0.74.2 or later; with an older version, `cas sync` and `cas export` stop before exporting and `cas doctor` shows an error. With `spool.sidecar_xmp: false`, no sidecar is written at all.
 
+The next transfer replaces `cas-manifest.json` on the NAS with one without names. This also removes the names of photos that are no longer in your library, and turning the setting on again does not bring those back.
+
 What the setting does not do:
 
-- The `export.db` copy on the NAS and the local `export.db` still hold the names for now.
+- The `export.db` copy on the NAS, the local `export.db` and the local `photos_snapshot.json` still hold the names for now.
 - Sidecars that are already on the NAS and people that are already in Immich stay as they are.
 - Names that you use in keywords, titles, captions or album names are still sent.
 

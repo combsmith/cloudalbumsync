@@ -256,6 +256,8 @@ function run(argv) {
 # `user_albums` is for the album mirror (`load_mirror_snapshot`): one entry per Photos album id, so
 # a bridge-made album is not listed twice and albums with the same folders and title stay apart. It
 # is null in the same case as `album_paths`.
+# `persons` leaves out people without a name, which `osxphotos` lists as `_UNKNOWN_`. It is null
+# when `osxphotos` gives no list of people.
 # `db.photos()` leaves out unselected burst frames, but `osxphotos export` adds them back through
 # `burst_photos`, so they need rows here too or they never reach the skip list. Trashed frames are
 # kept because the export does not filter them either.
@@ -284,6 +286,10 @@ def user_albums(infos):
         for i in infos
     }
     return [albums[album_id] for album_id in sorted(albums)]
+def person_names(names):
+    if names is None:
+        return None
+    return sorted({str(name) for name in names if name and name != "_UNKNOWN_"})
 def title_key(title):  # osxphotos lists an album without a title as None
     return (title or "", title is None)
 db = osxphotos.PhotosDB(dbfile=sys.argv[1])
@@ -303,6 +309,7 @@ def add_item(p):
         "mod_ts": p.date_modified.timestamp() if p.date_modified else 0.0,
         "user_albums": user_albums(infos),
         "hidden": bool(p.hidden),
+        "persons": person_names(getattr(p, "persons", None)),
     }
 for photo in db.photos():
     add_item(photo)
@@ -428,6 +435,11 @@ def _parse_album_paths(value: list[list[str]] | None) -> tuple[tuple[str, ...], 
     return tuple(tuple(str(part) for part in path) for path in value)
 
 
+def _parse_persons(value: list[str] | None) -> tuple[str, ...] | None:
+    """Keep a missing field (snapshot from an earlier version) distinct from "nobody named"."""
+    return None if value is None else tuple(str(name) for name in value)
+
+
 def _parse_snapshot(text: str) -> dict[str, PhotoSnapshotItem]:
     raw = json.loads(text)
     items: dict[str, PhotoSnapshotItem] = {}
@@ -441,6 +453,7 @@ def _parse_snapshot(text: str) -> dict[str, PhotoSnapshotItem]:
             favorite=bool(row.get("favorite", False)),
             mod_ts=float(row.get("mod_ts", 0.0) or 0.0),
             album_paths=_parse_album_paths(row.get("album_paths")),
+            persons=_parse_persons(row.get("persons")),
         )
     return items
 

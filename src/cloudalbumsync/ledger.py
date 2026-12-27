@@ -367,9 +367,13 @@ class ProvenanceLedger:
         return items
 
     def save_confirmed_snapshot(self, snapshot: dict[str, PhotoSnapshotItem]) -> None:
+        # Confirmation does not use person names, so no second copy of them is stored.
         self.save_json_state(
             CONFIRMED_SNAPSHOT_FILE,
-            {uid.upper(): item.to_dict() for uid, item in sorted(snapshot.items())},
+            {
+                uid.upper(): replace(item, persons=None).to_dict()
+                for uid, item in sorted(snapshot.items())
+            },
         )
 
     def reconcile_snapshot_confirmation(

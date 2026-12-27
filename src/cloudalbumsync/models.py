@@ -203,6 +203,9 @@ class PhotoSnapshotItem:
     # One `(*folders, title)` per album. None means not recorded (snapshot from an earlier version),
     # while an empty tuple means the photo is in no album.
     album_paths: tuple[tuple[str, ...], ...] | None = None
+    # Names of the people in the photo, without unnamed people. None means not recorded, while an
+    # empty tuple means that nobody in the photo has a name.
+    persons: tuple[str, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonify_dict(asdict(self))

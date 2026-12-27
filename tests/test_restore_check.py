@@ -410,6 +410,20 @@ def test_names_are_cleaned_in_text_and_json() -> None:
     assert "abc?d e > abc?d e" in text
 
 
+def test_person_names_do_not_change_or_appear_in_the_report() -> None:
+    def report(persons: tuple[str, ...] | None) -> RestoreReport:
+        assets = [archived(1), archived(2, keywords=("dog",))]
+        named = [
+            replace(a, metadata=replace(a.metadata, persons=persons)) for a in assets if a.metadata
+        ]
+        photos = [photo(n, keywords=("dog",), persons=persons) for n in (1, 2, 3)]
+        return compare(named, photos)
+
+    with_names = report(("Avery Example",))
+    assert with_names == report(None)
+    assert "Avery Example" not in render_report(with_names) + json.dumps(with_names.to_dict())
+
+
 def test_text_lists_five_items_and_json_lists_all() -> None:
     total = MAX_TEXT_ITEMS + 2
     keywords = tuple(f"word-{n}" for n in range(total))

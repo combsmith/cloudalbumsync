@@ -49,6 +49,7 @@ from cloudalbumsync.reconciler import compute_op_hash, reconcile_operations
 
 U1 = "11111111-1111-4111-8111-111111111111"
 U2 = "22222222-2222-4222-8222-222222222222"
+U3 = "33333333-3333-4333-8333-333333333333"
 
 
 def _cfg(root: Path) -> AppConfig:
@@ -733,6 +734,7 @@ class _StubPhoto:
         self.albums = [a.title for a in album_info]
         self.keywords = ["immich:trip"]
         self.favorite = True
+        self.persons: list[str | None] | None = []
 
 
 def _run_snapshot_snippet(
@@ -836,6 +838,33 @@ def test_snapshot_snippet_tolerates_missing_album_info(monkeypatch: pytest.Monke
     assert items[U1]["user_albums"] is None
 
 
+def test_snapshot_snippet_lists_named_people_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    named, unnamed, unknown = _StubPhoto(U1, []), _StubPhoto(U2, []), _StubPhoto(U3, [])
+    named.persons = ["Robin Sample", "_UNKNOWN_", "Avery Example", "", None, "Robin Sample"]
+    unnamed.persons = ["_UNKNOWN_"]
+    unknown.persons = None
+    items = _run_snapshot_snippet(monkeypatch, [named, unnamed, unknown])
+    assert items[U1]["persons"] == ["Avery Example", "Robin Sample"]
+    assert items[U2]["persons"] == []
+    assert items[U3]["persons"] is None
+
+
+def test_snapshot_saved_by_an_earlier_version_has_unknown_names(tmp_path: Path) -> None:
+    rows = {U1: {"albums": ["Trips"]}, U2: {"persons": []}, U3: {"persons": ["Avery Example"]}}
+    items = _load_snapshot_file(_save_rows(tmp_path.resolve(), rows))
+    assert items[U1].albums == ("Trips",)
+    assert [items[uid].persons for uid in (U1, U2, U3)] == [None, (), ("Avery Example",)]
+
+
+def test_names_are_not_copied_into_the_confirmed_snapshot(tmp_path: Path) -> None:
+    ledger = ProvenanceLedger(tmp_path.resolve() / "state")
+    item = PhotoSnapshotItem(U1, "a.heic", "2026-12-23", persons=("Avery Example",))
+    ledger.save_confirmed_snapshot({U1: item})
+    saved = (tmp_path / "state" / "confirmed_snapshot.json").read_text("utf-8")
+    assert "a.heic" in saved
+    assert "Avery Example" not in saved
+
+
 def _user_album(
     album_id: str, folders: list[str], title: str, *, shared: bool = False
 ) -> dict[str, object]:
@@ -882,7 +911,7 @@ def test_snapshot_snippet_keeps_the_double_listing_in_albums(
 ) -> None:
     photo = _StubPhoto(U1, [_StubAlbumInfo("2026-Alps", ["Immich", "Travel"], "A1")])
     items = _run_snapshot_snippet(monkeypatch, [photo])
-    new_fields = {"user_albums", "hidden"}
+    new_fields = {"user_albums", "hidden", "persons"}
     assert {key: value for key, value in items[U1].items() if key not in new_fields} == {
         "uuid": U1,
         "original_filename": "a.heic",

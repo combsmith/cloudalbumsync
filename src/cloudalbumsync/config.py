@@ -479,7 +479,8 @@ spool:
   max_runtime_seconds: 14400
   max_attempts: 4
   sidecar_xmp: true
-  # Set to false to write sidecars without person names and face regions. Needs osxphotos 0.74.2.
+  # Set to false to write sidecars without person names and face regions, and cas-manifest.json
+  # without person names. Needs osxphotos 0.74.2.
   xmp_person_names: true
 
 nas:

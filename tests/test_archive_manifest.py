@@ -46,6 +46,8 @@ SECRET = "Private-Family-Name"
 
 ALPS = AlbumPath(("Immich", "Travel"), "2026-Alps")
 PETS = AlbumPath((), "Pets")
+PEOPLE = ("Avery Example", "Robin Sample")
+V1_FILE = Path(__file__).parent / "fixtures" / "manifests" / "cas-manifest-v1.json"
 
 
 def asset(uuid: str = U1, **changes: Any) -> ManifestAsset:
@@ -55,7 +57,7 @@ def asset(uuid: str = U1, **changes: Any) -> ManifestAsset:
         relpaths=("2026/12/23/IMG_0001_00000000.HEIC", "2026/12/23/IMG_0001_00000000.HEIC.xmp"),
         apple_mod_ts=1_700_000_000.25,
         metadata_sig="0123456789abcdef0123456789abcdef",
-        metadata=AssetMetadata(albums=(PETS, ALPS), keywords=("dog", "snow"), favorite=True),
+        metadata=AssetMetadata((PETS, ALPS), ("dog", "snow"), favorite=True, persons=PEOPLE),
     )
     return dataclasses.replace(base, **changes)
 
@@ -79,7 +81,7 @@ def test_round_trip_keeps_every_field() -> None:
     original = manifest(asset(U1), asset(U2, in_library=False))
     restored = round_trip(original)
     assert restored == original
-    assert restored.schema_version == SCHEMA_VERSION == 1
+    assert restored.schema_version == SCHEMA_VERSION == 2
     assert [a.in_library for a in restored.assets] == [True, False]
 
 
@@ -155,7 +157,9 @@ def test_unbound_signature_is_valid() -> None:
 
 def test_same_content_gives_same_bytes_in_any_order() -> None:
     first = manifest(asset(U1), asset(U2))
-    shuffled_metadata = AssetMetadata((ALPS, PETS, ALPS), ("snow", "dog", "snow"), True)
+    shuffled_metadata = AssetMetadata(
+        (ALPS, PETS, ALPS), ("snow", "dog", "snow"), True, (*PEOPLE[::-1], PEOPLE[0])
+    )
     second = manifest(
         *(
             asset(uuid, relpaths=asset().relpaths[::-1], metadata=shuffled_metadata)
@@ -192,9 +196,12 @@ def test_only_generated_at_is_left_out_of_the_digest() -> None:
         manifest(asset(apple_mod_ts=1.0)),
         manifest(asset(metadata_sig="other")),
         manifest(asset(in_library=False)),
-        manifest(asset(metadata=AssetMetadata((ALPS, PETS), ("dog", "snow"), False))),
-        manifest(asset(metadata=AssetMetadata((ALPS, PETS), ("dog",), True))),
-        manifest(asset(metadata=AssetMetadata((ALPS,), ("dog", "snow"), True))),
+        manifest(asset(metadata=AssetMetadata((ALPS, PETS), ("dog", "snow"), False, PEOPLE))),
+        manifest(asset(metadata=AssetMetadata((ALPS, PETS), ("dog",), True, PEOPLE))),
+        manifest(asset(metadata=AssetMetadata((ALPS,), ("dog", "snow"), True, PEOPLE))),
+        manifest(asset(metadata=AssetMetadata((ALPS, PETS), ("dog", "snow"), True, PEOPLE[:1]))),
+        manifest(asset(metadata=AssetMetadata((ALPS, PETS), ("dog", "snow"), True, ()))),
+        manifest(asset(metadata=AssetMetadata((ALPS, PETS), ("dog", "snow"), True, None))),
     ],
 )
 def test_every_other_field_changes_the_digest(changed: ArchiveManifest) -> None:
@@ -294,6 +301,10 @@ def test_reader_rejects_what_is_not_a_json_object(data: bytes) -> None:
         (set_metadata("favorite", None), "assets[0].metadata.favorite"),
         (set_metadata("keywords", SECRET), "assets[0].metadata.keywords"),
         (set_metadata("keywords", [None]), "assets[0].metadata.keywords[0]"),
+        (set_metadata("persons", SECRET), "assets[0].metadata.persons"),
+        (set_metadata("persons", [SECRET, 1]), "assets[0].metadata.persons[1]"),
+        (lambda raw: raw["assets"][0]["metadata"].pop("persons"), "assets[0].metadata"),
+        (lambda raw: raw.update(schema_version=1), "assets[0].metadata"),
         (set_metadata("albums", None), "assets[0].metadata.albums"),
         (set_metadata("albums", [f"Trips/{SECRET}"]), "assets[0].metadata.albums[0]"),
         (
@@ -316,13 +327,50 @@ def test_reader_names_the_damaged_field_without_its_content(
     assert SECRET not in message
 
 
-def test_unsupported_version_is_told_apart_from_damage() -> None:
+def test_version_1_file_is_read_with_unknown_names() -> None:
+    data = V1_FILE.read_bytes()
+    restored = decode_manifest(data)
+    assert restored.schema_version == 1
+    first, second, third = restored.assets
+    assert first.metadata == AssetMetadata((PETS, ALPS), ("dog", "snow"), True, None)
+    assert second.metadata == AssetMetadata((PETS,), ("garden",), True, None)
+    assert third.metadata is None
+    assert [a.in_library for a in restored.assets] == [True, False, False]
+    # Written back unchanged as version 1; the same content as version 2 has another digest.
+    assert encode_manifest(restored) == data
+    upgraded = dataclasses.replace(restored, schema_version=SCHEMA_VERSION)
+    assert content_digest(upgraded) != content_digest(restored)
+
+
+@pytest.mark.parametrize("value", [None, [], [SECRET]])
+def test_version_1_file_with_names_is_damaged(value: object) -> None:
+    raw = json.loads(V1_FILE.read_bytes())
+    raw["assets"][0]["metadata"]["persons"] = value
+    with pytest.raises(ArchiveManifestFormatError, match=r"assets\[0\]\.metadata ") as caught:
+        decode_manifest(json.dumps(raw).encode())
+    assert SECRET not in str(caught.value)
+
+
+def test_unknown_names_are_null_and_differ_from_nobody() -> None:
+    def written(persons: tuple[str, ...] | None) -> object:
+        data = encode_manifest(manifest(asset(metadata=AssetMetadata((), (), False, persons))))
+        assert decode_manifest(data).assets[0].metadata == AssetMetadata((), (), False, persons)
+        return json.loads(data)["assets"][0]["metadata"]["persons"]
+
+    assert written(None) is None
+    assert written(()) == []
+    assert written(PEOPLE) == list(PEOPLE)
+
+
+@pytest.mark.parametrize("version", [3, 9731])
+def test_unsupported_version_is_told_apart_from_damage(version: int) -> None:
     # A later version may have any other fields, so the version is checked before them.
     with pytest.raises(ArchiveManifestVersionError) as caught:
-        decode_manifest(json.dumps({"schema_version": 9731, "new": SECRET}).encode())
+        decode_manifest(json.dumps({"schema_version": version, "new": SECRET}).encode())
     assert not isinstance(caught.value, ArchiveManifestFormatError)
     assert SECRET not in str(caught.value)
     assert "9731" not in str(caught.value)
+    assert "supported: 1, 2" in str(caught.value)
 
 
 def test_errors_share_a_base_that_the_cli_prints() -> None:
@@ -388,6 +436,7 @@ def build(
     *synced: SyncedAssetRecord,
     snapshot: dict[str, PhotoSnapshotItem] | None = None,
     previous: ArchiveManifest | None = None,
+    person_names: bool = True,
 ) -> dict[str, ManifestAsset]:
     built = build_manifest(
         library_uuid=LIBRARY,
@@ -396,7 +445,9 @@ def build(
         snapshot=snapshot or {},
         snapshot_ts=SNAPSHOT_TS,
         previous=previous,
+        person_names=person_names,
     )
+    assert built.schema_version == SCHEMA_VERSION
     assert round_trip(built).library_uuid == LIBRARY
     return {a.uuid: a for a in built.assets}
 
@@ -413,9 +464,10 @@ def test_build_takes_files_from_the_record_and_metadata_from_the_snapshot() -> N
         keywords=("snow",),
         favorite=True,
         album_paths=(("Immich", "Travel", "2026-Alps"), ("Pets",)),
+        persons=PEOPLE,
     )
     built = build(record(), snapshot={U1: item}, previous=manifest(asset(in_library=False)))
-    metadata = AssetMetadata(albums=(ALPS, PETS), keywords=("snow",), favorite=True)
+    metadata = AssetMetadata((ALPS, PETS), ("snow",), favorite=True, persons=PEOPLE)
     assert built == {U1: ManifestAsset(U1, ("new.heic",), 2.0, "new", metadata)}
 
 
@@ -440,3 +492,66 @@ def test_merge_prefers_the_first_manifest_but_keeps_known_metadata() -> None:
     second = manifest(asset(U1, metadata_sig="second"), asset(U2))
     merged = {a.uuid: a for a in merge_manifests(first, second).assets}
     assert merged == {U1: asset(U1, metadata_sig="first"), U2: asset(U2)}
+
+
+# --- person names (#196) -----------------------------------------------------------------------
+
+
+def persons_of(assets: dict[str, ManifestAsset]) -> dict[str, tuple[str, ...] | None]:
+    return {uuid: a.metadata.persons for uuid, a in assets.items() if a.metadata is not None}
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"), [(None, PEOPLE), ((), ()), (("Kim Placeholder",),) * 2]
+)
+def test_build_keeps_earlier_names_only_while_the_snapshot_has_none(
+    recorded: tuple[str, ...] | None, expected: tuple[str, ...]
+) -> None:
+    # U1 is archived; U2 is known only from the earlier manifest, but is back in the library.
+    snapshot = {
+        uuid: PhotoSnapshotItem(uuid, "", "", keywords=("new",), album_paths=(), persons=recorded)
+        for uuid in (U1, U2)
+    }
+    built = build(record(), snapshot=snapshot, previous=manifest(asset(), asset(U2)))
+    metadata = AssetMetadata((), ("new",), False, expected)
+    assert [a.metadata for a in built.values()] == [metadata, metadata]
+
+
+@pytest.mark.parametrize("previous", [None, manifest(asset(metadata=None))])
+def test_build_without_any_names_leaves_them_unknown(previous: ArchiveManifest | None) -> None:
+    item = PhotoSnapshotItem(U1, "", "", album_paths=())
+    assert persons_of(build(record(), snapshot={U1: item}, previous=previous)) == {U1: None}
+
+
+def test_build_drops_every_name_when_told_to() -> None:
+    gone = "00000000-0000-4000-8000-000000000003"
+    unknown = "00000000-0000-4000-8000-000000000004"
+    snapshot = {
+        U1: PhotoSnapshotItem(U1, "", "", album_paths=(), persons=PEOPLE),
+        U2: PhotoSnapshotItem(U2, "", "", album_paths=(), persons=()),
+    }
+    previous = manifest(*(asset(u) for u in (U1, U2, gone)), asset(unknown, metadata=None))
+    built = build(record(), snapshot=snapshot, previous=previous, person_names=False)
+    assert persons_of(built) == {U1: None, U2: None, gone: None}
+    assert built[unknown].metadata is None
+    # Nothing else is lost with the names.
+    assert built[gone].metadata == AssetMetadata((PETS, ALPS), ("dog", "snow"), True, None)
+
+
+def test_merge_fills_in_names_that_only_the_second_manifest_has() -> None:
+    own = AssetMetadata((), ("own",), False)
+    old = dataclasses.replace(manifest(asset(metadata=own), asset(U2)), schema_version=1)
+    merged = merge_manifests(old, manifest(asset(), asset(U2, metadata=None)))
+    assert [a.metadata for a in merged.assets] == [
+        dataclasses.replace(own, persons=PEOPLE),
+        asset().metadata,
+    ]
+    assert merged.schema_version == SCHEMA_VERSION  # version 1 has no field for the names
+
+
+@pytest.mark.parametrize("persons", [(), ("Kim Placeholder",)])
+def test_merge_keeps_known_names_of_the_first_manifest(persons: tuple[str, ...]) -> None:
+    own = AssetMetadata((), (), False, persons)
+    for other in (asset(), asset(metadata=None)):
+        merged = merge_manifests(manifest(asset(metadata=own)), manifest(other))
+        assert merged.assets[0].metadata == own
