@@ -719,6 +719,26 @@ def _remove_empty_dirs(root_dir: Path) -> None:
             continue
 
 
+def _remove_person_names(snapshot: Path) -> None:
+    """Empty the photo details and history in a copy of `export.db`, also in its unused space.
+
+    osxphotos decides what to export again from `export_data`, so a restored copy needs neither.
+    """
+    conn = sqlite3.connect(snapshot, isolation_level=None)
+    try:
+        # The copy inherits WAL mode, where a failed checkpoint on close would go unnoticed and
+        # leave the old rows in the main file, the only one that is sent.
+        conn.execute("PRAGMA journal_mode=DELETE")
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        if "photoinfo" in tables:
+            conn.execute("DELETE FROM photoinfo")
+        if "history" in tables:
+            conn.execute("DELETE FROM history")
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
+
+
 def maybe_backup_export_db(
     config: AppConfig,
     library_uuid: str,
@@ -727,7 +747,10 @@ def maybe_backup_export_db(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleeper: Callable[[float], None] = time.sleep,
 ) -> str:
-    """Create a consistent sqlite3 backup snapshot and rsync `--whole-file` after pruning."""
+    """Create a consistent sqlite3 backup snapshot and rsync `--whole-file` after pruning.
+
+    With `spool.xmp_person_names` off, the snapshot is sent only once its person names are removed.
+    """
     export_db = config.state_dir / "export.db"
     if not export_db.exists():
         return "skipped_no_db"
@@ -762,6 +785,11 @@ def maybe_backup_export_db(
         finally:
             dst.close()
             src.close()
+        if not config.spool.xmp_person_names:
+            try:
+                _remove_person_names(snapshot)
+            except sqlite3.Error:
+                return "failed_name_removal"
 
         mkdir_cmd = build_ssh_cmd(config, ["mkdir", "-p", remote_dr_dir])
         runner(
