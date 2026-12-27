@@ -189,6 +189,26 @@ def _listed_names(rec: dict[str, Any], *keys: str) -> list[str]:
     return [str(name) for key in keys for name in rec.get(key) or ()]
 
 
+def _merge_album_changes(
+    records: list[dict[str, Any]], *, ledger: ProvenanceLedger
+) -> tuple[set[str], set[str]]:
+    """Apply the album changes in record order, so the last change to each album wins.
+
+    Returns the wanted managed albums and the NFC names of the albums to remove. Within one record,
+    `remove_albums` comes after the adds.
+    """
+    wanted: set[str] = set()
+    removed_nfc: set[str] = set()
+    for rec in records:
+        added = {
+            a for a in _listed_names(rec, "albums", "add_albums") if ledger.is_managed_album(a)
+        }
+        removed = _nfc_names(_listed_names(rec, "remove_albums"))
+        removed_nfc = (removed_nfc - _nfc_names(added)) | removed
+        wanted = {a for a in wanted | added if normalize_album_name(a) not in removed}
+    return wanted, removed_nfc
+
+
 def _build_uuid_operation(
     uid: str,
     records: list[dict[str, Any]],
@@ -201,8 +221,7 @@ def _build_uuid_operation(
     unverified_albums: Collection[str],
     suppress_removals: bool,
 ) -> WritebackOperation | None:
-    desired_albums: set[str] = set()
-    requested_remove_albums: set[str] = set()
+    desired_albums, requested_remove_nfc = _merge_album_changes(records, ledger=ledger)
     desired_keywords: set[str] = set()
     source_ids: list[str] = []
 
@@ -210,10 +229,6 @@ def _build_uuid_operation(
         source_id = rec.get("asset_id") or rec.get("immich_asset_id")
         if source_id:
             source_ids.append(str(source_id))
-        desired_albums.update(
-            a for a in _listed_names(rec, "albums", "add_albums") if ledger.is_managed_album(a)
-        )
-        requested_remove_albums.update(_listed_names(rec, "remove_albums"))
         desired_keywords.update(
             k
             for k in _listed_names(rec, "keywords", "add_keywords")
@@ -225,7 +240,6 @@ def _build_uuid_operation(
     # Compare album names in NFC (Photos may return NFD); planned names keep their own spelling.
     existing_albums_nfc = _nfc_names(existing.albums) if existing else frozenset()
     desired_albums_nfc = _nfc_names(desired_albums)
-    requested_remove_nfc = _nfc_names(requested_remove_albums)
     unverified_nfc = _nfc_names(unverified_albums)
     existing_keywords = set(existing.keywords) if existing else set()
     albums_to_add = tuple(

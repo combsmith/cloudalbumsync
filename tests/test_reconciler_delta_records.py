@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -200,6 +201,59 @@ def test_delta_already_applied_plans_nothing(tmp_path: Path) -> None:
         },
     )
     assert ops == []
+
+
+# --- Order of the records in one batch ---
+
+ADD = {"add_albums": [TRIPS]}
+REMOVE = {"remove_albums": [TRIPS]}
+FULL_STATE = {"albums": [TRIPS]}
+BOTH = {"add_albums": [TRIPS], "remove_albums": [TRIPS]}
+
+
+@pytest.mark.parametrize(
+    ("deltas", "wanted"),
+    [
+        ((REMOVE, ADD), True),
+        ((ADD, REMOVE), False),
+        ((REMOVE, ADD, REMOVE), False),
+        ((ADD, REMOVE, ADD), True),
+        ((REMOVE, FULL_STATE), True),
+        ((FULL_STATE, REMOVE), False),
+        ((REMOVE, {"add_keywords": []}, ADD), True),
+        ((BOTH,), False),
+        ((BOTH, ADD), True),
+    ],
+)
+@pytest.mark.parametrize("in_photos", [True, False])
+def test_last_change_to_an_album_wins(
+    tmp_path: Path, deltas: tuple[dict[str, Any], ...], wanted: bool, in_photos: bool
+) -> None:
+    ledger = _ledger(tmp_path, *([TRIPS] if in_photos else []))
+    ops = _plan(ledger, _snapshot(*([TRIPS] if in_photos else [])), *deltas)
+    expected = [] if wanted == in_photos else [((TRIPS,), ()) if wanted else ((), (TRIPS,))]
+    assert [(op.albums_to_add, op.albums_to_remove) for op in ops] == expected
+
+
+def test_later_change_leaves_the_other_albums_alone(tmp_path: Path) -> None:
+    (op,) = _plan(
+        _ledger(tmp_path, TRIPS, KEEP),
+        _snapshot(TRIPS, KEEP),
+        {"add_albums": [PETS, "Immich/Zoo"], "remove_albums": [TRIPS, KEEP]},
+        {"add_albums": [KEEP], "remove_albums": [PETS]},
+    )
+    assert (op.albums_to_add, op.albums_to_remove) == (("Immich/Zoo",), (TRIPS,))
+
+
+@pytest.mark.parametrize(("first", "second"), [("NFC", "NFD"), ("NFD", "NFC")])
+def test_later_change_matches_the_album_in_any_spelling(
+    tmp_path: Path, first: Literal["NFC", "NFD"], second: Literal["NFC", "NFD"]
+) -> None:
+    earlier, later = (unicodedata.normalize(form, "Immich/Caf\u00e9") for form in (first, second))
+    removed_then_added = [{"remove_albums": [earlier]}, {"add_albums": [later]}]
+    assert _plan(_ledger(tmp_path, earlier), _snapshot(earlier), *removed_then_added) == []
+    added_then_removed = [{"add_albums": [earlier]}, {"remove_albums": [later]}]
+    assert _plan(_ledger(tmp_path), _snapshot(), *added_then_removed) == []
 
 
 # --- Malformed list fields ---
