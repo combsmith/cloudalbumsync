@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import Any
 
 from .album_paths import AlbumPath
@@ -13,6 +13,7 @@ from .models import (
     HealthReport,
     LedgerEntry,
     PhotoSnapshotItem,
+    PhotoVisibility,
     ProblemAssetRecord,
 )
 from .restore_check import FileCheck, RestoreReport, compare_archive, count_sidecars
@@ -243,6 +244,14 @@ def _sandbox_hidden_exposure() -> dict[str, Any]:
     return exposure.to_check(snapshot_age_seconds=5400)
 
 
+_SANDBOX_DELAY = PhotoVisibility(
+    measured_photos=12,
+    median_delay_seconds=80_640.0,  # 22.4 hours, typical of Immich's daily scan
+    not_seen_photos=0,
+    oldest_not_seen_seconds=None,
+)
+
+
 def sandbox_health_report(now_ts: float) -> HealthReport:
     """Return a deterministic four-layer sandbox health report anchored to `now_ts`."""
     return HealthReport(
@@ -272,8 +281,16 @@ def sandbox_health_report(now_ts: float) -> HealthReport:
             HealthLayerStatus(
                 layer="bridge",
                 status="ok",
-                summary="immich_api mode healthy; 2 recent ledger entries; 0 quarantined ops",
-                details={"mode": "immich_api", "match_rate": 1.0, "ledger_entries": 2},
+                summary=(
+                    "immich_api mode healthy; 2 recent ledger entries; 0 quarantined ops; "
+                    "new photos visible in Immich after 22.4 h"
+                ),
+                details={
+                    "mode": "immich_api",
+                    "match_rate": 1.0,
+                    "ledger_entries": 2,
+                    "new_photo_delay": asdict(_SANDBOX_DELAY),
+                },
             ),
             HealthLayerStatus(
                 layer="freshness",
