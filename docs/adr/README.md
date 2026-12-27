@@ -10,3 +10,4 @@
 | [ADR-0006](0006-archive-manifest-and-restore-check.md) | Archive Manifest and Restore Check | Accepted |
 | [ADR-0007](0007-forward-album-mirror.md) | Forward Album Mirror from Photos to Immich and Album Ownership by Prefix | Proposed |
 | [ADR-0008](0008-hidden-photos-policy.md) | Export, Archive and Display of Hidden Photos | Proposed |
+| [ADR-0009](0009-supported-immich-versions.md) | Immich Versions That `cas` Is Tested With | Proposed |
