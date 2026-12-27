@@ -402,7 +402,9 @@ def _read_export(config: AppConfig, path: Path | None, state: Path, work: Path) 
             relpaths, sizes = _group_relpaths(raw_rows, config.spool.dir)
             photoinfo = _read_photoinfo(conn, relpaths)
     in_place = (source_dir, name) == (config.state_dir.resolve(), EXPORT_DB_FILE)
-    install = not in_place and _needs_install(rows, state, work / "current")
+    install = not in_place and _needs_install(
+        _canonical_rows(rows, config.spool.dir), state, work / "current", config.spool.dir
+    )
     if install:
         with _reading("--export-db"):
             _normalize_staged_paths(source, raw_rows, config.spool.dir)
@@ -490,7 +492,18 @@ def _read_photoinfo(conn: sqlite3.Connection, wanted: dict[str, set[str]]) -> di
     return found
 
 
-def _needs_install(rows: set[tuple[Any, Any]], state: Path, work: Path) -> bool:
+def _canonical_rows(rows: set[tuple[Any, Any]], spool_dir: Path) -> set[tuple[Any, Any]]:
+    """Write each path as the spool-relative path that the installed database stores."""
+    canonical: set[tuple[Any, Any]] = set()
+    for raw_uuid, raw_path in rows:
+        relpath = _spool_relpath(str(raw_path or ""), spool_dir)
+        canonical.add((raw_uuid, raw_path if relpath is None else relpath))
+    return canonical
+
+
+def _needs_install(
+    rows: set[tuple[Any, Any]], state: Path, work: Path, spool_dir: Path
+) -> bool:
     """Whether the legacy database replaces the one in `state`; never drops a recorded file."""
     try:
         staged = _stage_db(state, EXPORT_DB_FILE, work)
@@ -506,6 +519,7 @@ def _needs_install(rows: set[tuple[Any, Any]], state: Path, work: Path) -> bool:
         ) from exc
     if not current:
         return True
+    current = _canonical_rows(current, spool_dir)
     if rows <= current:
         return False
     if current <= rows:
@@ -678,18 +692,19 @@ def _save_synced(
     skipped so the next sync re-exports and repairs them.
     """
     signatures = {**export.photoinfo, **saved_signatures}
+    newer_than_export = 0
     for uid, item in items.items():
         if item.original_filename and item.date:
             export_sig = export.photoinfo.get(uid)
             if export_sig and item.mod_ts > export_sig[0]:
-                logging.getLogger(__name__).warning(
-                    "Snapshot modification time is newer than export time",
-                    extra={"uuid": uid, "snapshot_mod_ts": item.mod_ts, "export_mod_ts": export_sig[0]},
-                )
+                newer_than_export += 1
             signatures[uid] = (
                 item.mod_ts,
                 asset_signature(item.original_filename, item.date),
             )
+    _warn_ignored(
+        "--snapshot-jsonl", newer_than_export, "with a modification time newer than the export"
+    )
     usable = {
         uid
         for uid, record in store.list_synced().items()
@@ -772,7 +787,8 @@ def _revoked_entries(
     corrections = []
     for key, write in writes.items():
         entry = recorded.get(key)
-        if entry is None or entry.status != "confirmed_in_sqlite":
+        # A newer entry was written by `cas` itself, and it wins over the legacy log.
+        if entry is None or entry.status != "confirmed_in_sqlite" or entry.timestamp > write.timestamp:
             continue
         still_owned = {normalize_album_name(album) for album in write.albums}
         kept = tuple(a for a in entry.albums_added if normalize_album_name(a) in still_owned)

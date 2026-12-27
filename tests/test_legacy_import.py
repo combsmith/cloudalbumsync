@@ -8,6 +8,7 @@ import posixpath
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -799,6 +800,25 @@ def test_later_import_revokes_earlier_imported_ownership(cfg: AppConfig, tmp_pat
     again = run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
     assert again["ledger_entries_imported"] == 0
     assert (cfg.state_dir / LEDGER_FILE).read_text(encoding="utf-8") == text
+
+
+def test_legacy_removal_keeps_newer_cas_ownership(cfg: AppConfig, tmp_path: Path) -> None:
+    path = tmp_path / "w.jsonl"
+    add = {"uuid": _uuid(1), "op_hash": "a", "albums_added": ["Immich/Trip"], "applied_at": 100}
+    remove = {"uuid": _uuid(1), "op_hash": "b", "albums_removed": ["Immich/Trip"]}
+    _jsonl(path, [add])
+    run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ledger.append_entries(
+        [
+            replace(entry, timestamp=500.0)
+            for entry in ledger.read_entries()
+            if entry.op_hash == "a"
+        ]
+    )
+    _jsonl(path, [add, remove])
+    run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
+    assert ledger.bridge_written_albums() == {_uuid(1): {"Immich/Trip": ""}}
 
 
 def test_retry_binds_records_committed_by_an_earlier_attempt(
