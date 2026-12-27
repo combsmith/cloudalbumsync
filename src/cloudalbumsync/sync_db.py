@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sqlite3
+import statistics
 import time
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -16,13 +17,20 @@ from typing import Any
 
 from ._safe_io import PinnedDir, sqlite_ro_uri
 from .exceptions import SkipListAbortError, UnsafePathError
-from .models import FileExpectation, ProblemAssetRecord, SentPhotoRecord, SyncedAssetRecord
+from .models import (
+    FileExpectation,
+    PhotoVisibility,
+    ProblemAssetRecord,
+    SentPhotoRecord,
+    SyncedAssetRecord,
+)
 
 SYNC_STATE_DB_NAME = "sync_state.db"
 SKIP_UUIDS_FILE = "skip_uuids.txt"
 PROBLEM_UUIDS_FILE = "problem_uuids.txt"
 EXPORT_SIGNATURES_FILE = "export_signatures.json"
 SENT_PHOTO_MAX_AGE_SECONDS = 30 * 86400
+VISIBILITY_WINDOW_SECONDS = 7 * 86400
 BACKOFF_SECONDS: tuple[int, ...] = (3600, 21600, 86400)  # 1h -> 6h -> 24h -> quarantine
 _UUID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
@@ -86,6 +94,26 @@ def save_export_signatures(state_dir: Path, mapping: dict[str, dict[str, Any]]) 
             json.dumps(mapping, indent=2, sort_keys=True),
             mode=0o600,
         )
+
+
+def measure_visibility(records: Iterable[SentPhotoRecord], *, now_ts: float) -> PhotoVisibility:
+    """Median delay of photos first seen in the last 7 days, and every photo not seen yet.
+
+    A clock that was set back counts as no delay.
+    """
+    delays: list[float] = []
+    waiting: list[float] = []
+    for record in records:
+        if record.first_seen_at is None:
+            waiting.append(max(0.0, now_ts - record.sent_at))
+        elif record.first_seen_at >= now_ts - VISIBILITY_WINDOW_SECONDS:
+            delays.append(max(0.0, record.first_seen_at - record.sent_at))
+    return PhotoVisibility(
+        measured_photos=len(delays),
+        median_delay_seconds=statistics.median(delays) if delays else None,
+        not_seen_photos=len(waiting),
+        oldest_not_seen_seconds=max(waiting, default=None),
+    )
 
 
 SNAPSHOT_FILE_NAME = "photos_snapshot.json"

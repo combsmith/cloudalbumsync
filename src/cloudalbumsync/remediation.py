@@ -11,6 +11,8 @@ from types import MappingProxyType
 
 from .models import RemoteProbeResult
 
+SLOW_DELAY_SECONDS = 2 * 3600
+
 HINTS: Mapping[str, str] = MappingProxyType(
     {
         "nas_probe.offline": (
@@ -65,6 +67,11 @@ HINTS: Mapping[str, str] = MappingProxyType(
             "Check that the NAS folder is mounted in the Immich container and that "
             "immich.external_root matches it, then scan the external library in Immich."
         ),
+        "new_photo_delay.slow": (
+            "Immich scans external libraries once a day by default. To see new photos sooner, set "
+            "an hourly scan (cron 0 * * * *) in Immich under Administration > Settings > "
+            "External Library."
+        ),
         "heartbeat.no_url": (
             "No ping URL is stored, so nothing is sent. Store CLOUDALBUMSYNC_HEARTBEAT_SYNC_URL "
             "and CLOUDALBUMSYNC_HEARTBEAT_FLUSH_URL in the secrets file or the Keychain."
@@ -102,6 +109,12 @@ def probe_hints(probe: RemoteProbeResult) -> list[dict[str, str]]:
 def canary_hints(warnings: Iterable[str]) -> list[dict[str, str]]:
     """Hints for the warning codes of a recorded Immich canary."""
     return _hints(f"immich_canary.{code}" for code in warnings)
+
+
+def delay_hints(median_seconds: float | None) -> list[dict[str, str]]:
+    """Hint for new photos that take more than 2 hours to appear in Immich."""
+    slow = median_seconds is not None and median_seconds > SLOW_DELAY_SECONDS
+    return _hints(["new_photo_delay.slow"] if slow else [])
 
 
 def heartbeat_hints(findings: Iterable[str]) -> list[dict[str, str]]:
