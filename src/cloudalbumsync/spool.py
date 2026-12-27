@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from importlib import resources
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ _SIZE_BYTES_RE = re.compile(r"size[=:]\s*(\d+)")
 DISK_RECHECK_SECONDS = 30.0
 GateCheck = Callable[[], RunGate]
 DEFAULT_NETWORK_HOST = "www.icloud.com"
+PERSON_FREE_TEMPLATE = "xmp_sidecar_no_persons.mako"
 
 
 def dir_size_bytes(path: Path) -> int:
@@ -79,6 +81,28 @@ def default_network_probe(
         return False
 
 
+def person_free_template() -> Path:
+    """Return the packaged XMP template without person data.
+
+    Mako templates run code, so the path must never come from the config or `state_dir`.
+    """
+    path = Path(str(resources.files("cloudalbumsync.templates").joinpath(PERSON_FREE_TEMPLATE)))
+    if not path.is_file():
+        raise SpoolError(f"The XMP template is missing from this installation: {path}")
+    return path
+
+
+def _sidecar_options(config: AppConfig) -> list[str]:
+    """Return the sidecar option; both variants write the same file, so never pass both."""
+    if not config.spool.sidecar_xmp:
+        return []
+    if config.spool.xmp_person_names:
+        return ["--sidecar", "XMP"]
+    # `write_skipped` also updates the sidecar when only the metadata of a spooled photo changed.
+    template = str(person_free_template())
+    return ["--sidecar-template", template, "{filepath}.xmp", "write_skipped,strip_lines"]
+
+
 def build_osxphotos_command(config: AppConfig, *, dry_run: bool = False) -> list[str]:
     """Construct the hardened `osxphotos export` command line."""
     osxphotos_bin = resolve_trusted_binary("osxphotos")
@@ -102,8 +126,7 @@ def build_osxphotos_command(config: AppConfig, *, dry_run: bool = False) -> list
         "--exportdb",
         str(export_db),
     ]
-    if config.spool.sidecar_xmp:
-        cmd.extend(["--sidecar", "XMP"])
+    cmd.extend(_sidecar_options(config))
     if skip_file.exists() and skip_file.stat().st_size > 0:
         cmd.extend(["--skip-uuid-from-file", str(skip_file)])
     if problem_file.exists() and problem_file.stat().st_size > 0:
