@@ -632,17 +632,29 @@ class ImmichClient:
             raise ImmichApiError("Immich returned a full search page without nextCursor")
         return str(int(token or 1) + 1)
 
-    def search_offline_assets(self, *, size: int = OFFLINE_PAGE_SIZE) -> list[dict[str, Any]]:
+    def search_offline_assets(
+        self, *, external_root: str = "/", size: int = OFFLINE_PAGE_SIZE
+    ) -> list[dict[str, Any]]:
         """Return one page of offline assets, including trashed ones, in a single request.
 
+        The server filters them to roughly `external_root`, so that another library cannot fill
+        the page. As in `search_external_assets`, callers must still check each path.
         Never retried, and a malformed answer raises instead of reading as "nothing offline".
         """
         path = _SEARCH_PATH
-        body: dict[str, Any] = {"isOffline": True, "page": 1, "size": size}
+        prefix = _server_path_prefix(external_root)
+        body: dict[str, Any]
         if self._structured_search:
             # Not from `_search_body`: its `trashedAt` condition would hide nearly every offline
             # asset, because Immich moves them to the trash.
-            body = {"filter": {"isOffline": {"eq": True}}, "size": size}
+            tree: dict[str, Any] = {"isOffline": {"eq": True}}
+            if prefix is not None:
+                tree["originalPath"] = {"startsWith": prefix}
+            body = {"filter": tree, "size": size}
+        else:
+            body = {"isOffline": True, "page": 1, "size": size}
+            if prefix is not None:
+                body["originalPath"] = prefix
         data = self._request_json("POST", path, json_body=body, max_attempts=1)
         assets = data.get("assets") if isinstance(data, dict) else None
         items = assets.get("items") if isinstance(assets, dict) else None
@@ -785,7 +797,8 @@ def _canary_warnings(
         offline_count, truncated = offline
         total = offline_count + live_count
         # A full page is only a lower bound on the offline count, so it always counts as a spike.
-        # Zero matches on a full page means the offline assets belong to another library.
+        # Zero matches on a full page means the offline assets belong to another library,
+        # which the server's path filter cannot always leave out (see `_server_path_prefix`).
         if offline_count > 0 and (
             truncated or (total and offline_count / total > OFFLINE_SHARE_THRESHOLD)
         ):

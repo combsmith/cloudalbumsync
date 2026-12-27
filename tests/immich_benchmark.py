@@ -141,7 +141,8 @@ class SyntheticImmichServer:
     release does not have, noting each in `rejected`, sends complete albums and assets reduced to
     the fields of the release, and serves `account` and `people`.
     `offline` holds the paths of offline assets, which are in the trash as in Immich, so only the
-    offline search finds them. Without it that search is rejected.
+    offline search finds them, optionally limited to a path prefix. Without it that search is
+    rejected.
     `grown` adds that many members to an album, by its number.
     """
 
@@ -193,7 +194,7 @@ class SyntheticImmichServer:
             self.requests[SEARCH] += 1
             body = json.loads(request.content)
             if self.offline is not None and self._is_offline_search(body):
-                return self._offline_page(self.offline)
+                return self._offline_page(self.offline, body)
             if body.keys() & {"filter", "cursor"}:
                 return self._structured_search(body)
             return self._search(body)
@@ -250,17 +251,30 @@ class SyntheticImmichServer:
     @staticmethod
     def _is_offline_search(body: dict[str, Any]) -> bool:
         """Accept only searches that return the trash too, because offline assets are there."""
-        size = body.get("size", 250)
+        size, prefix = body.get("size", 250), SyntheticImmichServer._offline_prefix(body)
+        flat = {"originalPath": prefix} if prefix else {}
+        tree = {"originalPath": {"startsWith": prefix}} if prefix else {}
         return 1 <= size <= MAX_SEARCH_SIZE and body in (
-            {"isOffline": True, "page": 1, "size": size},
-            {"isOffline": True},  # both others are optional
-            {"filter": {"isOffline": {"eq": True}}, "size": size},
+            {"isOffline": True, "page": 1, "size": size, **flat},
+            {"isOffline": True, **flat},  # both others are optional
+            {"filter": {"isOffline": {"eq": True}, **tree}, "size": size},
         )
 
-    def _offline_page(self, paths: tuple[str, ...]) -> httpx.Response:
-        asset = self._asset(0)
-        items = [asset | {"id": f"offline-{n}", "originalPath": p} for n, p in enumerate(paths)]
-        return self._page(items)
+    @staticmethod
+    def _offline_prefix(body: dict[str, Any]) -> str:
+        """Return the path prefix of an offline search in either shape, or "" without one."""
+        if "filter" in body:
+            return str(body["filter"].get("originalPath", {}).get("startsWith", ""))
+        return str(body.get("originalPath", ""))
+
+    def _offline_page(self, paths: tuple[str, ...], body: dict[str, Any]) -> httpx.Response:
+        asset, prefix = self._asset(0), self._offline_prefix(body)
+        items = [
+            asset | {"id": f"offline-{n}", "originalPath": path}
+            for n, path in enumerate(paths)
+            if path.startswith(prefix)
+        ]
+        return self._page(items[: body.get("size", 250)])
 
     def _search(self, body: dict[str, Any]) -> httpx.Response:
         page, size = body.get("page", 1), body.get("size", 250)
