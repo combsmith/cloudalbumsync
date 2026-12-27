@@ -11,7 +11,7 @@ import re
 import sqlite3
 import statistics
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ from ._safe_io import PinnedDir, sqlite_ro_uri
 from .exceptions import SkipListAbortError, UnsafePathError
 from .models import (
     FileExpectation,
+    LibraryChanges,
     PhotoVisibility,
     ProblemAssetRecord,
     SentPhotoRecord,
@@ -116,6 +117,29 @@ def measure_visibility(records: Iterable[SentPhotoRecord], *, now_ts: float) -> 
     )
 
 
+_Presence = tuple[bool | None, float | None]  # Shared Library flag and missing time
+
+
+def _presence_updates(
+    present: Mapping[str, bool | None],
+    known: Mapping[str, _Presence],
+    gone: Iterable[str],
+    snapshot_ts: float,
+) -> dict[str, _Presence]:
+    """Return the records of one Photos library that a new snapshot adds or changes."""
+    updates: dict[str, _Presence] = {
+        uid: (None, snapshot_ts) for uid in gone if uid not in known and uid not in present
+    }
+    for uid, flag in present.items():
+        if known.get(uid) != (flag, None):
+            updates[uid] = (flag, None)
+    for uid, (flag, since) in known.items():
+        # A later time than this snapshot means that the clock was set back.
+        if uid not in present and (since is None or since > snapshot_ts):
+            updates[uid] = (flag, snapshot_ts)
+    return updates
+
+
 SNAPSHOT_FILE_NAME = "photos_snapshot.json"
 
 
@@ -182,6 +206,13 @@ class SyncStateStore:
                     uuid TEXT PRIMARY KEY,
                     sent_at REAL NOT NULL,
                     first_seen_at REAL
+                );
+                CREATE TABLE IF NOT EXISTS library_presence (
+                    library_uuid TEXT NOT NULL,
+                    uuid TEXT NOT NULL,
+                    shared_library INTEGER,  -- NULL: unknown
+                    missing_since REAL,  -- NULL: in the library
+                    PRIMARY KEY (library_uuid, uuid)
                 );
                 """
             )
@@ -361,6 +392,49 @@ class SyncStateStore:
             )
             for r in rows
         }
+
+    def update_library_presence(
+        self,
+        library_uuid: str,
+        snapshot: Mapping[str, bool | None],
+        *,
+        snapshot_ts: float,
+        gone_before: Iterable[str] = (),
+    ) -> LibraryChanges | None:
+        """Record which photos are in the Photos library, and since when the others are missing.
+
+        `snapshot` maps each photo to its Shared Library flag (None: unknown). `gone_before` are
+        archived photos the manifest lists as gone; their time starts now if they have no record.
+        Returns None and records nothing for an empty snapshot.
+
+        A photo that left before it was archived is recorded too, because its files can still be in
+        the spool. Look up `synced_assets` to know whether a missing photo is archived.
+        """
+        if not snapshot:
+            return None
+        library = library_uuid.upper()
+        present = {uid.upper(): flag for uid, flag in snapshot.items()}
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            known: dict[str, _Presence] = {}
+            elsewhere: set[str] = set()
+            for row in conn.execute("SELECT * FROM library_presence"):
+                if row["library_uuid"] == library:
+                    known[row["uuid"]] = (row["shared_library"], row["missing_since"])
+                else:
+                    elsewhere.add(row["uuid"])
+            # The manifest of this library can also list photos synced from an earlier library.
+            gone = {uid.upper() for uid in gone_before} - elsewhere
+            updates = _presence_updates(present, known, gone, snapshot_ts)
+            conn.executemany(
+                "INSERT OR REPLACE INTO library_presence "
+                "(library_uuid, uuid, shared_library, missing_since) VALUES (?, ?, ?, ?)",
+                [(library, uid, flag, since) for uid, (flag, since) in updates.items()],
+            )
+        return LibraryChanges(
+            left=sum(since is None for uid, (_, since) in known.items() if uid not in present),
+            returned=sum(since is not None for uid, (_, since) in known.items() if uid in present),
+        )
 
     def compute_skip_uuids(
         self,

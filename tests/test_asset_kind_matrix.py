@@ -22,10 +22,10 @@ G: test_burst_frames_get_separate_write_backs
 H: test_album_removal_waits_until_no_file_is_in_the_album and
    test_album_removal_request_for_one_file_keeps_the_other_files_album (known defect, xfail)
 
-Every pair applies. `cas` never reads library scope, hidden or trashed state: `db.photos()` leaves
-out trashed photos directly, but trashed burst frames can reach the snapshot via `burst_photos` on a
-selected sibling. The stub `osxphotos` module boundary is tested here. More burst cases are in
-`test_burst_frames.py`.
+Every pair applies. The snapshot notes library scope and hidden state, but none of these steps use
+them. `cas` never reads trashed state: `db.photos()` leaves out trashed photos directly, but trashed
+burst frames can reach the snapshot via `burst_photos` on a selected sibling. The stub `osxphotos`
+module boundary is tested here. More burst cases are in `test_burst_frames.py`.
 
 iCloud Shared Library (photos in a library shared by several people) is not the same as iCloud
 Shared Albums (albums that people subscribe to). Shared Albums are not an asset kind; they are
@@ -77,9 +77,9 @@ SHARED_ALBUM = "Family Stream"
 
 @dataclass
 class _KindPhoto(_Photo):
-    """Adds state that osxphotos knows about and the snapshot must not depend on."""
+    """Adds state that osxphotos knows about and `PhotoSnapshotItem` must not depend on."""
 
-    in_shared_library: bool = False
+    shared_library: bool = False
 
 
 @dataclass(frozen=True)
@@ -107,7 +107,7 @@ def _kind(name: str) -> _Kind:
     """Build a fresh library, because tests change its photos."""
     single = _media(SPECIAL, ".heic", ".heic.xmp")
     if name == "shared_library":
-        return _Kind([_KindPhoto(SPECIAL, in_shared_library=True)], single)
+        return _Kind([_KindPhoto(SPECIAL, shared_library=True)], single)
     if name == "hidden":
         return _Kind([_KindPhoto(SPECIAL, hidden=True)], single)
     if name == "burst":
@@ -435,7 +435,7 @@ def test_shared_library_and_hidden_photos_are_treated_like_any_other(
     cfg = _cfg(tmp_path.resolve())
     library: list[_Photo] = [
         _KindPhoto(ORDINARY, albums=["Home"], keywords=["sea"]),
-        _KindPhoto(SPECIAL, albums=["Home"], keywords=["sea"], in_shared_library=True),
+        _KindPhoto(SPECIAL, albums=["Home"], keywords=["sea"], shared_library=True),
         _KindPhoto(SIBLING, albums=["Home"], keywords=["sea"], hidden=True),
     ]
     uids = [p.uuid for p in library]

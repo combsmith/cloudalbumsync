@@ -258,6 +258,9 @@ function run(argv) {
 # is null in the same case as `album_paths`.
 # `persons` leaves out people without a name, which `osxphotos` lists as `_UNKNOWN_`. It is null
 # when `osxphotos` gives no list of people.
+# `shared_library` is whether the photo is in an iCloud Shared Library, read by
+# `load_shared_library_flags`. It is null when `osxphotos` does not say. Who shared the photo is
+# never read.
 # `db.photos()` leaves out unselected burst frames, but `osxphotos export` adds them back through
 # `burst_photos`, so they need rows here too or they never reach the skip list. Trashed frames are
 # kept because the export does not filter them either.
@@ -296,6 +299,7 @@ db = osxphotos.PhotosDB(dbfile=sys.argv[1])
 shared_ids = {i.uuid for i in db.album_info_shared}
 items = {}
 def add_item(p):
+    in_shared_library = getattr(p, "shared_library", None)
     infos = getattr(p, "album_info", None)
     paths = album_paths(infos)
     items[p.uuid.upper()] = {
@@ -310,6 +314,7 @@ def add_item(p):
         "user_albums": user_albums(infos),
         "hidden": bool(p.hidden),
         "persons": person_names(getattr(p, "persons", None)),
+        "shared_library": None if in_shared_library is None else bool(in_shared_library),
     }
 for photo in db.photos():
     add_item(photo)
@@ -435,6 +440,21 @@ def load_snapshot_uuids(state_dir: Path) -> frozenset[str]:
     damaged, so that neither looks like a library without photos.
     """
     return frozenset(_load_snapshot_file(state_dir))
+
+
+def load_shared_library_flags(state_dir: Path) -> dict[str, bool | None]:
+    """Return for each photo in the saved snapshot whether it is in an iCloud Shared Library.
+
+    None means unknown, also for a snapshot from an earlier version. The result is empty if the
+    snapshot is missing or damaged.
+    """
+    try:
+        with PinnedDir(state_dir) as pinned:
+            rows = dict(json.loads(pinned.read_text(SNAPSHOT_FILE)))
+        flags = {str(uid).upper(): row.get("shared_library") for uid, row in rows.items()}
+    except (OSError, ValueError, TypeError, AttributeError, UnsafePathError):
+        return {}
+    return {uid: flag if isinstance(flag, bool) else None for uid, flag in flags.items()}
 
 
 def _parse_album_paths(value: list[list[str]] | None) -> tuple[tuple[str, ...], ...] | None:

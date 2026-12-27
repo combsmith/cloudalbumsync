@@ -165,6 +165,14 @@ class PhotoVisibility:
 
 
 @dataclass(frozen=True)
+class LibraryChanges:
+    """How many photos newly left the Photos library, and how many came back."""
+
+    left: int
+    returned: int
+
+
+@dataclass(frozen=True)
 class FileExpectation:
     """Durable post-transfer baseline for one spool file (`xmp_sha256` set only for `.xmp`)."""
 
@@ -331,6 +339,9 @@ class SpoolRunResult:
     skipped_count: int = 0
     problem_count: int = 0
     detail: str = ""
+    # Photos that newly left Apple Photos and that came back; None if this run did not record them.
+    photos_left: int | None = None
+    photos_returned: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonify_dict(asdict(self))

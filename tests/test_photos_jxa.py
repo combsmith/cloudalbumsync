@@ -849,6 +849,16 @@ def test_snapshot_snippet_lists_named_people_only(monkeypatch: pytest.MonkeyPatc
     assert items[U3]["persons"] is None
 
 
+def test_snapshot_snippet_tells_an_unknown_shared_library_flag_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared, personal, unknown = _StubPhoto(U1, []), _StubPhoto(U2, []), _StubPhoto(U3, [])
+    shared.shared_library = True  # type: ignore[attr-defined]
+    personal.shared_library = False  # type: ignore[attr-defined]
+    items = _run_snapshot_snippet(monkeypatch, [shared, personal, unknown])
+    assert [items[uid]["shared_library"] for uid in (U1, U2, U3)] == [True, False, None]
+
+
 def test_snapshot_saved_by_an_earlier_version_has_unknown_names(tmp_path: Path) -> None:
     rows = {U1: {"albums": ["Trips"]}, U2: {"persons": []}, U3: {"persons": ["Avery Example"]}}
     items = _load_snapshot_file(_save_rows(tmp_path.resolve(), rows))
@@ -911,7 +921,7 @@ def test_snapshot_snippet_keeps_the_double_listing_in_albums(
 ) -> None:
     photo = _StubPhoto(U1, [_StubAlbumInfo("2026-Alps", ["Immich", "Travel"], "A1")])
     items = _run_snapshot_snippet(monkeypatch, [photo])
-    new_fields = {"user_albums", "hidden", "persons"}
+    new_fields = {"user_albums", "hidden", "persons", "shared_library"}
     assert {key: value for key, value in items[U1].items() if key not in new_fields} == {
         "uuid": U1,
         "original_filename": "a.heic",

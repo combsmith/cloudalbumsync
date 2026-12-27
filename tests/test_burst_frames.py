@@ -61,6 +61,7 @@ SNAPSHOT_FIELDS = {
     "user_albums",
     "hidden",
     "persons",
+    "shared_library",
 }
 
 
@@ -291,6 +292,7 @@ def test_snapshot_lists_every_burst_frame_once_with_the_same_fields(
         "user_albums": [{"id": "A1", "folders": ["Bursts"], "title": "Best", "shared": False}],
         "hidden": True,
         "persons": ["Avery Example"],
+        "shared_library": None,
     }
     assert rows[SELECTED]["persons"] == []
     assert rows[SELECTED]["user_albums"] == []
@@ -411,7 +413,7 @@ def test_new_snapshot_fields_do_not_change_confirmation_or_the_skip_list(
     def _old(text: str) -> str:
         rows = json.loads(text)
         for row in rows.values():
-            del row["user_albums"], row["hidden"], row["persons"]
+            del row["user_albums"], row["hidden"], row["persons"], row["shared_library"]
         return json.dumps(rows, sort_keys=True)
 
     root = tmp_path.resolve()
