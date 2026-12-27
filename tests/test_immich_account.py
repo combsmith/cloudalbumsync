@@ -25,6 +25,8 @@ NAME = "Archive Owner"
 EMAIL = "owner@example.invalid"
 USER = {"id": "11111111-2222-4333-8444-555555555555", "name": NAME, "email": EMAIL}
 
+VERSION_REQUEST = ("GET", "/api/server/version")  # `immich_api` sends it, with or without a key
+
 Handler = Callable[[httpx.Request], httpx.Response]
 
 
@@ -85,6 +87,10 @@ class _Server:
         self.requests.append(request)
         return self._handler(request)
 
+    @property
+    def sent(self) -> list[tuple[str, str]]:
+        return [(request.method, request.url.path) for request in self.requests]
+
     def client(self, url: str, key: str, *, timeout_seconds: float = 30.0) -> ImmichClient:
         transport = httpx.MockTransport(self._handle)
         return ImmichClient(url, key, timeout_seconds=timeout_seconds, transport=transport)
@@ -123,7 +129,7 @@ def test_valid_key_shows_the_account(tmp_path: Path, capsys: pytest.CaptureFixtu
     check, printed = _doctor(_config(tmp_path), server, capsys)
     assert (check["state"], check["name"], check["email"]) == ("ok", NAME, EMAIL)
     assert check["hint"]
-    assert [(r.method, r.url.path) for r in server.requests] == [("GET", "/api/users/me")]
+    assert server.sent == [("GET", "/api/users/me"), VERSION_REQUEST]
     assert server.requests[0].headers["x-api-key"] == KEY
     assert KEY not in printed
 
@@ -183,7 +189,7 @@ def test_key_that_cannot_be_a_header(tmp_path: Path, capsys: pytest.CaptureFixtu
     check, printed = _doctor(_config(tmp_path, key="ключ-value"), server, capsys)
     assert check["state"] == "error"
     assert "-value" not in printed
-    assert server.requests == []
+    assert server.sent == [VERSION_REQUEST]
 
 
 def test_no_key(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -191,7 +197,7 @@ def test_no_key(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     check, _ = _doctor(_config(tmp_path, key=None), server, capsys)
     assert check["state"] == "no_key"
     assert check["hint"]
-    assert server.requests == []
+    assert server.sent == [VERSION_REQUEST]
 
 
 def test_unusable_secrets_file_is_no_key_with_the_reason(
@@ -204,7 +210,7 @@ def test_unusable_secrets_file_is_no_key_with_the_reason(
     assert check["state"] == "no_key"
     assert "config.env" in check["hint"]
     assert KEY not in printed
-    assert server.requests == []
+    assert server.sent == [VERSION_REQUEST]
 
 
 def test_other_modes_are_not_applicable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -257,7 +263,7 @@ def test_profile_never_falls_back_to_the_environment_key(
         _fetch_bridge_records(load_config(config))
     assert str(bridge.value) in check["hint"]
     assert "key-of-default" not in printed
-    assert server.requests == []
+    assert server.sent == [VERSION_REQUEST]
 
 
 # --------------------------------------------------------------------------- opt-in (AC 4)

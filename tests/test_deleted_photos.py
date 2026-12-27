@@ -47,7 +47,7 @@ from tests.test_hidden_photos import (
     _setup,
     _uuid,
 )
-from tests.test_immich_account import KEY, _Server
+from tests.test_immich_account import KEY, VERSION_REQUEST, _Server
 
 LIBRARY = "aaaaaaaa-2222-4222-8222-222222222222"
 OTHER_LIBRARY = "bbbbbbbb-2222-4222-8222-222222222222"
@@ -339,7 +339,7 @@ def test_no_key(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     (tmp_path.resolve() / "config.env").unlink()
     server = _immich(_asset(11))
     assert _doctor(config, server, capsys) == {"state": "no_key", "hint": HINTS["no_key"]}
-    assert server.requests == []
+    assert server.sent == [VERSION_REQUEST]  # from `immich_api`
 
 
 def test_other_modes_are_not_applicable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

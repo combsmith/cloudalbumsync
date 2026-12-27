@@ -28,7 +28,7 @@ from cloudalbumsync.tcc_identity import (
     IdentityCapture,
     InterpreterIdentity,
 )
-from tests.test_immich_account import KEY, USER, _config, _Server
+from tests.test_immich_account import KEY, USER, VERSION_REQUEST, _config, _Server
 
 COUNTS = ("hidden_photos", "exported", "in_timeline", "archived")
 SHAPES = [(3, 1, 9), (4, 0, 1)]  # flat and structured search
@@ -324,7 +324,7 @@ def test_no_key_and_unusable_key_file(tmp_path: Path, capsys: pytest.CaptureFixt
     secrets.unlink()
     missing, _ = _doctor(config, server, capsys)
     assert unusable == missing == {"state": "no_key", "hint": HINTS["no_key"]}
-    assert server.requests == []
+    assert server.sent == [VERSION_REQUEST] * 2  # one per run, from `immich_api`
 
 
 def test_other_modes_are_not_applicable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

@@ -56,6 +56,7 @@ from .immich import (
     iter_external_assets,
     load_immich_canary,
 )
+from .immich_contract import NEWEST_TESTED_VERSION, OLDEST_TESTED_VERSION
 from .ledger import ProvenanceLedger
 from .library_scan import (
     NoMatch,
@@ -78,7 +79,14 @@ from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .photos_jxa import load_mirror_snapshot, load_snapshot_uuids, snapshot_watermark
 from .profiles import RESERVED_PROFILE_NAME, ProfileEntry, check_isolation, list_profiles
-from .remediation import canary_hints, delay_hints, heartbeat_hints, probe_hints, scan_hints
+from .remediation import (
+    canary_hints,
+    delay_hints,
+    heartbeat_hints,
+    probe_hints,
+    scan_hints,
+    version_hints,
+)
 from .remote_probe import Runner
 from .remote_sample import redact_drift
 from .run_gate import ExportHold, load_export_hold
@@ -514,6 +522,7 @@ def run_doctor(
     checks["heartbeat"] = _heartbeat_check(config)
     if probe_immich:
         checks["immich_account"] = _immich_account_check(config, redact=redact)
+        checks["immich_api"] = _immich_api_check(config)
         checks["immich_scan_key"] = _immich_scan_key_check(config)
         checks.update(_exposure_checks(config, library_uuid, redact=redact))
     nas_probe = (
@@ -557,6 +566,11 @@ _ACCOUNT_DENIED_HINT = (
     "so the key can still work; add user.read to see the account."
 )
 _NO_ACCOUNT_HINT = "The answer was not an Immich account; check that immich.url points to Immich."
+_VERSION_DENIED_HINT = (
+    "The version request was refused (HTTP 401 or 403). Immich needs no API key for it, so check "
+    "for a proxy in front of Immich that asks for a login."
+)
+_NO_VERSION_HINT = "The answer was not an Immich version; check that immich.url points to Immich."
 _SEARCH_DENIED_HINT = (
     "The API key lacks the asset.read permission (HTTP 403), which syncing needs too; add it in "
     "Immich."
@@ -603,6 +617,44 @@ def _immich_account_check(config: AppConfig, *, redact: bool) -> dict[str, str]:
         for field, value in (("name", user.name), ("email", user.email)):
             check[field] = terminal_safe_text(value).replace(api_key, "<REDACTED>")
     return check
+
+
+def _immich_api_check(config: AppConfig) -> dict[str, Any]:
+    """Doctor entry that compares the Immich version with the tested range (ADR-0009)."""
+    tested = {
+        "oldest_tested": _dotted(OLDEST_TESTED_VERSION),
+        "newest_tested": _dotted(NEWEST_TESTED_VERSION),
+    }
+    if config.immich.mode != "immich_api":
+        return {**_immich_not_applicable(config), **tested}
+    try:
+        # The route needs no key, so none is looked up or sent.
+        with ImmichClient(
+            config.immich.url, "", timeout_seconds=config.immich.request_timeout_seconds
+        ) as client:
+            version = client.get_server_version()
+    except ImmichApiError as exc:
+        failure = _immich_failure(exc, denied=_VERSION_DENIED_HINT, malformed=_NO_VERSION_HINT)
+        if exc.status_code in (401, 403):  # says nothing about the API key
+            failure = {"state": "error", "hint": _VERSION_DENIED_HINT}
+        return {**failure, **tested}
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return {"state": "error", "hint": _UNSENDABLE_HINT, **tested}
+    state = _version_state(version)
+    check: dict[str, Any] = {"state": state, "server_version": _dotted(version), **tested}
+    _add_hints(check, version_hints(state))
+    return check
+
+
+def _version_state(version: tuple[int, ...]) -> Literal["ok", "newer", "older"]:
+    """Compare major and minor only: a newer patch release counts as tested."""
+    if version[:2] > NEWEST_TESTED_VERSION[:2]:
+        return "newer"
+    return "older" if version[:2] < OLDEST_TESTED_VERSION[:2] else "ok"
+
+
+def _dotted(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
 
 
 def _immich_failure(exc: ImmichApiError, *, denied: str, malformed: str) -> dict[str, str]:
