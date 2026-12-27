@@ -618,7 +618,31 @@ Exposed read-only tools: `cas_health_status`, `cas_doctor_report`, `cas_spool_su
 - Secrets, local spool directories, and state databases stay on your machine and are excluded by `.gitignore`.
 - `cas doctor --redact` scrubs API keys, emails, IP addresses, usernames, and UUIDs before sharing logs.
 - Heartbeats to a monitoring service are off by default. If you turn them on, they send only fixed status codes, times and the version; see [What is sent](#what-is-sent) and [Heartbeat Monitoring](#heartbeat-monitoring).
+- The names of people in your photos are written to the NAS by default; see [Person names](#person-names).
 - Report vulnerabilities via the org-wide [Security Policy](https://github.com/combsmith/.github/blob/main/SECURITY.md).
+
+### Person names
+
+If you named people in Photos, their names are stored in three places:
+
+- **Sidecars:** each `.xmp` file on the NAS holds the names of the people in the photo and the position of their faces. Immich and other photo software can read them.
+- **The `export.db` copy on the NAS:** the database backup in `.cas-dr/<library id>/` under `nas.remote_path`.
+- **Local files:** `export.db` in `state_dir`, and the sidecars in the spool until they are transferred.
+
+To write new sidecars without person names and face regions, set this in `config.yaml`:
+
+```yaml
+spool:
+  xmp_person_names: false
+```
+
+Title, description, keywords, dates, rating and location are still written. The setting needs `osxphotos` 0.74.2 or later; with an older version, `cas sync` and `cas export` stop before exporting and `cas doctor` shows an error. With `spool.sidecar_xmp: false`, no sidecar is written at all.
+
+What the setting does not do:
+
+- The `export.db` copy on the NAS and the local `export.db` still hold the names for now.
+- Sidecars that are already on the NAS and people that are already in Immich stay as they are.
+- Names that you use in keywords, titles, captions or album names are still sent.
 
 ## Commercial Support
 

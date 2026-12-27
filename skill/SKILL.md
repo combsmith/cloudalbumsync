@@ -8,7 +8,7 @@ description: Guide a macOS user through configuring, verifying, and scheduling C
 Walk the user through each gate in order without asking them to paste API keys or private passwords into chat. The user runs `cas setup` in their own terminal and types the API key there.
 
 1. **Install prerequisites:**
-   - `pipx install osxphotos` (minimum `0.68.0`)
+   - `pipx install osxphotos` (minimum `0.68.0`, or `0.74.2` with `spool.xmp_person_names: false`)
    - `pip install "cloudalbumsync[mcp]"`
 2. **Prepare the NAS, Immich and macOS permissions:**
    - Set up SSH key login to the NAS (`BatchMode=yes`; `StrictHostKeyChecking=yes` is mandatory). `cas setup` shows the fingerprint of an unknown host key and adds it to `~/.ssh/known_hosts` only after the user types `yes`.

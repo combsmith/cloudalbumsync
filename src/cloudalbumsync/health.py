@@ -392,7 +392,9 @@ def run_doctor(
     checks: dict[str, Any] = {}
     save_problem = ""
     try:
-        checks["osxphotos_version"] = check_osxphotos_cli()
+        checks["osxphotos_version"] = check_osxphotos_cli(
+            xmp_person_names=config.spool.xmp_person_names
+        )
     except CanaryFailedError as exc:
         checks["osxphotos_version"] = f"ERROR: {exc}"
     library_uuid: str | None = None

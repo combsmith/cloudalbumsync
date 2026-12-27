@@ -31,6 +31,9 @@ _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 # Tables checked for damage in a WAL copy; `photos_contract` lists all that a sync needs.
 REQUIRED_PHOTOS_TABLES = frozenset({"ZASSET", "ZADDITIONALASSETATTRIBUTES", "Z_METADATA"})
 MIN_OSXPHOTOS_VERSION = (0, 68, 0)
+# First version whose `--touch-file` records `--sidecar-template` files in `export.db`. Without
+# that row, a sidecar is never pruned from the spool.
+MIN_OSXPHOTOS_VERSION_NO_PERSON_NAMES = (0, 74, 2)
 _VERSION_RE = re.compile(r"\b(\d{1,6})\.(\d{1,6})\.(\d{1,6})\b")
 
 
@@ -332,8 +335,27 @@ def check_photos_automation_tcc() -> None:
         raise CanaryFailedError(f"Photos Automation probe failed: {err}")
 
 
-def check_osxphotos_cli() -> str:
-    """Verify the external `osxphotos` binary exists and meets the minimum supported version."""
+def _require_osxphotos_version(
+    version: tuple[int, ...], output: str, *, xmp_person_names: bool
+) -> None:
+    minimum = MIN_OSXPHOTOS_VERSION if xmp_person_names else MIN_OSXPHOTOS_VERSION_NO_PERSON_NAMES
+    if version >= minimum:
+        return
+    min_str = ".".join(str(x) for x in minimum)
+    message = f"osxphotos {output} is older than required minimum {min_str}"
+    if not xmp_person_names:
+        message += (
+            " for `spool.xmp_person_names: false`. Upgrade osxphotos, or set it to true to write "
+            "person names again"
+        )
+    raise CanaryFailedError(message)
+
+
+def check_osxphotos_cli(*, xmp_person_names: bool = True) -> str:
+    """Verify the external `osxphotos` binary exists and meets the minimum supported version.
+
+    The minimum is higher when `spool.xmp_person_names` is off.
+    """
     try:
         binary = resolve_trusted_binary("osxphotos")
     except UnsafePathError as exc:
@@ -357,7 +379,5 @@ def check_osxphotos_cli() -> str:
     if proc.returncode != 0 or match is None:
         raise CanaryFailedError(f"Could not determine osxphotos version from output: {output!r}")
     version = tuple(int(part) for part in match.groups())
-    if version < MIN_OSXPHOTOS_VERSION:
-        min_str = ".".join(str(x) for x in MIN_OSXPHOTOS_VERSION)
-        raise CanaryFailedError(f"osxphotos {output} is older than required minimum {min_str}")
+    _require_osxphotos_version(version, output, xmp_person_names=xmp_person_names)
     return output
