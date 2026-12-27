@@ -579,3 +579,61 @@ def test_failed_photos_write_is_not_acknowledged(tmp_path: Path) -> None:
     with pytest.raises(MetadataBridgeError):
         _bridge(cfg, nas, apply={"side_effect": MetadataBridgeError("JXA failed")})
     assert nas.pushed == {}
+
+
+def test_valid_empty_snapshot_is_pushed_with_zero_count(tmp_path: Path) -> None:
+    cfg = _config(tmp_path)
+    (cfg.state_dir / "photos_snapshot.json").write_text("{}", encoding="utf-8")
+    (cfg.state_dir / "photos_snapshot.sha256").write_text("d-empty\n", encoding="utf-8")
+    nas = FakeNas()
+    assert _push(cfg, nas) == ()
+    assert nas.pushed[SNAPSHOT] == ""
+    meta = json.loads(nas.pushed[META])
+    assert (meta["snapshot_sha256"], meta["photo_count"]) == ("d-empty", 0)
+
+
+def test_oversized_staged_queue_line_falls_back_via_streaming(tmp_path: Path) -> None:
+    from cloudalbumsync._safe_io import DEFAULT_MAX_LINE_BYTES, PinnedDir
+
+    cfg = _config(tmp_path)
+    _write_local_queue(cfg)
+    huge = '{"uuid":"' + ("x" * (DEFAULT_MAX_LINE_BYTES + 16)) + '"}\n'
+    with patch.object(PinnedDir, "read_text", side_effect=AssertionError("must stream")):
+        records, warnings = fetch_jsonl_queue_records(cfg, dry_run=False, runner=FakeNas(huge))
+    assert records == [LOCAL_ROW]
+    assert len(warnings) == 1
+
+
+def test_dry_run_rejects_oversized_remote_queue(tmp_path: Path) -> None:
+    from cloudalbumsync.queue_sync import MAX_REMOTE_QUEUE_BYTES
+
+    cfg = _config(tmp_path)
+    _write_local_queue(cfg)
+    huge = "x" * (MAX_REMOTE_QUEUE_BYTES + 1)
+    records, warnings = fetch_jsonl_queue_records(cfg, dry_run=True, runner=FakeNas(huge))
+    assert records == [LOCAL_ROW]
+    assert len(warnings) == 1
+
+
+def test_profile_isolation_checks_remote_sync_dir(tmp_path: Path) -> None:
+    from cloudalbumsync.profiles import _find_conflicts
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    a = _config(tmp_path / "a", remote=REMOTE)
+    b = replace(
+        _config(tmp_path / "b", remote=REMOTE),
+        profile="other",
+        nas=replace(a.nas, remote_path="/volume1/other-photos"),
+        immich=replace(
+            a.immich, queue_path=tmp_path / "b" / "queue" / "other.jsonl", remote_sync_dir=REMOTE
+        ),
+    )
+    conflicts = _find_conflicts(a, b)
+    assert [(c.setting, c.other_setting) for c in conflicts] == [
+        ("immich.remote_sync_dir", "immich.remote_sync_dir")
+    ]
+    c_cfg = replace(b, immich=replace(b.immich, remote_sync_dir="/volume1/photos/sub"))
+    assert [(c.setting, c.other_setting) for c in _find_conflicts(a, c_cfg)] == [
+        ("nas.remote_path", "immich.remote_sync_dir")
+    ]

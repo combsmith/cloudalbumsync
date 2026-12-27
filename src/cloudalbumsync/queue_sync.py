@@ -31,10 +31,11 @@ from .exceptions import MetadataBridgeError, UnsafePathError
 from .immich import read_jsonl_queue
 from .ledger import APPLIED_STATE_FILE, ProvenanceLedger
 from .models import AppConfig, LedgerEntry
-from .photos_jxa import SNAPSHOT_SHA_FILE, load_saved_snapshot, snapshot_watermark
+from .photos_jxa import SNAPSHOT_SHA_FILE, _load_snapshot_file, snapshot_watermark
 from .transfer import build_rsync_cmd, build_ssh_cmd
 
 COMPANION_SYNC_FILE = "companion_sync.json"
+MAX_REMOTE_QUEUE_BYTES = 64 * 1024 * 1024
 
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -94,7 +95,10 @@ def _run(config: AppConfig, cmd: list[str], runner: Runner) -> str:
 
 def _read_remote_queue(config: AppConfig, queue_path: Path, runner: Runner) -> list[dict[str, Any]]:
     cmd = build_ssh_cmd(config, ["cat", _remote_file(config, queue_path.name)])
-    return list(bounded_iter_jsonl(io.StringIO(_run(config, cmd, runner)), source="remote queue"))
+    text = _run(config, cmd, runner)
+    if len(text.encode("utf-8")) > MAX_REMOTE_QUEUE_BYTES:
+        raise MetadataBridgeError(f"remote queue exceeds {MAX_REMOTE_QUEUE_BYTES} bytes")
+    return list(bounded_iter_jsonl(io.StringIO(text), source="remote queue"))
 
 
 def _pull_remote_queue(config: AppConfig, queue_path: Path, runner: Runner) -> list[dict[str, Any]]:
@@ -112,9 +116,14 @@ def _pull_remote_queue(config: AppConfig, queue_path: Path, runner: Runner) -> l
                     pull=True,
                 )
                 _run(config, cmd, runner)
-                text = staged.read_text(queue_path.name)
-            records = list(bounded_iter_jsonl(io.StringIO(text), source="remote queue"))
-            parent.write_atomic(queue_path.name, text, mode=0o600)
+                with staged.open_text(queue_path.name) as stream:
+                    records = list(bounded_iter_jsonl(stream, source="remote queue"))
+                with staged.open_text(queue_path.name) as stream:
+                    parent.write_atomic(
+                        queue_path.name,
+                        lambda out: shutil.copyfileobj(stream, out),
+                        mode=0o600,
+                    )
         finally:
             shutil.rmtree(queue_path.parent / staging, ignore_errors=True)
     return records
@@ -208,10 +217,11 @@ def _push_changed_snapshot(config: AppConfig, runner: Runner) -> None:
         record = {"destination": _destination(config), "snapshot_sha256": digest}
         if _read_sync_record(state) == record:
             return
-        snapshot = load_saved_snapshot(config.state_dir)
-        if not snapshot:
-            # Never replace the copy on the NAS with an empty one because of a damaged file.
-            raise MetadataBridgeError("the saved Photos snapshot is empty or damaged")
+        try:
+            snapshot = _load_snapshot_file(config.state_dir)
+        except (OSError, ValueError, TypeError, AttributeError, UnsafePathError) as exc:
+            # Never replace the copy on the NAS because of a missing or damaged file.
+            raise MetadataBridgeError("the saved Photos snapshot is empty or damaged") from exc
         rows = (
             {
                 "uuid": item.uuid,
