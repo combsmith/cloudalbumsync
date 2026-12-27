@@ -77,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New `spool.xmp_person_names` setting (default `true`). With `false`, new `.xmp` sidecars contain no person names and no face regions; everything else in them and their file names stay the same. It needs osxphotos 0.74.2 or later: with an older version, `cas sync` and `cas export` stop before exporting and `cas doctor` shows an error. The README explains where person names are stored and what the setting does not change (#194).
 - The Photos snapshot and `cas-manifest.json` now record the names of the people in each photo, without unnamed people. The manifest has format version 2; version 1 is still read, and the first transfer after the upgrade replaces it on the NAS and keeps every entry. With `spool.xmp_person_names: false` the manifest holds no names, and names already in it are removed at the next transfer. Older releases leave a version 2 manifest alone and ask to update (#196).
 - `cas` now records in `sync_state.db` when each new photo reached the NAS and, in `immich_api` mode, when a bridge run first saw it in Immich. Records are deleted 30 days after the photo was sent. Photos sent before the upgrade have none, and nothing shows the times yet (#178).
+- Added the draft [ADR-0008](docs/adr/0008-hidden-photos-policy.md), which compares three ways to handle photos from the Apple Photos Hidden album (`include`, `exclude`, `separate_folder`) and proposes defaults. Nothing changes in the export yet (#186).
 
 ### Changed
 
