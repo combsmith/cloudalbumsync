@@ -15,7 +15,6 @@ import os
 import posixpath
 import shutil
 import sqlite3
-import sys
 import tempfile
 import time
 from collections.abc import Iterator, Sequence
@@ -121,6 +120,7 @@ class _Write:
     albums: dict[str, str] = field(default_factory=dict)  # name -> Photos album id or ""
     keywords: dict[str, None] = field(default_factory=dict)
     favorite: bool | None = None
+    removed_at: float = 0.0  # time of the latest later row that removed albums again
 
 
 _WriteKey = tuple[str, str]  # UUID and op_hash
@@ -172,7 +172,9 @@ def _import(config: AppConfig, inputs: MigrateInputs, state: Path) -> _MigrateCo
             spool_manifest=spool_manifest,
             sidecar_xmp=config.spool.sidecar_xmp,
         )
-        bindable = _bindable_records(store, export, spool_manifest, sidecar_xmp=config.spool.sidecar_xmp)
+        bindable = _bindable_records(
+            store, export, spool_manifest, sidecar_xmp=config.spool.sidecar_xmp
+        )
         _seed_export_signatures(
             state,
             spool_manifest,
@@ -334,7 +336,9 @@ def _read_bridge_writes(path: Path | None) -> dict[_WriteKey, _Write]:
         raw_favorite, raw_ids = row.get("favorite"), row.get("album_ids")
         favorite = raw_favorite if isinstance(raw_favorite, bool) else None
         album_ids = raw_ids if isinstance(raw_ids, dict) else {}
-        _remove_albums(by_uuid.get(uid, []), removed)
+        applied = _epoch(row.get("applied_at"))
+        applied = _epoch(row.get("timestamp")) if applied is None else applied
+        _remove_albums(by_uuid.get(uid, []), removed, applied or 0.0)
         op_hash = str(row.get("op_hash") or "") or compute_op_hash(
             albums_to_add=added,
             albums_to_remove=removed,
@@ -348,16 +352,15 @@ def _read_bridge_writes(path: Path | None) -> dict[_WriteKey, _Write]:
         write.albums.update({album: str(album_ids.get(album) or "") for album in added})
         write.keywords.update(dict.fromkeys(keywords))
         write.favorite = write.favorite if favorite is None else favorite
-        applied = _epoch(row.get("applied_at"))
-        applied = _epoch(row.get("timestamp")) if applied is None else applied
         write.timestamp = max(write.timestamp, applied or 0.0)
     _warn_ignored("--bridge-writes-jsonl", failed, "with the status of a failed write")
     return writes
 
 
-def _remove_albums(earlier: list[_Write], removed: tuple[str, ...]) -> None:
+def _remove_albums(earlier: list[_Write], removed: tuple[str, ...], when: float) -> None:
     gone = {normalize_album_name(album) for album in removed}
     for write in earlier if gone else ():
+        write.removed_at = max(write.removed_at, when)
         write.albums = {
             album: album_id
             for album, album_id in write.albums.items()
@@ -508,9 +511,7 @@ def _canonical_rows(rows: set[tuple[Any, Any]], spool_dir: Path) -> set[tuple[An
     return canonical
 
 
-def _needs_install(
-    rows: set[tuple[Any, Any]], state: Path, work: Path, spool_dir: Path
-) -> bool:
+def _needs_install(rows: set[tuple[Any, Any]], state: Path, work: Path, spool_dir: Path) -> bool:
     """Whether the legacy database replaces the one in `state`; never drops a recorded file."""
     try:
         staged = _stage_db(state, EXPORT_DB_FILE, work)
@@ -741,13 +742,17 @@ def _bindable_records(
     *,
     sidecar_xmp: bool,
 ) -> list[SyncedAssetRecord]:
-    """Usable records of the exported photos, so a retry repairs bindings an earlier run missed."""
+    """Usable records that match the legacy export, so a retry repairs bindings it missed.
+
+    A record of another version, such as a newer one `cas` sent, never labels the legacy files.
+    """
     return [
         record
         for uid, record in store.list_synced().items()
         if uid in export.relpaths
         and record.metadata_sig
         and record.apple_mod_ts >= 0.0
+        and export.photoinfo.get(uid) == (record.apple_mod_ts, record.metadata_sig)
         and _is_staged_export_complete(
             set(record.exported_relpaths), manifest, export.sizes, sidecar_xmp=sidecar_xmp
         )
@@ -790,18 +795,32 @@ def _seed_export_signatures(
 def _revoked_entries(
     writes: dict[_WriteKey, _Write], recorded: dict[_WriteKey, LedgerEntry]
 ) -> list[LedgerEntry]:
-    """Corrections for imported operations whose albums a later legacy row removed again."""
+    """Corrections for imported operations whose albums a later legacy row removed or re-added."""
     corrections = []
     for key, write in writes.items():
         entry = recorded.get(key)
         # A newer entry was written by `cas` itself, and it wins over the legacy log.
-        if entry is None or entry.status != "confirmed_in_sqlite" or entry.timestamp > write.timestamp:
+        latest = max(write.timestamp, write.removed_at)
+        if entry is None or entry.status != "confirmed_in_sqlite" or entry.timestamp > latest:
             continue
-        still_owned = {normalize_album_name(album) for album in write.albums}
-        kept = tuple(a for a in entry.albums_added if normalize_album_name(a) in still_owned)
-        if len(kept) < len(entry.albums_added):
-            ids = {album: album_id for album, album_id in entry.album_ids.items() if album in kept}
-            corrections.append(replace(entry, albums_added=kept, album_ids=ids))
+        owned = {normalize_album_name(album) for album in write.albums}
+        kept = [a for a in entry.albums_added if normalize_album_name(a) in owned]
+        have = {normalize_album_name(a) for a in kept}
+        # Only an album that the log removed and added again is restored; an entry that `cas`
+        # recorded without it keeps its own albums.
+        restored = (
+            [a for a in write.albums if normalize_album_name(a) not in have]
+            if write.removed_at
+            else []
+        )
+        albums = (*kept, *restored)
+        if albums != entry.albums_added:
+            ids = {
+                album: album_id
+                for album, album_id in {**entry.album_ids, **write.albums}.items()
+                if album in albums and album_id
+            }
+            corrections.append(replace(entry, albums_added=albums, album_ids=ids))
     return corrections
 
 

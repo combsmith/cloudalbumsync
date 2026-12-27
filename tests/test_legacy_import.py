@@ -323,7 +323,7 @@ def test_albums_removed_cancels_only_earlier_additions(cfg: AppConfig, tmp_path:
 
 
 def test_rows_of_one_operation_are_merged_and_failed_rows_ignored(
-    cfg: AppConfig, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    cfg: AppConfig, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The ledger keeps only the latest row per operation, so two rows would lose an album."""
     base = {"uuid": _uuid(1), "op_hash": "a"}
@@ -343,9 +343,9 @@ def test_rows_of_one_operation_are_merged_and_failed_rows_ignored(
     assert ledger.bridge_written_albums()[_uuid(1)] == {"Immich/A": "id-a", "Immich/B": ""}
     assert merged.timestamp == 12.5
     assert (favorite.favorite, favorite.timestamp) == (True, 0.0)
-    err = capsys.readouterr().err
-    assert "--bridge-writes-jsonl: ignored 1 row(s) without a valid UUID" in err
-    assert "--bridge-writes-jsonl: ignored 1 row(s) with the status of a failed write" in err
+    err = caplog.text
+    assert "Ignored 1 rows of --bridge-writes-jsonl: without a valid UUID" in err
+    assert "Ignored 1 rows of --bridge-writes-jsonl: with the status of a failed write" in err
     assert "not-a-uuid" not in err
 
 
@@ -401,7 +401,7 @@ def test_existing_photos_snapshot_supplies_signatures_and_is_kept(
 
 
 def test_export_paths_are_made_relative_to_the_spool(
-    cfg: AppConfig, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    cfg: AppConfig, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     spool = cfg.spool.dir
     export = _export_db(
@@ -420,7 +420,7 @@ def test_export_paths_are_made_relative_to_the_spool(
         _uuid(1): (_rel(1),),
         _uuid(2): (f"2024/{_rel(2)}",),
     }
-    assert "--export-db: ignored 2 " in capsys.readouterr().err
+    assert "Ignored 2 rows of --export-db" in caplog.text
 
 
 def test_export_db_copy_includes_the_wal(cfg: AppConfig, tmp_path: Path) -> None:
@@ -531,12 +531,12 @@ def test_damaged_input_changes_nothing(
 
 
 def test_invalid_uuid_lines_are_counted_not_shown(
-    cfg: AppConfig, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    cfg: AppConfig, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     path = _lines(tmp_path / "dedup.txt", _uuid(1), _uuid(1).lower(), "private name")
     assert run_migrate(cfg, MigrateInputs(dedup_uuids=path))["dedup_uuids"] == 1
-    err = capsys.readouterr().err
-    assert "--dedup-uuids: ignored 1 " in err
+    err = caplog.text
+    assert "Ignored 1 rows of --dedup-uuids" in err
     assert "private" not in err
 
 
@@ -818,11 +818,7 @@ def test_legacy_removal_keeps_newer_cas_ownership(cfg: AppConfig, tmp_path: Path
     run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
     ledger = ProvenanceLedger(cfg.state_dir)
     ledger.append_entries(
-        [
-            replace(entry, timestamp=500.0)
-            for entry in ledger.read_entries()
-            if entry.op_hash == "a"
-        ]
+        [replace(entry, timestamp=500.0) for entry in ledger.read_entries() if entry.op_hash == "a"]
     )
     _jsonl(path, [add, remove])
     run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
@@ -849,3 +845,64 @@ def test_retry_binds_records_committed_by_an_earlier_attempt(
     (cfg.state_dir / EXPORT_SIGNATURES_FILE).unlink()  # the earlier attempt stopped before this
     run_migrate(cfg, inputs)
     assert load_export_signatures(cfg.state_dir) == before
+
+
+def test_removal_after_a_newer_cas_entry_still_revokes(cfg: AppConfig, tmp_path: Path) -> None:
+    path = tmp_path / "w.jsonl"
+    add = {"uuid": _uuid(1), "op_hash": "a", "albums_added": ["Immich/Trip"], "applied_at": 100}
+    remove = {
+        "uuid": _uuid(1),
+        "op_hash": "b",
+        "albums_removed": ["Immich/Trip"],
+        "applied_at": 600,
+    }
+    _jsonl(path, [add])
+    run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
+    ledger = ProvenanceLedger(cfg.state_dir)
+    ledger.append_entries(
+        [replace(e, timestamp=500.0) for e in ledger.read_entries() if e.op_hash == "a"]
+    )
+    _jsonl(path, [add, remove])
+    run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
+    assert ledger.bridge_written_albums().get(_uuid(1), {}) == {}
+
+
+def test_album_added_again_after_removal_is_owned_again(cfg: AppConfig, tmp_path: Path) -> None:
+    path = tmp_path / "w.jsonl"
+    add = {"uuid": _uuid(1), "op_hash": "a", "albums_added": ["Immich/Trip"], "applied_at": 100}
+    remove = {
+        "uuid": _uuid(1),
+        "op_hash": "b",
+        "albums_removed": ["Immich/Trip"],
+        "applied_at": 200,
+    }
+    again = {**add, "applied_at": 300}
+    ledger = ProvenanceLedger(cfg.state_dir)
+    for rows in ([add], [add, remove], [add, remove, again]):
+        _jsonl(path, rows)
+        run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))
+    assert ledger.bridge_written_albums() == {_uuid(1): {"Immich/Trip": ""}}
+    text = (cfg.state_dir / LEDGER_FILE).read_text(encoding="utf-8")
+    assert run_migrate(cfg, MigrateInputs(bridge_writes_jsonl=path))["ledger_entries_imported"] == 0
+    assert (cfg.state_dir / LEDGER_FILE).read_text(encoding="utf-8") == text
+
+
+def test_retry_does_not_bind_files_to_a_newer_cas_record(cfg: AppConfig, tmp_path: Path) -> None:
+    photo, xmp = "2024/05/IMG_1.HEIC", "2024/05/IMG_1.HEIC.xmp"
+    (cfg.spool.dir / photo).parent.mkdir(parents=True, exist_ok=True)
+    (cfg.spool.dir / photo).write_bytes(b"photo-bytes")
+    (cfg.spool.dir / xmp).write_bytes(b"<xmp/>")
+    export_db = _export_db(
+        tmp_path / "legacy.db",
+        {photo: 1, xmp: 1},
+        info={1: _photoinfo(1)},
+        sizes={photo: len(b"photo-bytes"), xmp: len(b"<xmp/>")},
+    )
+    inputs = MigrateInputs(export_db=export_db)
+    run_migrate(cfg, inputs)
+    store = SyncStateStore(cfg.state_dir)
+    old = store.list_synced()[_uuid(1)]
+    store.upsert_synced_assets([replace(old, apple_mod_ts=old.apple_mod_ts + 1000.0)])
+    (cfg.state_dir / EXPORT_SIGNATURES_FILE).unlink()
+    run_migrate(cfg, inputs)
+    assert load_export_signatures(cfg.state_dir) == {}

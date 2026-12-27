@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1400,7 +1400,7 @@ def _shared_turn(
         slot.release()
 
 
-def _print_phase(name: str, result: dict[str, Any]) -> None:
+def _print_phase(name: str, result: Mapping[str, object]) -> None:
     print(json.dumps({name: result}, indent=2, sort_keys=True))
 
 
