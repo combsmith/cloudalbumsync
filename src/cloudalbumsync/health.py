@@ -7,6 +7,7 @@ import html
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -55,6 +56,7 @@ from .models import (
     AppConfig,
     HealthLayerStatus,
     HealthReport,
+    PhotoVisibility,
     RemoteProbeResult,
     SidecarCheckResult,
 )
@@ -62,7 +64,7 @@ from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
 from .photos_jxa import load_mirror_snapshot, snapshot_watermark
 from .profiles import RESERVED_PROFILE_NAME, ProfileEntry, check_isolation, list_profiles
-from .remediation import canary_hints, heartbeat_hints, probe_hints
+from .remediation import canary_hints, delay_hints, heartbeat_hints, probe_hints
 from .remote_probe import Runner
 from .remote_sample import redact_drift
 from .run_gate import ExportHold, load_export_hold
@@ -74,7 +76,7 @@ from .sanitizers import (
     terminal_safe_text,
 )
 from .spool import dir_size_bytes
-from .sync_db import SyncStateStore
+from .sync_db import SyncStateStore, measure_visibility
 from .tcc_identity import (
     STATUS_TIMEOUT_SECONDS,
     IdentityComparison,
@@ -84,6 +86,7 @@ from .tcc_identity import (
 from .transfer import LAST_BACKUP_STAMP
 
 LAST_PROBE_CHECK = "last_nas_probe"
+NEW_PHOTO_DELAY = "new_photo_delay"
 DASHBOARD_FILE = "dashboard.html"
 # SwiftBar passes the program path to a login shell and quotes it only when it has a space.
 _SHELL_SAFE_PATH_RE = re.compile(r"[A-Za-z0-9._/+@-]+")
@@ -197,10 +200,14 @@ def evaluate_health(
     canary = _load_canary(config)
     canary_details = _canary_details(canary, now)
     checks["immich_canary"] = canary_details
+    delay = _load_delay(config, store, now)
+    # Informational only: the delay never changes a status.
+    delay_details = {} if delay is None else {NEW_PHOTO_DELAY: asdict(delay)}
+    checks |= delay_details
     bridge_status = "warn" if quarantined_ops > 0 or (canary and canary.warnings) else "ok"
     bridge_summary = (
         f"mode={config.immich.mode}; {len(entries)} ledger rows; "
-        f"{quarantined_ops} quarantined ops; {_fmt_canary(canary, now)}"
+        f"{quarantined_ops} quarantined ops; {_fmt_immich(canary, delay, now)}"
     )
     if config.photos.writeback_disabled_reason:
         bridge_summary += f"; write-back off: {config.photos.writeback_disabled_reason}"
@@ -253,6 +260,7 @@ def evaluate_health(
                 "ledger_entries": len(entries),
                 "quarantined_ops": quarantined_ops,
                 "immich_canary": canary_details,
+                **delay_details,
                 "writeback_enabled": config.photos.writeback_enabled,
                 "writeback_disabled_reason": config.photos.writeback_disabled_reason,
             },
@@ -325,11 +333,51 @@ def _fmt_sidecars(sidecars: SidecarCheckResult) -> str:
     return text
 
 
+def _api_bridge_runs(config: AppConfig) -> bool:
+    """True when bridge ticks read assets from Immich and so refresh what they record."""
+    return config.immich.mode == "immich_api" and config.photos.writeback_enabled
+
+
 def _load_canary(config: AppConfig) -> ImmichCanary | None:
     """Recorded Immich mount canary, or None when no API bridge tick can refresh it."""
-    if config.immich.mode != "immich_api" or not config.photos.writeback_enabled:
+    return load_immich_canary(config.state_dir) if _api_bridge_runs(config) else None
+
+
+def _load_delay(config: AppConfig, store: SyncStateStore, now: float) -> PhotoVisibility | None:
+    """Delay of new photos, or None without readable records or a bridge that adds to them."""
+    if not _api_bridge_runs(config):
         return None
-    return load_immich_canary(config.state_dir)
+    try:
+        records = store.list_sent_photos()
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return None
+    return measure_visibility(records.values(), now_ts=now) if records else None
+
+
+def _fmt_duration(seconds: float) -> str:
+    return f"{seconds / 3600:.1f} h" if seconds >= 3600 else f"{max(1, int(seconds // 60))} min"
+
+
+def _fmt_delay(delay: PhotoVisibility | None) -> str:
+    """Summary text of the delay; empty when there is nothing to show."""
+    parts = []
+    if delay is not None and delay.median_delay_seconds is not None:
+        after = _fmt_duration(delay.median_delay_seconds)
+        parts.append(f"new photos visible in Immich after {after}")
+    if delay is not None and delay.oldest_not_seen_seconds is not None:
+        parts.append(
+            f"new photos not seen in Immich yet: {delay.not_seen_photos} "
+            f"(oldest sent {_fmt_duration(delay.oldest_not_seen_seconds)} ago)"
+        )
+    return "; ".join(parts)
+
+
+def _fmt_immich(canary: ImmichCanary | None, delay: PhotoVisibility | None, now: float) -> str:
+    """Canary and delay text. SwiftBar and MCP cut long summaries, so a warning comes first."""
+    parts = [_fmt_delay(delay), _fmt_canary(canary, now)]
+    if canary is not None and canary.warnings:
+        parts.reverse()
+    return "; ".join(part for part in parts if part)
 
 
 def _canary_details(canary: ImmichCanary | None, now: float) -> dict[str, Any]:
@@ -429,6 +477,8 @@ def run_doctor(
             checks["nas_probe"]["save_problem"] = save_problem
     canary = checks.get("immich_canary", {})
     _add_hints(canary, canary_hints(canary.get("warnings", ())))
+    delay = checks.get(NEW_PHOTO_DELAY, {})
+    _add_hints(delay, delay_hints(delay.get("median_delay_seconds")))
     report["checks"] = checks
     if redact:
         return dict(_redact_obj(report, _configured_literals(config)))
