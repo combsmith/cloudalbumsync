@@ -11,9 +11,10 @@ import sys
 import time
 import unicodedata
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Literal, get_args
 
 import httpx
 
@@ -22,14 +23,25 @@ from .credentials import resolve_scan_api_key
 from .exceptions import CloudAlbumSyncError, ImmichApiError, UnsafePathError
 from .immich import ImmichClient, ImmichLibrary, strip_external_root
 from .models import AppConfig, TransferRunResult
-from .pause import _format_utc
+from .pause import _format_utc, _parse_utc
 
 SCAN_FILE = "immich_scan.json"
+MAX_SCAN_BYTES = 64 * 1024
 
 NoMatch = Literal["no_library", "several_libraries"]
-ScanOutcome = (
-    Literal["queued", "no_key", "rejected", "not_permitted", "unreachable", "failed"] | NoMatch
+ScanOutcome = Literal[
+    "queued", "no_key", "rejected", "not_permitted", "unreachable", "failed", NoMatch
+]
+# Problems that stay until the user changes something. Tuples, not sets: membership tests must
+# not raise on unhashable values in a corrupt record.
+_LASTING_PROBLEMS: tuple[ScanOutcome, ...] = (
+    "no_key",
+    "rejected",
+    "not_permitted",
+    "no_library",
+    "several_libraries",
 )
+_OUTCOMES: tuple[ScanOutcome, ...] = get_args(ScanOutcome)
 
 _WARNINGS: dict[ScanOutcome, str] = {
     "no_key": "no usable scan key is stored",
@@ -43,6 +55,19 @@ _WARNINGS: dict[ScanOutcome, str] = {
     "unreachable": "Immich did not answer",
     "failed": "the request failed",
 }
+
+
+@dataclass(frozen=True)
+class ScanRequest:
+    """The last scan request, as saved in `immich_scan.json`."""
+
+    outcome: ScanOutcome
+    requested_at: float
+
+    @property
+    def needs_attention(self) -> bool:
+        """True when the next request will fail too unless the user changes something."""
+        return self.outcome in _LASTING_PROBLEMS
 
 
 def request_scan_after_transfer(config: AppConfig, transfer: TransferRunResult) -> None:
@@ -88,12 +113,17 @@ def _match_depth(import_path: str, external_root: str) -> int:
     return len(PurePosixPath(unicodedata.normalize("NFC", import_path)).parts)
 
 
-def _request_scan(config: AppConfig) -> ScanOutcome:
+def usable_scan_key(config: AppConfig) -> str | None:
+    """Return the scan key, or None if none is stored or it cannot be read."""
     try:
-        api_key = resolve_scan_api_key(config)
+        return resolve_scan_api_key(config) or None
     except (CloudAlbumSyncError, OSError, ValueError):  # for example a locked Keychain
-        return "no_key"
-    if not api_key:
+        return None
+
+
+def _request_scan(config: AppConfig) -> ScanOutcome:
+    api_key = usable_scan_key(config)
+    if api_key is None:
         return "no_key"
     immich = config.immich
     try:
@@ -105,11 +135,14 @@ def _request_scan(config: AppConfig) -> ScanOutcome:
                 return library
             client.request_library_scan(library.id)
     except ImmichApiError as exc:
-        return _failure_outcome(exc)
+        return failure_outcome(exc)
     return "queued"
 
 
-def _failure_outcome(exc: ImmichApiError) -> ScanOutcome:
+def failure_outcome(
+    exc: ImmichApiError,
+) -> Literal["rejected", "not_permitted", "unreachable", "failed"]:
+    """Classify a failed request without its text, which could quote the key or the address."""
     if exc.status_code == 401:
         return "rejected"
     if exc.status_code == 403:
@@ -126,3 +159,15 @@ def _save_outcome(state_dir: Path, outcome: ScanOutcome) -> None:
     content = json.dumps({"time": _format_utc(now), "outcome": outcome}, indent=2, sort_keys=True)
     with PinnedDir(state_dir, create=True) as pinned:
         pinned.write_atomic(SCAN_FILE, content, mode=0o600)
+
+
+def load_scan_request(state_dir: Path) -> ScanRequest | None:
+    """Read the last scan request, or None when it is missing, unreadable or malformed."""
+    try:
+        with PinnedDir(state_dir) as pinned:
+            raw = json.loads(pinned.read_text(SCAN_FILE, max_bytes=MAX_SCAN_BYTES))
+        if not isinstance(raw, dict) or raw.get("outcome") not in _OUTCOMES:
+            return None
+        return ScanRequest(raw["outcome"], _parse_utc(raw.get("time"), "time").timestamp())
+    except (OSError, ValueError, OverflowError, RecursionError, UnsafePathError):
+        return None

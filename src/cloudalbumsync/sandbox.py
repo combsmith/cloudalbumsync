@@ -250,6 +250,8 @@ _SANDBOX_DELAY = PhotoVisibility(
     not_seen_photos=0,
     oldest_not_seen_seconds=None,
 )
+# Five minutes before the report, whatever its time.
+_SANDBOX_SCAN: dict[str, Any] = {"outcome": "queued", "age_seconds": 300.0}
 
 
 def sandbox_health_report(now_ts: float) -> HealthReport:
@@ -283,13 +285,14 @@ def sandbox_health_report(now_ts: float) -> HealthReport:
                 status="ok",
                 summary=(
                     "immich_api mode healthy; 2 recent ledger entries; 0 quarantined ops; "
-                    "new photos visible in Immich after 22.4 h"
+                    "scan request: queued, 5 min ago; new photos visible in Immich after 22.4 h"
                 ),
                 details={
                     "mode": "immich_api",
                     "match_rate": 1.0,
                     "ledger_entries": 2,
                     "new_photo_delay": asdict(_SANDBOX_DELAY),
+                    "last_scan_request": dict(_SANDBOX_SCAN),
                 },
             ),
             HealthLayerStatus(
@@ -305,6 +308,7 @@ def sandbox_health_report(now_ts: float) -> HealthReport:
             "tcc_full_disk_access": "ok",
             "tcc_automation": "ok",
             "immich_sample_match_rate": 1.0,
+            "last_scan_request": dict(_SANDBOX_SCAN),
             "hidden_exposure": _sandbox_hidden_exposure(),
         },
     )
