@@ -143,8 +143,7 @@ def test_launchctl_helpers() -> None:
 def test_iter_external_assets_pages_until_no_token() -> None:
     from unittest.mock import MagicMock, call
 
-    from cloudalbumsync.cli import _iter_external_assets
-    from cloudalbumsync.immich import AssetPage
+    from cloudalbumsync.immich import AssetPage, iter_external_assets
     from cloudalbumsync.models import ImmichConfig
 
     client = MagicMock()
@@ -154,7 +153,7 @@ def test_iter_external_assets_pages_until_no_token() -> None:
         AssetPage(full, "next"),
         AssetPage([{"id": "last"}], None),
     ]
-    assert len(list(_iter_external_assets(client, settings))) == settings.page_size + 1
+    assert len(list(iter_external_assets(client, settings))) == settings.page_size + 1
     assert client.search_external_assets.call_args_list == [
         call(external_root="/ext", token=None, size=100),
         call(external_root="/ext", token="next", size=100),

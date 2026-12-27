@@ -7,6 +7,7 @@ from typing import Any
 
 from .album_paths import AlbumPath
 from .archive_manifest import ArchiveManifest, AssetMetadata, ManifestAsset
+from .hidden_photos import evaluate_exposure
 from .models import (
     HealthLayerStatus,
     HealthReport,
@@ -225,6 +226,23 @@ SANDBOX_UNSTACKED_IDS: frozenset[str] = frozenset(
 )
 
 
+_HIDDEN_UUIDS = tuple(f"00000000-0000-4000-8000-{number:012d}" for number in range(301, 305))
+_VISIBLE_UUID = "00000000-0000-4000-8000-000000000305"
+# The last hidden photo is not exported yet, and the third is not in Immich yet.
+_HIDDEN_EXPORTED = frozenset({*_HIDDEN_UUIDS[:3], _VISIBLE_UUID})
+_HIDDEN_RECORDS: tuple[dict[str, Any], ...] = (
+    {"uuid": _HIDDEN_UUIDS[0], "visibility": "timeline"},
+    {"uuid": _HIDDEN_UUIDS[0], "visibility": "hidden"},  # video half of a Live Photo
+    {"uuid": _HIDDEN_UUIDS[1], "visibility": "archive"},
+    {"uuid": _VISIBLE_UUID, "visibility": "timeline"},
+)
+
+
+def _sandbox_hidden_exposure() -> dict[str, Any]:
+    exposure = evaluate_exposure(frozenset(_HIDDEN_UUIDS), _HIDDEN_EXPORTED, _HIDDEN_RECORDS)
+    return exposure.to_check(snapshot_age_seconds=5400)
+
+
 def sandbox_health_report(now_ts: float) -> HealthReport:
     """Return a deterministic four-layer sandbox health report anchored to `now_ts`."""
     return HealthReport(
@@ -270,5 +288,6 @@ def sandbox_health_report(now_ts: float) -> HealthReport:
             "tcc_full_disk_access": "ok",
             "tcc_automation": "ok",
             "immich_sample_match_rate": 1.0,
+            "hidden_exposure": _sandbox_hidden_exposure(),
         },
     )

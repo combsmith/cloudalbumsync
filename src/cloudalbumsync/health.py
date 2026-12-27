@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass, replace
 from importlib.resources import files
 from pathlib import Path
@@ -37,12 +37,16 @@ from .exceptions import (
     UnsafePathError,
 )
 from .heartbeat_state import load_record
+from .hidden_photos import HINTS as EXPOSURE_HINTS
+from .hidden_photos import evaluate_exposure
 from .immich import (
     NO_LIVE_ASSETS,
     OFFLINE_SPIKE,
     PATH_MISMATCH,
+    ExportDbPathIndex,
     ImmichCanary,
     ImmichClient,
+    iter_external_assets,
     load_immich_canary,
 )
 from .ledger import ProvenanceLedger
@@ -56,6 +60,7 @@ from .models import (
 )
 from .network_cost import network_policy_check
 from .pause import PAUSE_STATE_FILE, PauseState, load_pause
+from .photos_jxa import load_mirror_snapshot, snapshot_watermark
 from .profiles import RESERVED_PROFILE_NAME, ProfileEntry, check_isolation, list_profiles
 from .remediation import canary_hints, heartbeat_hints, probe_hints
 from .remote_probe import Runner
@@ -403,6 +408,7 @@ def run_doctor(
     checks["heartbeat"] = _heartbeat_check(config)
     if probe_immich:
         checks["immich_account"] = _immich_account_check(config, redact=redact)
+        checks["hidden_exposure"] = _hidden_exposure_check(config, redact=redact)
     nas_probe = (
         remote_probe.probe_remote(config, library_uuid, runner=runner) if probe_remote else None
     )
@@ -433,11 +439,30 @@ _UNSENDABLE_HINT = (
 )
 
 
+_ACCOUNT_DENIED_HINT = (
+    "The API key lacks the user.read permission (HTTP 403). Syncing does not need it, "
+    "so the key can still work; add user.read to see the account."
+)
+_NO_ACCOUNT_HINT = "The answer was not an Immich account; check that immich.url points to Immich."
+_SEARCH_DENIED_HINT = (
+    "The API key lacks the asset.read permission (HTTP 403), which syncing needs too; add it in "
+    "Immich."
+)
+_BAD_SEARCH_HINT = (
+    "The search in Immich could not be completed; check that immich.url points to Immich and "
+    "that the API key has no unusual characters."
+)
+
+
+def _immich_not_applicable(config: AppConfig) -> dict[str, str]:
+    hint = f"immich.mode is {config.immich.mode}, so no Immich API key is used."
+    return {"state": "not_applicable", "hint": hint}
+
+
 def _immich_account_check(config: AppConfig, *, redact: bool) -> dict[str, str]:
     """Doctor entry for the Immich account that owns the configured API key."""
     if config.immich.mode != "immich_api":
-        hint = f"immich.mode is {config.immich.mode}, so no Immich API key is used."
-        return {"state": "not_applicable", "hint": hint}
+        return _immich_not_applicable(config)
     try:
         api_key = resolve_config_api_key(config)
     except (CloudAlbumSyncError, OSError, ValueError) as exc:
@@ -451,7 +476,7 @@ def _immich_account_check(config: AppConfig, *, redact: bool) -> dict[str, str]:
         ) as client:
             user = client.get_current_user()
     except ImmichApiError as exc:
-        return _immich_account_failure(exc)
+        return _immich_failure(exc, denied=_ACCOUNT_DENIED_HINT, malformed=_NO_ACCOUNT_HINT)
     except (httpx.InvalidURL, TypeError, ValueError):
         return {"state": "error", "hint": _UNSENDABLE_HINT}
     digest = hashlib.sha256(user.id.encode("utf-8", "replace")).hexdigest()
@@ -467,17 +492,13 @@ def _immich_account_check(config: AppConfig, *, redact: bool) -> dict[str, str]:
     return check
 
 
-def _immich_account_failure(exc: ImmichApiError) -> dict[str, str]:
+def _immich_failure(exc: ImmichApiError, *, denied: str, malformed: str) -> dict[str, str]:
     """State and fixed hint for a failed request; the error text could quote the API key."""
     cause = exc.__cause__
     if exc.status_code == 401:
         state, hint = "rejected", "Immich rejected the API key (HTTP 401); create a new one."
     elif exc.status_code == 403:
-        state = "not_permitted"
-        hint = (
-            "The API key lacks the user.read permission (HTTP 403). Syncing does not need it, "
-            "so the key can still work; add user.read to see the account."
-        )
+        state, hint = "not_permitted", denied
     elif isinstance(cause, (httpx.LocalProtocolError, httpx.UnsupportedProtocol)):
         state, hint = "error", _UNSENDABLE_HINT
     elif isinstance(cause, httpx.TransportError):
@@ -487,9 +508,85 @@ def _immich_account_failure(exc: ImmichApiError) -> dict[str, str]:
         state = "error"
         hint = f"Immich answered HTTP {exc.status_code}; check immich.url and the server log."
     else:
-        state = "error"
-        hint = "The answer was not an Immich account; check that immich.url points to Immich."
+        state, hint = "error", malformed
     return {"state": state, "hint": hint}
+
+
+def _hidden_exposure_check(config: AppConfig, *, redact: bool) -> dict[str, Any]:
+    """Doctor entry for hidden photos that Immich shows; `redact` leaves out every number."""
+    check = _hidden_exposure(config)
+    return {key: check[key] for key in ("state", "hint")} if redact else check
+
+
+def _hidden_exposure(config: AppConfig) -> dict[str, Any]:
+    """Compare the saved snapshot with one scan of the external library; writes nothing."""
+    if config.immich.mode != "immich_api":
+        return _immich_not_applicable(config)
+    # Read the time before the content: a replacement in between can only overstate the age.
+    saved_at = snapshot_watermark(config.state_dir)
+    hidden = _hidden_uuids(config.state_dir)
+    if isinstance(hidden, str):
+        return _exposure_unknown(hidden)
+    index = _export_index(config)
+    if isinstance(index, str):
+        return _exposure_unknown(index)
+    try:
+        api_key = resolve_config_api_key(config)
+    except (CloudAlbumSyncError, OSError, ValueError):
+        api_key = None
+    if not api_key:
+        return _exposure_unknown("no_key")
+    try:
+        with ImmichClient(
+            config.immich.url, api_key, timeout_seconds=config.immich.request_timeout_seconds
+        ) as client:
+            exposure = evaluate_exposure(
+                hidden, index.uuids, _matched_assets(client, config, index)
+            )
+    except ImmichApiError as exc:
+        return _immich_failure(exc, denied=_SEARCH_DENIED_HINT, malformed=_BAD_SEARCH_HINT)
+    except (httpx.InvalidURL, TypeError, ValueError):
+        return {"state": "error", "hint": _BAD_SEARCH_HINT}
+    return exposure.to_check(max(0, int(time.time() - saved_at)))
+
+
+def _exposure_unknown(state: str) -> dict[str, Any]:
+    return {"state": state, "hint": EXPOSURE_HINTS[state]}
+
+
+def _hidden_uuids(state_dir: Path) -> frozenset[str] | str:
+    """UUIDs of the hidden photos in the saved snapshot, or the state that says why not."""
+    try:
+        snapshot = load_mirror_snapshot(state_dir)
+    except FileNotFoundError:
+        return "no_snapshot"
+    except KeyError:  # a row without the `hidden` field
+        return "snapshot_outdated"
+    except (OSError, ValueError, TypeError, AttributeError, UnsafePathError):
+        return "snapshot_unreadable"
+    if snapshot is None:
+        return "snapshot_outdated"
+    return frozenset(photo.uuid for photo in snapshot.photos if photo.hidden)
+
+
+def _export_index(config: AppConfig) -> ExportDbPathIndex | str:
+    """Path index of `export.db`, or the state that says why there is none."""
+    export_db = config.state_dir / "export.db"
+    try:
+        if not export_db.exists():
+            return "no_export_db"
+        return ExportDbPathIndex.from_export_db_copy(export_db, config.spool.dir)
+    except (ImmichApiError, OSError):
+        return "export_db_unreadable"
+
+
+def _matched_assets(
+    client: ImmichClient, config: AppConfig, index: ExportDbPathIndex
+) -> Iterator[dict[str, Any]]:
+    for asset in iter_external_assets(client, config.immich, strict=True):
+        uuid = index.resolve(str(asset.get("originalPath", "")), config.immich.external_root)
+        if uuid is not None:
+            yield {"uuid": uuid, "visibility": asset.get("visibility")}
 
 
 def _isolation_check(config: AppConfig) -> dict[str, Any]:

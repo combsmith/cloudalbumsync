@@ -16,10 +16,10 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from cloudalbumsync.cli import _iter_external_assets, main
+from cloudalbumsync.cli import main
 from cloudalbumsync.credentials import ENV_API_KEY
 from cloudalbumsync.exceptions import ImmichApiError
-from cloudalbumsync.immich import ExportDbPathIndex, ImmichClient
+from cloudalbumsync.immich import ExportDbPathIndex, ImmichClient, iter_external_assets
 from cloudalbumsync.models import ImmichConfig
 from tests.immich_benchmark import (
     BASE_URL,
@@ -348,7 +348,7 @@ def test_unstacked_search_on_a_flat_server_raises() -> None:
         ImmichClient(BASE_URL, "tok_ok", transport=server.transport()) as client,
         pytest.raises(ImmichApiError, match="filtering out stacked"),
     ):
-        list(_iter_external_assets(client, settings, unstacked_only=True))
+        list(iter_external_assets(client, settings, unstacked_only=True))
 
 
 def test_unreadable_export_db_names_the_real_file(
@@ -430,7 +430,7 @@ def _bodies(version: Version, **options: Any) -> list[dict[str, Any]]:
 
     settings = ImmichConfig(external_root=EXTERNAL_ROOT, page_size=20)
     with ImmichClient(BASE_URL, "tok_ok", transport=httpx.MockTransport(record)) as client:
-        assert len(list(_iter_external_assets(client, settings, **options))) == 25
+        assert len(list(iter_external_assets(client, settings, **options))) == 25
     return bodies
 
 
@@ -448,10 +448,10 @@ def test_synthetic_server_leaves_out_stacked_assets(version: Version) -> None:
     server = SyntheticImmichServer(SMALL, "3.x", version)
     settings = ImmichConfig(external_root=EXTERNAL_ROOT)
     with ImmichClient(BASE_URL, "tok_ok", transport=server.transport()) as client:
-        everything = [a["id"] for a in _iter_external_assets(client, settings)]
+        everything = [a["id"] for a in iter_external_assets(client, settings)]
         server.stacked = {i for i in range(30) if SMALL.asset(i)["id"] in everything[:3]}
-        unstacked = [a["id"] for a in _iter_external_assets(client, settings, unstacked_only=True)]
-        assert [a["id"] for a in _iter_external_assets(client, settings)] == everything
+        unstacked = [a["id"] for a in iter_external_assets(client, settings, unstacked_only=True)]
+        assert [a["id"] for a in iter_external_assets(client, settings)] == everything
     assert unstacked == everything[3:]
 
 
