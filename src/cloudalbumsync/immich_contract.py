@@ -12,9 +12,14 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 Version = tuple[int, int, int]
+FieldType = Literal["array", "boolean", "integer", "object", "string"]
+
+# The tested range (ADR-0009): the oldest and newest release in `tests/fixtures/immich_api/`.
+OLDEST_TESTED_VERSION: Version = (3, 0, 0)
+NEWEST_TESTED_VERSION: Version = (4, 0, 1)
 
 STRUCTURED_SEARCH_VERSION: Version = (3, 2, 0)  # first release with the `filter` + `cursor` body
 SHARED_ALBUM_LIST_VERSION: Version = (3, 0, 0)  # first whose album list includes shared albums
@@ -26,10 +31,13 @@ class SentField:
     """A query parameter or body field that `cas` sends.
 
     `since` is the first version it applies to, `until` the first one it no longer applies to.
+    `sends_null` is true if `cas` sends null as its value.
     """
 
     path: str
     reason: str
+    type: FieldType = "string"
+    sends_null: bool = False
     since: Version | None = None
     until: Version | None = None
 
@@ -46,6 +54,7 @@ class AnswerField:
 
     path: str
     reason: str
+    type: FieldType = "string"
     null_ok: bool = False
     missing_ok: bool = False
     values: tuple[str, ...] = ()
@@ -67,6 +76,21 @@ class Endpoint:
     body: tuple[SentField, ...] = ()
     answer: tuple[AnswerField, ...] = ()
     no_content: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SpecException:
+    """A difference between the contract and the published API that is known to be harmless.
+
+    `allows` is the one difference accepted for this answer field: it is not in the API
+    (`missing`), the API does not promise it (`optional`), or it is `deprecated`.
+    """
+
+    method: str
+    path: str
+    field: str
+    allows: Literal["missing", "optional", "deprecated"]
+    reason: str
 
 
 _Field = TypeVar("_Field", SentField, AnswerField)
@@ -99,6 +123,7 @@ def _asset_fields(asset: str, *, until: Version | None = None) -> tuple[AnswerFi
         AnswerField(
             f"{asset}.isEdited",
             "prefers the edited file; without it (2.0) only the file name tells",
+            type="boolean",
             null_ok=True,
             missing_ok=True,
             until=until,
@@ -117,6 +142,7 @@ def _asset_fields(asset: str, *, until: Version | None = None) -> tuple[AnswerFi
         AnswerField(
             f"{asset}.tags",
             "keywords for Photos; without it the asset has none",
+            type="array",
             null_ok=True,
             missing_ok=True,
             until=until,
@@ -154,7 +180,7 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "/api/api-keys/me",
         None,
         answer=(
-            AnswerField("permissions", "permissions of the scan key"),
+            AnswerField("permissions", "permissions of the scan key", type="array"),
             AnswerField(
                 "permissions[]",
                 "finds missing permissions, and any the scan key does not need",
@@ -169,7 +195,9 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "library.read",
         answer=(
             AnswerField("[].id", "names the library to scan"),
-            AnswerField("[].importPaths", "finds the library that holds external_root"),
+            AnswerField(
+                "[].importPaths", "finds the library that holds external_root", type="array"
+            ),
             AnswerField("[].importPaths[]", "compared with external_root"),
         ),
     ),
@@ -179,15 +207,15 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "/api/people",
         "person.read",
         query=(
-            SentField("page", "number of the page, from 1"),
-            SentField("size", "people per page"),
-            SentField("withHidden", "also returns people hidden in Immich"),
+            SentField("page", "number of the page, from 1", type="integer"),
+            SentField("size", "people per page", type="integer"),
+            SentField("withHidden", "also returns people hidden in Immich", type="boolean"),
         ),
         answer=(
-            AnswerField("people", "people of this page"),
+            AnswerField("people", "people of this page", type="array"),
             AnswerField("people[].id", "counts a person once if the pages shift"),
             AnswerField("people[].name", "compared with names in Photos", null_ok=True),
-            AnswerField("hasNextPage", "tells whether to ask for another page"),
+            AnswerField("hasNextPage", "tells whether to ask for another page", type="boolean"),
         ),
     ),
     Endpoint(
@@ -198,6 +226,7 @@ ENDPOINTS: tuple[Endpoint, ...] = (
             SentField(
                 "isOwned",
                 "leaves out albums shared with the user",
+                type="boolean",
                 since=SHARED_ALBUM_LIST_VERSION,
             ),
         ),
@@ -207,6 +236,7 @@ ENDPOINTS: tuple[Endpoint, ...] = (
             AnswerField(
                 "[].assetCount",
                 "detects changed albums; without it searched members stay unverified",
+                type="integer",
             ),
             AnswerField(
                 "[].updatedAt", "detects changed albums; without it an album is read every time"
@@ -224,6 +254,7 @@ ENDPOINTS: tuple[Endpoint, ...] = (
             AnswerField(
                 "[].albumUsers",
                 "its first entry is the owner; read only if the server version is unknown",
+                type="array",
             ),
             AnswerField(
                 "[].albumUsers[].role",
@@ -245,6 +276,7 @@ ENDPOINTS: tuple[Endpoint, ...] = (
             AnswerField(
                 "assets",
                 "members of the album; without it they are searched",
+                type="array",
                 null_ok=True,
                 missing_ok=True,
                 until=_ALBUM_ANSWER_VERSION,
@@ -257,9 +289,21 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "/api/server/version",
         None,
         answer=(
-            AnswerField("major", "selects the request shapes; without it the version is unknown"),
-            AnswerField("minor", "selects the request shapes; without it the version is unknown"),
-            AnswerField("patch", "selects the request shapes; without it the version is unknown"),
+            AnswerField(
+                "major",
+                "selects the request shapes; without it the version is unknown",
+                type="integer",
+            ),
+            AnswerField(
+                "minor",
+                "selects the request shapes; without it the version is unknown",
+                type="integer",
+            ),
+            AnswerField(
+                "patch",
+                "selects the request shapes; without it the version is unknown",
+                type="integer",
+            ),
         ),
     ),
     Endpoint(
@@ -267,31 +311,43 @@ ENDPOINTS: tuple[Endpoint, ...] = (
         "/api/search/metadata",
         "asset.read",
         body=(
-            SentField("size", "assets per page"),
-            SentField("page", "number of the page, from 1", until=STRUCTURED_SEARCH_VERSION),
+            SentField("size", "assets per page", type="integer"),
+            SentField(
+                "page",
+                "number of the page, from 1",
+                type="integer",
+                until=STRUCTURED_SEARCH_VERSION,
+            ),
             SentField(
                 "originalPath",
                 "limits the search to external_root",
                 until=STRUCTURED_SEARCH_VERSION,
             ),
-            SentField("albumIds", "members of one album", until=STRUCTURED_SEARCH_VERSION),
+            SentField(
+                "albumIds", "members of one album", type="array", until=STRUCTURED_SEARCH_VERSION
+            ),
             SentField(
                 "updatedAfter",
                 "assets changed at the watermark or later",
                 until=STRUCTURED_SEARCH_VERSION,
             ),
             SentField(
-                "isOffline", "counts offline assets for the canary", until=STRUCTURED_SEARCH_VERSION
+                "isOffline",
+                "counts offline assets for the canary",
+                type="boolean",
+                until=STRUCTURED_SEARCH_VERSION,
             ),
             SentField("cursor", "token of the next page", since=STRUCTURED_SEARCH_VERSION),
             SentField(
                 "withStacked",
                 "leaves out stacked assets; older servers accept but ignore it",
+                type="boolean",
                 since=STRUCTURED_SEARCH_VERSION,
             ),
             SentField(
                 "filter.trashedAt.eq",
                 "null leaves out trashed assets",
+                sends_null=True,
                 since=STRUCTURED_SEARCH_VERSION,
             ),
             SentField(
@@ -300,7 +356,10 @@ ENDPOINTS: tuple[Endpoint, ...] = (
                 since=STRUCTURED_SEARCH_VERSION,
             ),
             SentField(
-                "filter.albumIds.any", "members of one album", since=STRUCTURED_SEARCH_VERSION
+                "filter.albumIds.any",
+                "members of one album",
+                type="array",
+                since=STRUCTURED_SEARCH_VERSION,
             ),
             SentField(
                 "filter.updatedAt.gte",
@@ -310,12 +369,17 @@ ENDPOINTS: tuple[Endpoint, ...] = (
             SentField(
                 "filter.isOffline.eq",
                 "counts offline assets for the canary",
+                type="boolean",
                 since=STRUCTURED_SEARCH_VERSION,
             ),
         ),
         answer=(
-            AnswerField("assets", "holds the page; without it some searches read as empty"),
-            AnswerField("assets.items", "assets of the page; without it some read as empty"),
+            AnswerField(
+                "assets", "holds the page; without it some searches read as empty", type="object"
+            ),
+            AnswerField(
+                "assets.items", "assets of the page; without it some read as empty", type="array"
+            ),
             AnswerField(
                 "assets.nextPage",
                 "number of the next page, null on the last; without it a full page has a next one",
@@ -333,6 +397,7 @@ ENDPOINTS: tuple[Endpoint, ...] = (
             AnswerField(
                 "assets.items[].isFavorite",
                 "favorite flag for Photos; without it the favorite is left alone",
+                type="boolean",
             ),
             AnswerField(
                 "assets.items[].libraryId",
@@ -343,9 +408,35 @@ ENDPOINTS: tuple[Endpoint, ...] = (
             AnswerField(
                 "assets.items[].isExternal",
                 "second sign of an external asset in the setup check; 2.0 and later do not send it",
+                type="boolean",
                 null_ok=True,
                 missing_ok=True,
             ),
         ),
+    ),
+)
+
+# Keep this list short. Each entry hides one kind of change of one field from the corpus test.
+SPEC_EXCEPTIONS: tuple[SpecException, ...] = (
+    SpecException(
+        "GET",
+        "/api/people",
+        "hasNextPage",
+        "optional",
+        "Immich always sends it, although no published API lists it as required",
+    ),
+    SpecException(
+        "GET",
+        "/api/albums",
+        "[].ownerId",
+        "missing",
+        "gone since 3.0, and read only if the server version is unknown",
+    ),
+    SpecException(
+        "POST",
+        "/api/search/metadata",
+        "assets.items[].libraryId",
+        "deprecated",
+        "marked deprecated since v1 with no replacement; only the setup check reads it",
     ),
 )

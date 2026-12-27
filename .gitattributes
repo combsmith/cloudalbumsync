@@ -1,1 +1,2 @@
+tests/fixtures/immich_api/*.json linguist-generated=true
 tests/fixtures/photos_schemas/*.json linguist-generated=true
