@@ -167,6 +167,11 @@ def _nfc_names(names: Iterable[str]) -> frozenset[str]:
     return frozenset(normalize_album_name(name) for name in names)
 
 
+def _listed_names(rec: dict[str, Any], *keys: str) -> list[str]:
+    """Return the names listed under `keys`; a missing or null list counts as empty."""
+    return [str(name) for key in keys for name in rec.get(key) or ()]
+
+
 def _build_uuid_operation(
     uid: str,
     records: list[dict[str, Any]],
@@ -185,15 +190,20 @@ def _build_uuid_operation(
     source_ids: list[str] = []
 
     for rec in records:
-        if rec.get("asset_id"):
-            source_ids.append(str(rec["asset_id"]))
+        source_id = rec.get("asset_id") or rec.get("immich_asset_id")
+        if source_id:
+            source_ids.append(str(source_id))
         desired_albums.update(
-            str(a) for a in rec.get("albums", []) if ledger.is_managed_album(str(a))
+            a for a in _listed_names(rec, "albums", "add_albums") if ledger.is_managed_album(a)
         )
-        requested_remove_albums.update(str(a) for a in rec.get("remove_albums", []))
+        requested_remove_albums.update(_listed_names(rec, "remove_albums"))
         desired_keywords.update(
-            str(k) for k in rec.get("keywords", []) if ledger.is_managed_keyword(str(k))
+            k
+            for k in _listed_names(rec, "keywords", "add_keywords")
+            if ledger.is_managed_keyword(k)
         )
+    # Delta records name only changes, so an album they leave out is not a removal.
+    has_declarative_albums = any(rec.get("albums") is not None for rec in records)
 
     # Compare album names in NFC (Photos may return NFD); planned names keep their own spelling.
     existing_albums_nfc = _nfc_names(existing.albums) if existing else frozenset()
@@ -225,7 +235,7 @@ def _build_uuid_operation(
             and ledger.is_managed_album(a)
             and (
                 normalize_album_name(a) in requested_remove_nfc
-                or normalize_album_name(a) not in desired_albums_nfc
+                or (has_declarative_albums and normalize_album_name(a) not in desired_albums_nfc)
             )
             and normalize_album_name(a) not in unverified_nfc
             and (existing is None or normalize_album_name(a) in existing_albums_nfc)
@@ -269,11 +279,11 @@ def _resolve_scalar_favorite(
         key=lambda rec: (str(rec.get("updatedAt", "")), media_priority(rec)),
     )
     desired = bool(_as_bool(winner.get("favorite")))
-    if existing is not None:
-        if existing.favorite == desired:
-            return None
-        if conflict_policy == "fill_empty_only" and existing.favorite and not desired:
-            return None
+    # Without a snapshot entry the photo may still be a favorite, so never clear it here.
+    if conflict_policy == "fill_empty_only" and not desired:
+        return None
+    if existing is not None and existing.favorite == desired:
+        return None
     return desired
 
 
