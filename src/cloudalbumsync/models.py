@@ -61,6 +61,8 @@ class ImmichConfig:
     page_size: int = 1000
     full_reconcile_interval_hours: int = 24  # 0 makes every bridge run a full sweep
     scan_after_transfer: bool = False  # needs a separate scan key
+    # NAS folder for the `jsonl_queue` files; empty: only the local `queue_path` is used.
+    remote_sync_dir: str = ""
 
 
 @dataclass(frozen=True)

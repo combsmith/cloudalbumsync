@@ -208,6 +208,30 @@ A full sweep also runs when there is no usable saved state, when the Immich serv
 
 `jsonl_queue` mode has no sweeps: removals requested through the queue are applied on every run.
 
+## Queue Files on the NAS
+
+In `jsonl_queue` mode, `cas` reads its metadata changes from the local file `immich.queue_path`. If the pipeline that writes this queue runs on the NAS, let the bridge exchange the files over the same SSH connection as the photos:
+
+```yaml
+immich:
+  mode: "jsonl_queue"
+  queue_path: "~/Library/Application Support/CloudAlbumSync/queue.jsonl"
+  remote_sync_dir: "/volume1/pipeline/sync"   # empty (default): only the local file is used
+```
+
+The folder must already exist on the NAS. Each bridge run first copies `<remote_sync_dir>/queue.jsonl` (the file name of `queue_path`) over the local file. If the NAS cannot be reached, or the queue there is missing or damaged, the run uses the local copy and shows a warning. With `--dry-run`, the queue is only read, and no file is changed on the Mac or the NAS.
+
+After the write-back, the bridge sends these files to the same folder:
+
+| File | Content |
+| --- | --- |
+| `mac_bridge_writes.jsonl` | What the bridge wrote to Photos: `uuid`, `op_hash`, `albums_added`, `keywords_added` and `applied_at` per write. Rows with `albums_removed` list albums the bridge removed a photo from; such a row disappears once a later Photos snapshot confirms the removal |
+| `mac_writeback_ack.json` | `acked_at`, the number of different photos in this queue (`queue_uuids`), and the totals over all runs of photos written (`applied_total`) and of photos that are waiting because Photos does not have them (`missing_total`) |
+| `mac_photos_snapshot.jsonl` | One row per photo: `uuid`, `original_filename`, `date`, `albums`, `keywords` and `favorite`. Sent only when the snapshot changed; it never contains person names |
+| `mac_snapshot_meta.json` | `snapshot_sha256`, `snapshot_at` and `photo_count` of that snapshot |
+
+The files have mode `0600`, so the pipeline must run as the user in `nas.user` or as root. A failed transfer only adds a warning, and the next bridge run tries again.
+
 ## How Long New Photos Take to Appear in Immich
 
 Immich shows a new photo only after it has scanned the external library, by default once a day at midnight. With `immich.mode: immich_api` and write-back on, the `bridge` line of `cas status` shows how long that takes for you:
