@@ -144,6 +144,9 @@
 | `cas launchd {render,install,uninstall,status}` | Manage the `Aqua` LaunchAgents of the default configuration, or of one profile with `--profile`; `install` also records the Python binary that holds your privacy grants |
 | `cas launchd {uninstall,status} --all` | Do this for the default configuration and every named profile, including profiles whose file was deleted |
 | `cas launchd run-flush` | Start the installed flush LaunchAgent now, or run `cas flush` directly if that agent is not loaded |
+| `cas menubar install [--app-dir PATH] [--no-login-agent]` | Build the native [menu bar app](#menu-bar-app) on your Mac and start it now and at each login |
+| `cas menubar uninstall [--app-dir PATH]` | Remove the menu bar app and its login agent |
+| `cas menubar status [--app-dir PATH] [--json]` | Show whether the menu bar app is installed, signed and started at login, without changing anything |
 
 ### TCC drift warning after an upgrade
 
@@ -169,6 +172,23 @@ With the bundled `swiftbar.15m.sh` plugin, the menu shows the four health layers
 - Flush Now follows the [battery](#battery-and-low-power-mode) and [hotspot](#hotspots-and-low-data-mode) rules. With `power.on_battery: pause`, for example, it does nothing on battery.
 - The plugin and its actions use the default config file. `cas status --swiftbar` shows no actions with `--config`, `--profile` or `--sandbox`.
 - If the path of the `cas` program contains anything other than letters, digits and `. _ / + @ -`, the menu shows a one-line explanation instead of the actions.
+
+## Menu Bar App
+
+`CloudAlbumSync.app` is a small native alternative to SwiftBar for macOS 14 or later. `cas menubar install` compiles it from the bundled source and signs it for your Mac only, so it needs the Xcode Command Line Tools (`xcode-select --install`) but no Apple developer account.
+
+```bash
+cas menubar install     # builds ~/Applications/CloudAlbumSync.app and starts it
+cas menubar status
+cas menubar uninstall
+```
+
+- The app runs `cas status --all --json` every 60 seconds and shows the health layers of the default configuration and every named profile. The `menubar` commands therefore refuse `--profile`.
+- The icon shows the combined state: a check mark (`ok`), a pause sign (`ok`, with a pause active), an exclamation mark (`warn`), or a cross when the status cannot be read.
+- The menu offers Flush Now, Pause 4 Hours, Pause Indefinitely, Resume, Open Dashboard, Refresh Status and Quit. The first five act on the default configuration only, and Flush Now is off while that configuration is paused. As with SwiftBar, run `cas launchd install` first, so that a flush has its own privacy grants.
+- After you quit the app, it starts again at your next login. With `--no-login-agent` the command only builds the app, and a login agent from an earlier install stays as it is.
+- Run `cas menubar install` again after an upgrade to rebuild the app.
+- `uninstall` removes only an app that `cas menubar install` built. If you used `--app-dir`, pass the same folder again.
 
 ## Full Sweeps and Incremental Ticks
 
@@ -403,10 +423,11 @@ There are two install methods. Use only one, because both provide the `cas` comm
 
 **After an upgrade** of CloudAlbumSync or Python, run `cas doctor`. If it reports a changed Python binary, grant access again to every binary it lists, then run `cas launchd install`.
 
-**To uninstall**, remove the LaunchAgents first, while `cas` still exists:
+**To uninstall**, remove the LaunchAgents and the menu bar app first, while `cas` still exists:
 
 ```bash
 cas launchd uninstall
+cas menubar uninstall
 # Then the command that matches your install method:
 pipx uninstall cloudalbumsync
 uv tool uninstall cloudalbumsync

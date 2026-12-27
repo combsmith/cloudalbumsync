@@ -20,11 +20,15 @@ COMPILE_TIMEOUT_SECONDS = 120
 
 @dataclass(frozen=True)
 class SwiftHelper:
-    """A Swift template, the name of its compiled binary, and an optional embedded Info.plist."""
+    """A Swift template, the name of its compiled binary, and optional build settings.
+
+    `info_plist` is embedded in the binary; `compiler_args` are passed to `swiftc`.
+    """
 
     template: str
     binary_prefix: str
     info_plist: str = ""
+    compiler_args: tuple[str, ...] = ()
 
     def source(self) -> str:
         template = files("cloudalbumsync.templates").joinpath(f"{self.template}.swift")
@@ -77,7 +81,7 @@ def compile_swift_helper(
 def _run_swiftc(swiftc: str, helper: SwiftHelper, output: Path) -> None:
     with PinnedDir(output.parent) as pinned:
         source = pinned.write_atomic(f"{helper.template}.swift", helper.source(), mode=0o600)
-        cmd = [swiftc, "-warnings-as-errors", str(source)]
+        cmd = [swiftc, "-warnings-as-errors", *helper.compiler_args, str(source)]
         if helper.info_plist and sys.platform == "darwin":
             plist = pinned.write_atomic("Info.plist", helper.info_plist, mode=0o600)
             for option in ("-sectcreate", "__TEXT", "__info_plist", str(plist)):
