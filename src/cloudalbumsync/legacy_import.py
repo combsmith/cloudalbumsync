@@ -406,9 +406,12 @@ def _read_export(config: AppConfig, path: Path | None, state: Path, work: Path) 
             relpaths, sizes = _group_relpaths(raw_rows, config.spool.dir)
             photoinfo = _read_photoinfo(conn, relpaths)
     in_place = (source_dir, name) == (config.state_dir.resolve(), EXPORT_DB_FILE)
-    install = not in_place and _needs_install(
-        _canonical_rows(rows, config.spool.dir), state, work / "current", config.spool.dir
-    )
+    canonical = _canonical_rows(rows, config.spool.dir)
+    if in_place:
+        # The staged copy has the same rows; reinstall it only to store canonical paths.
+        install = canonical != rows
+    else:
+        install = _needs_install(canonical, state, work / "current", config.spool.dir)
     if install:
         with _reading("--export-db"):
             _normalize_staged_paths(source, raw_rows, config.spool.dir)

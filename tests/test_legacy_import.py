@@ -442,6 +442,14 @@ def test_export_db_already_in_state_dir_is_used_in_place(cfg: AppConfig) -> None
     assert (export.stat().st_ino, export.read_bytes()) == before
 
 
+def test_in_place_export_db_gets_canonical_paths(cfg: AppConfig) -> None:
+    export = _export_db(cfg.state_dir / "export.db", {"2024/x/../IMG_1.heic": 1})
+    assert run_migrate(cfg, MigrateInputs(export_db=export))["export_uuids"] == 1
+    with closing(sqlite3.connect(cfg.state_dir / "export.db")) as conn:
+        paths = {row[0] for row in conn.execute("SELECT filepath FROM export_data")}
+    assert paths == {"2024/IMG_1.heic"}
+
+
 def _state_paths(cfg: AppConfig) -> set[str]:
     with closing(sqlite3.connect(cfg.state_dir / "export.db")) as conn:
         return {row[0] for row in conn.execute("SELECT filepath FROM export_data")}
