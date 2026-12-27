@@ -944,8 +944,10 @@ def _handle_restore(args: argparse.Namespace) -> int:
 
 
 # `exposed` (hidden or deleted photos visible in Immich) and `no_manifest` (nothing transferred yet)
-# say nothing about macOS permissions.
-_BENIGN_CHECK_STATES = frozenset({"ok", "not_available", "not_applicable", EXPOSED, NO_MANIFEST})
+# say nothing about macOS permissions. Neither do `newer` and `older` (Immich version not tested).
+_BENIGN_CHECK_STATES = frozenset(
+    {"ok", "not_available", "not_applicable", "newer", "older", EXPOSED, NO_MANIFEST}
+)
 
 
 def _check_failed(value: Any) -> bool:

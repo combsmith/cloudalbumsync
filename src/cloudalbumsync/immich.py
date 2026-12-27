@@ -494,18 +494,24 @@ class ImmichClient:
         data = self._request_json("GET", f"/api/albums/{album_id}")
         return dict(data) if isinstance(data, dict) else {}
 
+    def get_server_version(self) -> tuple[int, ...]:
+        """Return major, minor and patch of the server; it needs no valid API key."""
+        path = "/api/server/version"
+        data = self._request_json("GET", path)
+        answer = data if isinstance(data, dict) else {}
+        parts = [answer.get(key) for key in ("major", "minor", "patch")]
+        version = tuple(part for part in parts if isinstance(part, int) and is_count(part))
+        if len(version) != len(parts):
+            raise ImmichApiError(f"Immich returned a malformed version for GET {path}")
+        return version
+
     @cached_property
     def server_version(self) -> tuple[int, ...] | None:
         """Server version, asked once per client; None after a failed or unusable answer."""
         try:
-            data = self._request_json("GET", "/api/server/version")
+            return self.get_server_version()
         except ImmichApiError:
             return None
-        if not isinstance(data, dict):
-            return None
-        parts = [data.get(key) for key in ("major", "minor", "patch")]
-        version = tuple(part for part in parts if isinstance(part, int) and is_count(part))
-        return version if len(version) == len(parts) else None
 
     @property
     def _structured_search(self) -> bool:
