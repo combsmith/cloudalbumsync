@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import math
 import sqlite3
 import sys
 import time
@@ -79,12 +78,14 @@ from .heartbeat_state import (
     record_file,
     save_record,
 )
+from .hidden_photos import EXPOSED
 from .immich import (
     OFFLINE_PAGE_SIZE,
     ExportDbPathIndex,
     ImmichClient,
     ImmichRequestStats,
     fetch_album_assets,
+    iter_external_assets,
     read_jsonl_queue,
     record_immich_canary,
     strip_external_root,
@@ -105,7 +106,6 @@ from .models import (
     AppConfig,
     BridgeRunResult,
     HealthReport,
-    ImmichConfig,
     SpoolRunResult,
     TransferRunResult,
 )
@@ -273,7 +273,10 @@ def _build_parser() -> argparse.ArgumentParser:
     doc_p.add_argument(
         "--probe-immich",
         action="store_true",
-        help="Also ask Immich which account the configured API key belongs to.",
+        help=(
+            "Also ask Immich which account the configured API key belongs to and how many photos "
+            "hidden in Apple Photos it shows."
+        ),
     )
     doc_p.add_argument(
         "--schema-fingerprint",
@@ -498,9 +501,7 @@ def _fetch_bridge_records(
         records: list[dict[str, object]] = []
         live_count = 0
         added = dict(sweep.cache.added or {})
-        for asset in _iter_external_assets(
-            client, config.immich, updated_since=sweep.updated_since
-        ):
+        for asset in iter_external_assets(client, config.immich, updated_since=sweep.updated_since):
             sweep.observe(asset)
             added.pop(str(asset.get("id", "")), None)
             live_count += _is_under_root(asset, config)
@@ -590,9 +591,6 @@ def _count_offline(client: ImmichClient, config: AppConfig) -> tuple[int, bool] 
     return sum(_is_under_root(item, config) for item in items), len(items) >= OFFLINE_PAGE_SIZE
 
 
-MAX_SCAN_ASSETS = 10_000_000  # bounds a scan whose server never stops handing out tokens
-
-
 def _album_membership(
     client: ImmichClient,
     cache: AlbumCache | None = None,
@@ -643,35 +641,6 @@ def _album_membership(
         for asset_id in asset_ids:
             membership.setdefault(asset_id, set()).add(album_name)
     return membership, frozenset(unverified)
-
-
-def _iter_external_assets(
-    client: ImmichClient,
-    immich: ImmichConfig,
-    *,
-    updated_since: str | None = None,
-    unstacked_only: bool = False,
-) -> Iterator[dict[str, Any]]:
-    """Page through the external-library assets: all, those updated since a time, or unstacked."""
-    token: str | None = None
-    limits: dict[str, Any] = {}
-    if updated_since is not None:
-        limits["updated_since"] = updated_since
-    if unstacked_only:
-        limits["unstacked_only"] = True
-    max_pages = math.ceil(MAX_SCAN_ASSETS / immich.page_size)
-    for _ in range(max_pages):
-        page = client.search_external_assets(
-            external_root=immich.external_root,
-            token=token,
-            size=immich.page_size,
-            **limits,
-        )
-        yield from page.items
-        token = page.next_token
-        if token is None:
-            return
-    raise ImmichApiError(f"Immich asset search exceeded {max_pages} pages")
 
 
 def _asset_keywords(asset: dict[str, Any]) -> list[str]:
@@ -747,13 +716,13 @@ def _plan_library_stacks(config: AppConfig) -> dict[str, Any]:
             )
         found = (
             _bridge_record(asset, index, config, {})
-            for asset in _iter_external_assets(client, config.immich)
+            for asset in iter_external_assets(client, config.immich)
         )
         records = [rec for rec in found if rec is not None]
         # Read last: an asset that is missing here counts as already stacked, the safe side.
         unstacked_ids = {
             str(asset.get("id", ""))
-            for asset in _iter_external_assets(client, config.immich, unstacked_only=True)
+            for asset in iter_external_assets(client, config.immich, unstacked_only=True)
         }
         requests = client.stats.requests
     matched_nothing = not records and not index.is_empty
@@ -884,7 +853,8 @@ def _handle_restore(args: argparse.Namespace) -> int:
     return 0 if report.sandbox or report.complete else 1
 
 
-_BENIGN_CHECK_STATES = frozenset({"ok", "not_available", "not_applicable"})
+# `exposed` (hidden photos visible in Immich) says nothing about macOS permissions.
+_BENIGN_CHECK_STATES = frozenset({"ok", "not_available", "not_applicable", EXPOSED})
 
 
 def _check_failed(value: Any) -> bool:
@@ -1350,7 +1320,7 @@ def _handle_forward_albums(cfg: AppConfig) -> None:
     with ImmichClient(
         cfg.immich.url, api_key, timeout_seconds=cfg.immich.request_timeout_seconds
     ) as client:
-        result = plan_mirror(inputs, client, _iter_external_assets(client, cfg.immich), now_ts=now)
+        result = plan_mirror(inputs, client, iter_external_assets(client, cfg.immich), now_ts=now)
     _print_phase("forward_mirror", result.to_dict())
     try:
         save_mirror_summary(cfg.state_dir, result)

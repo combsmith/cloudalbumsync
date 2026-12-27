@@ -11,8 +11,8 @@ from typing import Any
 import httpx
 import pytest
 
-from cloudalbumsync.cli import _album_membership, _iter_external_assets
-from cloudalbumsync.immich import ImmichClient, strip_external_root
+from cloudalbumsync.cli import _album_membership
+from cloudalbumsync.immich import ImmichClient, iter_external_assets, strip_external_root
 from cloudalbumsync.models import ImmichConfig
 from tests.immich_benchmark import (
     ALBUM_DETAIL,
@@ -93,7 +93,7 @@ def test_both_album_shapes_serve_the_same_membership_to_the_real_client() -> Non
         with ImmichClient(BASE_URL, "tok_ok", transport=server.transport()) as client:
             membership, unverified = _album_membership(client)
             everything = ImmichConfig(external_root="/")
-            assert len(list(_iter_external_assets(client, everything))) == SMALL.timeline_assets
+            assert len(list(iter_external_assets(client, everything))) == SMALL.timeline_assets
         assert unverified == frozenset()
         # 3.x+ detail has no `assets`, so the client stops asking for it after the first album.
         assert server.requests[ALBUM_DETAIL] == (SMALL.albums if shape == "2.x" else 1)
@@ -112,7 +112,7 @@ def test_full_scan_requests_one_page_per_thousand_external_assets(
     server = SyntheticImmichServer(spec, "3.x", version)
     settings = ImmichConfig(external_root=EXTERNAL_ROOT)
     with ImmichClient(BASE_URL, "tok_ok", transport=server.transport()) as client:
-        paths = [asset["originalPath"] for asset in _iter_external_assets(client, settings)]
+        paths = [asset["originalPath"] for asset in iter_external_assets(client, settings)]
     assert len(set(paths)) == len(paths) == spec.library_assets
     assert all(strip_external_root(path, EXTERNAL_ROOT) for path in paths)
     assert server.requests[SEARCH] <= math.ceil(spec.library_assets / 1000)

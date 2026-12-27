@@ -13,9 +13,9 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from cloudalbumsync.cli import _iter_external_assets, _run_bridge_phase
+from cloudalbumsync.cli import _run_bridge_phase
 from cloudalbumsync.exceptions import ImmichApiError
-from cloudalbumsync.immich import ExportDbPathIndex, ImmichClient
+from cloudalbumsync.immich import ExportDbPathIndex, ImmichClient, iter_external_assets
 from cloudalbumsync.models import ImmichConfig
 from tests.test_immich_golden_parity import GoldenServer, make_config
 
@@ -53,7 +53,7 @@ def _items(count: int) -> list[dict[str, Any]]:
 def _scan(server: Recorder, *, root: str = "/ext", page_size: int = 2) -> int:
     settings = ImmichConfig(external_root=root, page_size=page_size)
     with server.client() as client:
-        return len(list(_iter_external_assets(client, settings)))
+        return len(list(iter_external_assets(client, settings)))
 
 
 def test_flat_body_pages_by_number() -> None:
@@ -191,7 +191,7 @@ def test_scan_is_bounded_when_tokens_never_end() -> None:
     pages = [{"items": [], "nextPage": number} for number in range(2, 12)]
     server = Recorder(FLAT, *pages)
     with (
-        patch("cloudalbumsync.cli.MAX_SCAN_ASSETS", 5),
+        patch("cloudalbumsync.immich.MAX_SCAN_ASSETS", 5),
         pytest.raises(ImmichApiError, match="3 pages"),
     ):
         _scan(server)

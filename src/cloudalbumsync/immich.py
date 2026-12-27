@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import sqlite3
 import tempfile
 import time
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC
 from email.utils import parsedate_to_datetime
@@ -20,10 +22,12 @@ import httpx
 
 from ._safe_io import PinnedDir, bounded_iter_jsonl, is_count, is_timestamp, sqlite_ro_uri
 from .exceptions import ImmichApiError, UnsafePathError
+from .models import ImmichConfig
 from .sync_db import is_valid_uuid
 
 _EMBEDDED_UUID8_RE = re.compile(r"_([0-9A-Fa-f]{8})(?:\.[^./]+)?$")
 MAX_ALBUM_SEARCH_PAGES = 10_000
+MAX_SCAN_ASSETS = 10_000_000  # bounds a scan whose server never stops handing out tokens
 _SEARCH_PATH = "/api/search/metadata"
 _STRUCTURED_SEARCH_VERSION = (3, 2, 0)  # first release with the `filter` + `cursor` body
 _SHARED_LIST_VERSION = (3, 0, 0)  # first release whose album list includes shared albums
@@ -460,6 +464,7 @@ class ImmichClient:
         size: int = 100,
         updated_since: str | None = None,
         unstacked_only: bool = False,
+        strict: bool = False,
     ) -> AssetPage:
         """Return one page of the timeline, filtered by the server to roughly `external_root`.
 
@@ -467,6 +472,7 @@ class ImmichClient:
         Pass `next_token` of the previous page as `token` to get the following one.
         `updated_since` limits the search to assets whose `updatedAt` is that time or later.
         `unstacked_only` limits it to assets that are in no Immich stack.
+        A malformed answer reads as an empty last page, or raises if `strict` is set.
         """
         body = self._search_body(
             size=size,
@@ -478,6 +484,12 @@ class ImmichClient:
         data = self._request_json("POST", _SEARCH_PATH, json_body=body)
         assets = data.get("assets") if isinstance(data, dict) else None
         if not isinstance(assets, dict) or not isinstance(assets.get("items"), list):
+            if strict:
+                raise ImmichApiError(f"Immich returned malformed search for POST {_SEARCH_PATH}")
+            return AssetPage([], None)
+        if not all(isinstance(item, dict) for item in assets["items"]):
+            if strict:
+                raise ImmichApiError(f"Immich returned malformed search for POST {_SEARCH_PATH}")
             return AssetPage([], None)
         items = [dict(item) for item in assets["items"]]
         return AssetPage(items, self._page_next_token(assets, len(items), size, token))
@@ -549,6 +561,41 @@ class ImmichClient:
             1 for item in items if index.resolve(str(item.get("originalPath", "")), external_root)
         )
         return matched / len(items)
+
+
+def iter_external_assets(
+    client: ImmichClient,
+    immich: ImmichConfig,
+    *,
+    updated_since: str | None = None,
+    unstacked_only: bool = False,
+    strict: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Page through the external-library assets: all, those updated since a time, or unstacked.
+
+    With `strict`, a malformed page raises instead of ending the scan early.
+    """
+    token: str | None = None
+    limits: dict[str, Any] = {}
+    if updated_since is not None:
+        limits["updated_since"] = updated_since
+    if unstacked_only:
+        limits["unstacked_only"] = True
+    if strict:
+        limits["strict"] = True
+    max_pages = math.ceil(MAX_SCAN_ASSETS / immich.page_size)
+    for _ in range(max_pages):
+        page = client.search_external_assets(
+            external_root=immich.external_root,
+            token=token,
+            size=immich.page_size,
+            **limits,
+        )
+        yield from page.items
+        token = page.next_token
+        if token is None:
+            return
+    raise ImmichApiError(f"Immich asset search exceeded {max_pages} pages")
 
 
 def fetch_album_assets(
