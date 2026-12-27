@@ -87,7 +87,6 @@ from .immich import (
     ImmichRequestStats,
     fetch_album_assets,
     iter_external_assets,
-    read_jsonl_queue,
     record_immich_canary,
     strip_external_root,
 )
@@ -130,6 +129,7 @@ from .profiles import (
     profile_config_path,
     profile_from_config_path,
 )
+from .queue_sync import fetch_jsonl_queue_records, push_queue_companions
 from .reconciler import has_valid_name_lists, reconcile_operations
 from .remote_probe import load_saved_probe, probe_remote, save_probe
 from .restore_check import render_report
@@ -364,11 +364,14 @@ def _run_bridge_phase(
         now = time.time() if now_ts is None else now_ts
         sweep = plan_sweep(config, ledger, now=now, force=full_reconcile)
     stats = ImmichRequestStats()
+    queue_warnings: list[str] = []
     asset_records, unverified_albums = _fetch_bridge_records(
         config,
         record_canary=not dry_run,
         stats=stats,
         sweep=sweep,
+        dry_run=dry_run,
+        warnings=queue_warnings,
     )
     if sweep is not None and not dry_run:
         # Before any Photos write: these photos are visible in Immich even if a write fails.
@@ -386,11 +389,14 @@ def _run_bridge_phase(
     )
     # An incremental tick without a changed asset is normal and says nothing about the library.
     matched_nothing = not incremental and _scan_matched_nothing(config, asset_records)
-    warnings = _bridge_warnings(
-        config,
-        unverified_albums,
-        matched_nothing=matched_nothing,
-        malformed_records=sum(not has_valid_name_lists(rec) for rec in asset_records),
+    warnings = (
+        *_bridge_warnings(
+            config,
+            unverified_albums,
+            matched_nothing=matched_nothing,
+            malformed_records=sum(not has_valid_name_lists(rec) for rec in asset_records),
+        ),
+        *queue_warnings,
     )
     if dry_run:
         return BridgeRunResult(
@@ -417,6 +423,9 @@ def _run_bridge_phase(
         and (incremental or not unverified_albums)
     ):
         sweep.save(ledger)
+    if config.immich.mode == "jsonl_queue" and config.immich.remote_sync_dir:
+        uuids = {str(record.get("uuid", "")).strip().upper() for record in asset_records} - {""}
+        warnings += push_queue_companions(config, ledger, queue_uuids=len(uuids))
     return BridgeRunResult(
         status="ok",
         ops_planned=len(ops),
@@ -501,6 +510,8 @@ def _fetch_bridge_records(
     record_canary: bool = False,
     stats: ImmichRequestStats | None = None,
     sweep: Sweep | None = None,
+    dry_run: bool = False,
+    warnings: list[str] | None = None,
 ) -> BridgeRecords:
     """Return bridge records plus album names whose Immich membership could not be verified.
 
@@ -511,10 +522,14 @@ def _fetch_bridge_records(
     newly added to an album, and becomes a full one if the server version is unknown. Its album
     cache is marked complete at the end. Without `sweep`, everything is read.
     Immich traffic is added to `stats` when given; it stays untouched if no request is sent.
+    In `jsonl_queue` mode, problems with the queue on the NAS are added to `warnings` when given,
+    and a `dry_run` leaves the local queue file alone.
     """
     if config.immich.mode == "jsonl_queue":
-        queue = config.immich.queue_path
-        return (list(read_jsonl_queue(queue)) if queue else []), frozenset()
+        queue_records, queue_warnings = fetch_jsonl_queue_records(config, dry_run=dry_run)
+        if warnings is not None:
+            warnings.extend(queue_warnings)
+        return queue_records, frozenset()
     api_key = resolve_config_api_key(config)
     if not api_key:
         raise CloudAlbumSyncError("Immich API key not configured.")

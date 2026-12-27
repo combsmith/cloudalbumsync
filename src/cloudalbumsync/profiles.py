@@ -205,10 +205,17 @@ def _nas_address(nas: NasConfig) -> tuple[str, int]:
     return nas.host.strip("[]").casefold(), nas.port
 
 
-def _nas_path(nas: NasConfig) -> Path:
+def _normalized_remote(raw_path: str) -> Path:
     # PurePosixPath keeps a leading `//`, which names the same folder as `/` on the NAS.
-    normalized = PurePosixPath(validate_remote_posix_path(nas.remote_path))
+    normalized = PurePosixPath(validate_remote_posix_path(raw_path))
     return Path("/", *normalized.parts[1:])
+
+
+def _remote_paths(config: AppConfig) -> dict[str, Path]:
+    paths = {"nas.remote_path": _normalized_remote(config.nas.remote_path)}
+    if config.immich.remote_sync_dir:
+        paths["immich.remote_sync_dir"] = _normalized_remote(config.immich.remote_sync_dir)
+    return paths
 
 
 def _find_conflicts(config: AppConfig, other: AppConfig) -> list[ProfileConflict]:
@@ -218,10 +225,13 @@ def _find_conflicts(config: AppConfig, other: AppConfig) -> list[ProfileConflict
         for other_setting, other_path in _local_paths(other).items()
         if paths_overlap(path, other_path)
     ]
-    if _nas_address(config.nas) == _nas_address(other.nas) and paths_overlap(
-        _nas_path(config.nas), _nas_path(other.nas)
-    ):
-        pairs.append(("nas.remote_path", "nas.remote_path"))
+    if _nas_address(config.nas) == _nas_address(other.nas):
+        pairs.extend(
+            (setting, other_setting)
+            for setting, path in _remote_paths(config).items()
+            for other_setting, other_path in _remote_paths(other).items()
+            if paths_overlap(path, other_path)
+        )
     return [ProfileConflict(config.profile, other.profile, *pair) for pair in pairs]
 
 
