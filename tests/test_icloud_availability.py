@@ -610,3 +610,16 @@ def test_file_as_directory_component_is_unsafe_path(
     (library.originals / "notadir").write_bytes(b"x")
     library.add(on_disk=False, ZDIRECTORY="notadir", ZFILENAME="a.jpg")
     assert _files(_report(library, capsys)) == {(1, "unsafe_path"): 1}
+
+
+def test_fixture_force_replaces_symlink_without_writing_target(
+    library: Library, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    victim = tmp_path / "victim.json"
+    victim.write_text("keep", encoding="utf-8")
+    link = tmp_path / "fixture.json"
+    link.symlink_to(victim)
+    assert _run(library, capsys, "--fixture", str(link), "--force")[0] == 0
+    assert not link.is_symlink()
+    assert json.loads(link.read_text(encoding="utf-8"))["format_version"] == 1
+    assert victim.read_text(encoding="utf-8") == "keep"

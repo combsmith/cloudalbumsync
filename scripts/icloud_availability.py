@@ -456,11 +456,31 @@ def check_fixture_target(path: Path, library: Path, *, force: bool) -> None:
 
 
 def write_fixture(path: Path, report: Mapping[str, Any], *, force: bool) -> None:
-    """Write the fixture; without `force`, an existing file is never replaced."""
+    """Write the fixture without following symlinks; without `force`, never replace."""
+    payload = json.dumps(build_fixture(report), indent=2) + "\n"
     try:
-        with path.open("w" if force else "x", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(build_fixture(report), indent=2) + "\n")
-    except OSError:
+        if path.name in ("", ".", ".."):
+            raise ReportError("The fixture file could not be written.")
+        with PinnedDir(path.parent.resolve()) as parent:
+            if force:
+                parent.write_atomic(path.name, payload, mode=0o600)
+            else:
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                fd = os.open(path.name, flags, 0o600, dir_fd=parent._require_fd())
+                try:
+                    handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with handle:
+                    handle.write(payload)
+    except (CloudAlbumSyncError, OSError, RuntimeError, ValueError):
         raise ReportError("The fixture file could not be written.") from None
 
 
