@@ -9,8 +9,8 @@ import sqlite3
 import sys
 import time
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator
-from dataclasses import asdict, replace
+from collections.abc import Callable, Collection, Iterator, Mapping
+from dataclasses import asdict, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, get_args
@@ -101,6 +101,7 @@ from .launchd import (
     uninstall_launchd_agents,
 )
 from .ledger import ProvenanceLedger
+from .legacy_import import MigrateInputs, run_migrate
 from .library_scan import request_scan_after_transfer
 from .lock import RunLock, RunSlot
 from .menubar_app import (
@@ -207,6 +208,21 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="YAML answers file for unattended setup (the API key is never read from it).",
+    )
+
+    migrate_p = sub.add_parser(
+        "migrate", help="Import the state of an existing osxphotos export and metadata bridge."
+    )
+    for flag, help_text in (
+        ("--export-db", "osxphotos export database; copied to state_dir unless it is there."),
+        ("--dedup-uuids", "UUIDs never to export because their content is archived, one per line."),
+        ("--problem-uuids", "UUIDs that stall the export, one per line."),
+        ("--snapshot-jsonl", "Photos metadata snapshot, one JSON object per photo."),
+        ("--bridge-writes-jsonl", "Log of albums and keywords that the old bridge added."),
+    ):
+        migrate_p.add_argument(flag, type=Path, default=None, metavar="PATH", help=help_text)
+    migrate_p.add_argument(
+        "--dry-run", action="store_true", help="Read everything and print the counts only."
     )
 
     for name, help_text in (
@@ -1384,7 +1400,7 @@ def _shared_turn(
         slot.release()
 
 
-def _print_phase(name: str, result: dict[str, Any]) -> None:
+def _print_phase(name: str, result: Mapping[str, object]) -> None:
     print(json.dumps({name: result}, indent=2, sort_keys=True))
 
 
@@ -1549,6 +1565,13 @@ def _handle_setup(args: argparse.Namespace) -> int:
     return run_setup(args.config, answers_path=args.answers, checks=checks)
 
 
+def _handle_migrate(args: argparse.Namespace) -> None:
+    cfg = load_config(args.config)
+    _require_isolated_profile(cfg)
+    inputs = MigrateInputs(**{f.name: getattr(args, f.name) for f in fields(MigrateInputs)})
+    _print_phase("migrate", run_migrate(cfg, inputs, dry_run=args.dry_run))
+
+
 def _run_command(cfg: AppConfig, args: argparse.Namespace, heartbeats: _RunHeartbeats) -> int:
     """Check the profile and the run gate, then run the phases of `args.command`."""
     _require_isolated_profile(cfg)
@@ -1609,6 +1632,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "setup":
             return _handle_setup(args)
+        if args.command == "migrate":
+            _handle_migrate(args)
+            return 0
         if args.command == "status":
             (_handle_status_all if args.all_profiles else _handle_status)(args)
             return 0

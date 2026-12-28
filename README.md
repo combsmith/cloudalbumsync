@@ -120,6 +120,7 @@
 | Command | Purpose |
 | --- | --- |
 | `cas setup [--answers FILE]` | Ask for each setting, check the NAS and Immich, write `config.yaml` plus the `secrets.env` API key (both mode `0600`), run the doctor checks and a dry run, and offer scheduling |
+| `cas migrate [--dry-run] [--export-db PATH] [--dedup-uuids PATH] [--problem-uuids PATH] [--snapshot-jsonl PATH] [--bridge-writes-jsonl PATH]` | Import the state of an existing `osxphotos` export and metadata bridge, so that nothing is exported again (see [below](#moving-from-your-own-osxphotos-scripts)) |
 | `cas init` | Write starter `~/.config/cloudalbumsync/config.yaml` (mode `0600`) |
 | `cas --profile NAME <command>` | Run a command for a [named profile](#several-photos-libraries-profiles) |
 | `cas sync [--dry-run] [--ignore-pause] [--full-reconcile]` | Run Phase 1 spool → Phase 2 transfer → Phase 3 metadata bridge |
@@ -147,6 +148,28 @@
 | `cas menubar install [--app-dir PATH] [--no-login-agent]` | Build the native [menu bar app](#menu-bar-app) on your Mac and start it now and at each login |
 | `cas menubar uninstall [--app-dir PATH]` | Remove the menu bar app and its login agent |
 | `cas menubar status [--app-dir PATH] [--json]` | Show whether the menu bar app is installed, signed and started at login, without changing anything |
+
+### Moving from your own osxphotos scripts
+
+If you already export with `osxphotos` and your own scripts, `cas migrate` takes over their state, so the first `cas sync` does not export the whole library again. Stop your scripts, write the config with `cas setup`, and start with a dry run, which changes nothing in `state_dir`:
+
+```bash
+cas migrate --dry-run --export-db ~/old/export.db --snapshot-jsonl ~/old/snapshot.jsonl
+```
+
+Give at least one of these files. Symlinks are refused:
+
+| Flag | File |
+| --- | --- |
+| `--export-db` | The `osxphotos` export database. Its photos count as archived, and it is copied to `state_dir` |
+| `--snapshot-jsonl` | One JSON object per photo: `uuid`, `original_filename`, `date`, `albums`, `keywords`, `favorite` and optionally `mod_ts` |
+| `--dedup-uuids` | Photos never to export because their content is already archived, one UUID per line |
+| `--problem-uuids` | Photos that stall the export, one UUID per line. Each new one gets one strike |
+| `--bridge-writes-jsonl` | Log of what your bridge wrote: `uuid`, `albums_added`, `albums_removed`, `keywords_added`, `applied_at` and optionally `op_hash` and `status`. An album that a later row removes is not imported |
+
+- `cas` keeps the state it already has: a repeated import adds only what is missing. It stops if `state_dir` has an `export.db` with files that yours does not list.
+- A photo is skipped only while its file name, date and modification time match. They come from `--snapshot-jsonl`, then from a snapshot `cas` already saved, then from `export.db`. With only a snapshot newer than your last export, an edit made between the two is not noticed, so export once more with your scripts first.
+- `skip_uuids_total` counts matches with a Photos snapshot. Without one it counts only the duplicates; the next `cas sync` reads Photos and works out the rest.
 
 ### TCC drift warning after an upgrade
 
