@@ -83,6 +83,7 @@ class VisibilityTally:
     timeline: frozenset[str]
     archived: frozenset[str]
     unknown: frozenset[str]
+    found: frozenset[str]  # with a record of any visibility
 
 
 def tally_visibility(uuids: Set[str], records: Iterable[Mapping[str, Any]]) -> VisibilityTally:
@@ -94,11 +95,13 @@ def tally_visibility(uuids: Set[str], records: Iterable[Mapping[str, Any]]) -> V
     timeline: set[str] = set()
     archived: set[str] = set()
     unknown: set[str] = set()
+    found: set[str] = set()
     for record in records:
         matched = True
         uuid, visibility = record["uuid"], record["visibility"]
         if uuid not in uuids:
             continue
+        found.add(uuid)
         if visibility == "timeline":
             timeline.add(uuid)
         elif visibility == "archive":
@@ -107,7 +110,11 @@ def tally_visibility(uuids: Set[str], records: Iterable[Mapping[str, Any]]) -> V
         elif visibility not in ("hidden", "locked"):
             unknown.add(uuid)
     return VisibilityTally(
-        matched, frozenset(timeline), frozenset(archived - timeline), frozenset(unknown)
+        matched,
+        frozenset(timeline),
+        frozenset(archived - timeline),
+        frozenset(unknown),
+        frozenset(found),
     )
 
 
