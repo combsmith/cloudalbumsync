@@ -155,8 +155,8 @@ def test_iter_external_assets_pages_until_no_token() -> None:
     ]
     assert len(list(iter_external_assets(client, settings))) == settings.page_size + 1
     assert client.search_external_assets.call_args_list == [
-        call(external_root="/ext", token=None, size=100),
-        call(external_root="/ext", token="next", size=100),
+        call(external_root="/ext", token=None, size=100, strict=True),
+        call(external_root="/ext", token="next", size=100, strict=True),
     ]
 
 

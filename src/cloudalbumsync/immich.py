@@ -711,11 +711,11 @@ def iter_external_assets(
     *,
     updated_since: str | None = None,
     unstacked_only: bool = False,
-    strict: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Page through the external-library assets: all, those updated since a time, or unstacked.
 
-    With `strict`, a malformed page raises instead of ending the scan early.
+    A malformed page raises instead of ending the scan early: callers plan from the whole scan, so
+    assets on unread pages would look like they are in no album, or not in Immich at all.
     """
     token: str | None = None
     limits: dict[str, Any] = {}
@@ -723,14 +723,13 @@ def iter_external_assets(
         limits["updated_since"] = updated_since
     if unstacked_only:
         limits["unstacked_only"] = True
-    if strict:
-        limits["strict"] = True
     max_pages = math.ceil(MAX_SCAN_ASSETS / immich.page_size)
     for _ in range(max_pages):
         page = client.search_external_assets(
             external_root=immich.external_root,
             token=token,
             size=immich.page_size,
+            strict=True,
             **limits,
         )
         yield from page.items

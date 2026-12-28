@@ -863,7 +863,7 @@ def _export_index(config: AppConfig) -> ExportDbPathIndex | str:
 def _matched_assets(
     client: ImmichClient, config: AppConfig, index: ExportDbPathIndex
 ) -> Iterator[dict[str, Any]]:
-    for asset in iter_external_assets(client, config.immich, strict=True):
+    for asset in iter_external_assets(client, config.immich):
         uuid = index.resolve(str(asset.get("originalPath", "")), config.immich.external_root)
         if uuid is not None:
             yield {"uuid": uuid, "visibility": asset.get("visibility")}

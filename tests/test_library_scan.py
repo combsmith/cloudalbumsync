@@ -66,6 +66,8 @@ class Server:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if request.url.path == "/api/search/metadata":
+            return httpx.Response(200, json={"assets": {"items": [], "nextPage": None}})
         step = self.scan if request.url.path.endswith("/scan") else self.libraries
         if isinstance(step, Exception):
             raise step
