@@ -479,6 +479,19 @@ def test_exposed_still_saves_the_first_identity_baseline(
     assert (state_dir / BASELINE_FILE).is_file()
 
 
+def test_not_in_immich_still_saves_the_first_identity_baseline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, state_dir = _prepare(tmp_path)
+    python = str(tmp_path / "python3")
+    identity = InterpreterIdentity(python, "3.11.9", python, "ab" * 20, "identifier python", "T1")
+    capture = IdentityCapture(CaptureStatus.AVAILABLE, identity, "")
+    with patch("cloudalbumsync.tcc_identity.capture_identity", return_value=capture):
+        check = _doctor(config, _immich(_asset(5)), capsys)
+    assert check["state"] == "not_in_immich"
+    assert (state_dir / BASELINE_FILE).is_file()
+
+
 def test_only_a_missing_manifest_is_as_benign_as_exposed() -> None:
     assert not _has_error_check({"deleted_exposure": {"state": "no_manifest"}})
     assert _has_error_check({"deleted_exposure": {"state": "manifest_unreadable"}})
