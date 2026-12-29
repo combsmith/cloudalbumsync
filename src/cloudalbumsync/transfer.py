@@ -393,11 +393,13 @@ def _verify_not_nested(
                 folder, f"has a {MARKER_FILENAME} at a path that cannot be checked safely"
             )
         _check_nested_marker(config, folder, library_uuid, runner=runner)
-    if not failure:
-        return ()
-    return (
-        f"Could not finish checking subfolders of nas.remote_path for other libraries ({failure})",
-    )
+    warnings: list[str] = []
+    if failure:
+        warnings.append(
+            "Could not finish checking subfolders of nas.remote_path for other libraries "
+            f"({failure})"
+        )
+    return tuple(warnings)
 
 
 def verify_remote_library_marker(

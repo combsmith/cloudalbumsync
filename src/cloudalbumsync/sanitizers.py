@@ -22,11 +22,11 @@ _API_KEY_RE = re.compile(
 )
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 # A Homebrew `/python@3.12/` path segment is a formula name, not `user@host`; doctor must show it.
-# The negative lookahead excludes Homebrew formula paths like /opt/homebrew/Cellar/python@3.X/
-# while allowing redaction of actual user@host patterns like user@nas-host or python@nas-host.
-_USER_HOST_RE = re.compile(
-    r"(?<![A-Za-z0-9._-])(?!(?<=/)python[a-z0-9-]*@\d+(?:\.\d+)*(?=/|$))[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\b"
-)
+# `_redact_user_host` keeps Homebrew formula paths like /opt/homebrew/Cellar/python@3.X/ and
+# redacts actual user@host patterns like user@nas-host or python@nas-host.
+# The host is optional, so that a token without one matches at once instead of backtracking.
+_USER_HOST_RE = re.compile(r"(?<![A-Za-z0-9._-])[A-Za-z0-9._-]+(@[A-Za-z0-9.-]+\b)?")
+_PYTHON_FORMULA_RE = re.compile(r"python[a-z0-9-]*@\d+(?:\.\d+)*")
 _IPV4_RE = re.compile(
     r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,6}(?:\d{1,3}\.){3}\d{1,3}\b"
     r"|\b(?:\d{1,3}\.){3}\d{1,3}\b"
@@ -99,12 +99,25 @@ def redact_literal_tokens(text: str, replacements: Mapping[str, str]) -> str:
     return redacted
 
 
+def _redact_user_host(match: re.Match[str]) -> str:
+    """Return the placeholder, or the text itself without a host or for a Homebrew formula."""
+    found, start, end = match.group(), match.start(), match.end()
+    if match.group(1) is None:
+        return found
+    before = match.string[max(start - 1, 0) : start]
+    after = match.string[end : end + 2]
+    is_segment = before == "/" and (after.startswith("/") or after in ("", "\n"))
+    if is_segment and _PYTHON_FORMULA_RE.fullmatch(found):
+        return found
+    return "<USER>@<HOST>"
+
+
 def redact_sensitive_text(text: str) -> str:
     """Redact API keys, emails, hosts, IPs, home directory usernames, and UUIDs."""
     redacted = _BEARER_RE.sub(r"\1<REDACTED>", text)
     redacted = _API_KEY_RE.sub(r"\1<REDACTED>", redacted)
     redacted = _EMAIL_RE.sub("<EMAIL>", redacted)
-    redacted = _USER_HOST_RE.sub("<USER>@<HOST>", redacted)
+    redacted = _USER_HOST_RE.sub(_redact_user_host, redacted)
     redacted = _IPV4_RE.sub("<IP>", redacted)
     redacted = _UUID_RE.sub("<UUID>", redacted)
     redacted = _HOME_PATH_RE.sub(r"/\1/<USER>", redacted)

@@ -46,9 +46,11 @@ REINSTALL_STEP = (
 )
 _REASON_MAX_LEN = 200
 
+# The value patterns keep trailing blanks, because matching them lazily takes quadratic time.
+_TRAILING_BLANKS = " \t"
 _CDHASH_RE = re.compile(r"^CDHash=([0-9A-Fa-f]{40,64})[ \t]*$", re.MULTILINE)
-_DESIGNATED_RE = re.compile(r"^#?[ \t]*designated[ \t]*=>[ \t]*(\S.*?)[ \t]*$", re.MULTILINE)
-_TEAM_RE = re.compile(r"^TeamIdentifier=(\S.*?)[ \t]*$", re.MULTILINE)
+_DESIGNATED_RE = re.compile(r"^#?[ \t]*designated[ \t]*=>[ \t]*(\S.*)", re.MULTILINE)
+_TEAM_RE = re.compile(r"^TeamIdentifier=(\S.*)", re.MULTILINE)
 _ADHOC_DR_RE = re.compile(r'^cdhash\s+H"[0-9A-Fa-f]+"$')
 _UNSIGNED_MARKER = "not signed at all"
 
@@ -180,8 +182,10 @@ def parse_codesign_output(text: str) -> tuple[str, str, str]:
     if cdhash is None or designated is None:
         raise ValueError("missing CDHash or designated requirement")
     team = _TEAM_RE.search(text)
-    team_id = team.group(1) if team and team.group(1) != "not set" else ""
-    return cdhash.group(1).lower(), designated.group(1), team_id
+    team_id = team.group(1).rstrip(_TRAILING_BLANKS) if team else ""
+    if team_id == "not set":
+        team_id = ""
+    return cdhash.group(1).lower(), designated.group(1).rstrip(_TRAILING_BLANKS), team_id
 
 
 def _python_framework() -> str:
