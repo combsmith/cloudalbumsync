@@ -119,7 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `cas bridge` now stops with an error when Immich answers an asset search with a malformed page. Before, it took that page for the end of the list and planned from the assets read so far. It could then remove a photo from an album in Apple Photos when only some files of that photo had been read, and it could save a watermark that skipped changes until the next full sweep. `--plan-stacks`, `--plan-people` and `--forward-albums` stop as well instead of reporting counts that are too low (#124).
+- `cas bridge` now stops with an error when Immich answers an asset search with a malformed page. Before, it took that page for the end of the list and planned from the assets read so far. It could then remove a photo from an album in Apple Photos when only some files of that photo had been read, and it could save a watermark that skipped changes until the next full sweep. `--plan-stacks` and `--forward-albums` stop as well instead of reporting counts that are too low (#124).
 - LaunchAgents created from a Homebrew install now run `<prefix>/bin/cas` instead of the versioned `Cellar` path that an upgrade removes (#29).
 - Redaction no longer turns Homebrew `/python@3.x/` path segments into `<USER>@<HOST>`.
 - The `Photos.sqlite` canary's WAL-copy fallback now opens macOS 27 libraries, whose FTS5 table uses Apple's private `_CoreDataTokenizer`: when that tokenizer stops the whole-database `quick_check`, the required tables are checked one by one. Integrity and other SQLite errors are no longer reported as a concurrent change, and the source files are copied through `PinnedDir`, which refuses symlinks and non-regular files (#77).
