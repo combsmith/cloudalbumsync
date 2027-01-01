@@ -1020,8 +1020,18 @@ def _handle_restore(args: argparse.Namespace) -> int:
 
 # `exposed` (hidden or deleted photos visible in Immich) and `no_manifest` (nothing transferred yet)
 # say nothing about macOS permissions. Neither do `newer` and `older` (Immich version not tested).
+# `not_in_immich` is an advisory state about deleted photo visibility, not an error.
 _BENIGN_CHECK_STATES = frozenset(
-    {"ok", "not_available", "not_applicable", "newer", "older", EXPOSED, NO_MANIFEST}
+    {
+        "ok",
+        "not_available",
+        "not_applicable",
+        "newer",
+        "older",
+        EXPOSED,
+        NO_MANIFEST,
+        "not_in_immich",
+    }
 )
 
 

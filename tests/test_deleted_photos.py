@@ -157,6 +157,32 @@ def test_gone_photo_missing_from_export_db_is_never_ok() -> None:
     assert _evaluate({1, 2}, {1}, _record(1, "timeline")).state == "exposed"
 
 
+def test_exported_gone_photo_without_an_immich_asset_is_never_ok() -> None:
+    result = _evaluate({1, 2}, {1, 2}, _record(1, "archive"))
+    assert (result.state, result.exported, result.timeline, result.archived) == (
+        "not_in_immich",
+        2,
+        0,
+        1,
+    )
+    assert _evaluate({1}, {1, 5}, _record(5, "timeline")).state == "not_in_immich"
+
+
+@pytest.mark.parametrize(
+    ("exported", "visibility", "state"),
+    [
+        ({1, 2}, "timeline", "exposed"),
+        ({1, 2}, None, "unknown_visibility"),
+        ({1, 2}, "archive", "export_db_incomplete"),
+        ({1, 2, 3}, "archive", "not_in_immich"),
+    ],
+)
+def test_state_order_when_photo_2_is_not_in_immich(
+    exported: set[int], visibility: str | None, state: str
+) -> None:
+    assert _evaluate({1, 2, 3}, exported, _record(1, visibility)).state == state
+
+
 def test_hints_fit_the_mcp_text_limit() -> None:
     assert all(0 < len(hint) < 240 for hint in HINTS.values())
     assert "`cas` keeps deleted photos on the NAS on purpose" in HINTS["exposed"]
@@ -205,8 +231,18 @@ def test_ok_when_no_gone_photo_is_in_the_timeline(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config, _ = _prepare(tmp_path)
+    archived = [_asset(number, "archive") for number in (11, 12, 13)]
+    check = _doctor(config, _immich(_asset(5), *archived), capsys)
+    assert [check[key] for key in ("state", *COUNTS)] == ["ok", 3, 3, 0, 3]
+
+
+def test_not_in_immich_when_some_gone_photos_have_no_asset(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, _ = _prepare(tmp_path)
     check = _doctor(config, _immich(_asset(5), _asset(12, "archive")), capsys)
-    assert [check[key] for key in ("state", *COUNTS)] == ["ok", 3, 3, 0, 1]
+    assert [check[key] for key in ("state", *COUNTS)] == ["not_in_immich", 3, 3, 0, 1]
+    assert check["hint"] == HINTS["not_in_immich"]
 
 
 def test_no_match(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -440,6 +476,19 @@ def test_exposed_still_saves_the_first_identity_baseline(
     with patch("cloudalbumsync.tcc_identity.capture_identity", return_value=capture):
         check = _doctor(config, _immich(_asset(11)), capsys)
     assert check["state"] == "exposed"
+    assert (state_dir / BASELINE_FILE).is_file()
+
+
+def test_not_in_immich_still_saves_the_first_identity_baseline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, state_dir = _prepare(tmp_path)
+    python = str(tmp_path / "python3")
+    identity = InterpreterIdentity(python, "3.11.9", python, "ab" * 20, "identifier python", "T1")
+    capture = IdentityCapture(CaptureStatus.AVAILABLE, identity, "")
+    with patch("cloudalbumsync.tcc_identity.capture_identity", return_value=capture):
+        check = _doctor(config, _immich(_asset(5)), capsys)
+    assert check["state"] == "not_in_immich"
     assert (state_dir / BASELINE_FILE).is_file()
 
 

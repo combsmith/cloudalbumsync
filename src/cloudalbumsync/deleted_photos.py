@@ -43,7 +43,12 @@ HINTS: Mapping[str, str] = MappingProxyType(
         ),
         "export_db_incomplete": (
             "export.db does not list some deleted photos, so they could not be looked up in "
-            "Immich. None of the others is in the timeline."
+            "Immich. None of those found in Immich is in the timeline."
+        ),
+        "not_in_immich": (
+            "Immich returned no asset for some deleted photos: not scanned yet, deleted in Immich, "
+            "or in its locked folder. None of those found is in the timeline. Try again after the "
+            "next library scan."
         ),
         NO_MANIFEST: (
             "There is no cas-manifest.json in state_dir, so deleted photos are not known. Run "
@@ -102,8 +107,8 @@ def evaluate_deleted(
     """Count the archived photos that are gone from Apple Photos and that Immich shows.
 
     `records` holds the `uuid` and `visibility` of every Immich asset that matches `export.db`,
-    and `exported` the photos in `export.db`. A gone photo that is not among them cannot be found
-    in Immich, so it never leads to `ok`. All UUIDs are upper case.
+    and `exported` the photos in `export.db`. A gone photo that is not in `export.db`, or that has
+    no record, was not found in Immich, so it never leads to `ok`. All UUIDs are upper case.
     """
     tally = tally_visibility(gone, records)
     deleted_count, exported_count = len(gone), len(gone & exported)
@@ -116,6 +121,8 @@ def evaluate_deleted(
         state = "unknown_visibility"
     elif exported_count < deleted_count:
         state = "export_db_incomplete"
+    elif gone - tally.found:
+        state = "not_in_immich"
     return DeletedExposure(
         state, deleted_count, exported_count, len(tally.timeline), len(tally.archived)
     )
