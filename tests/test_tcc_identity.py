@@ -8,6 +8,7 @@ import platform
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -154,6 +155,22 @@ def test_parse_developer_id_output() -> None:
 def test_parse_unexpected_output_raises_value_error(text: str) -> None:
     with pytest.raises(ValueError):
         parse_codesign_output(text)
+
+
+def test_parse_strips_only_trailing_spaces_and_tabs() -> None:
+    text = f"CDHash={ADHOC_CDHASH}\nTeamIdentifier=A  B \t\n#\tdesignated => anchor  apple\t \n"
+    assert parse_codesign_output(text) == (ADHOC_CDHASH, "anchor  apple", "A  B")
+
+
+@pytest.mark.parametrize("prefix", ["TeamIdentifier=", "designated => "])
+def test_parse_long_whitespace_run_takes_linear_time(prefix: str) -> None:
+    value = "a" + " " * 50_000 + "b"
+    text = f"{ADHOC_STDOUT}CDHash={ADHOC_CDHASH}\n"
+    text = f"{prefix}{value}\n{text}"
+    start = time.process_time()
+    parsed = parse_codesign_output(text)
+    assert time.process_time() - start < 1.0  # quadratic backtracking needs several seconds
+    assert value in parsed
 
 
 # --- capture -----------------------------------------------------------------------------

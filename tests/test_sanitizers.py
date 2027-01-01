@@ -84,3 +84,30 @@ def test_redaction_keeps_homebrew_python_variants_and_end_of_string() -> None:
         "/opt/homebrew/opt/python-tk@3.13/libexec",
     ):
         assert redact_sensitive_text(kept) == kept
+
+
+def test_redaction_homebrew_exception_needs_a_whole_path_segment() -> None:
+    for kept in ("/python@3/bin", "/opt/python@3.13\n"):
+        assert redact_sensitive_text(kept) == kept
+    for leaky, expected in (
+        ("/python@3.13 x", "/<USER>@<HOST> x"),
+        ("/python@3.13\nx", "/<USER>@<HOST>\nx"),
+        ("/python@3.13.", "/<USER>@<HOST>."),
+        ("/python@3..13/x", "/<USER>@<HOST>/x"),
+        ("/python@3.13-nas/x", "/<USER>@<HOST>/x"),
+        ("/python.x@3.13/x", "/<USER>@<HOST>/x"),
+        ("/Python@3.13/x", "/<USER>@<HOST>/x"),
+        ("/my-python@3.13/x", "/<USER>@<HOST>/x"),
+    ):
+        assert redact_sensitive_text(leaky) == expected
+
+
+def test_redaction_of_user_hosts_leaves_other_tokens_unchanged() -> None:
+    for text, expected in (
+        ("sync-job a.b_c done", "sync-job a.b_c done"),
+        ("a@ b @c", "a@ b @c"),
+        ("-ops@nas: x", "<USER>@<HOST>: x"),
+        ("ops@nas-@x", "<USER>@<HOST>-@x"),
+        ("a@b@c", "<USER>@<HOST>@c"),
+    ):
+        assert redact_sensitive_text(text) == expected

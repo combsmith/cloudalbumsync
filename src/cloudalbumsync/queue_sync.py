@@ -149,6 +149,7 @@ def push_queue_companions(
     Never raises, because the Photos writes are already applied. Stops at the first failure, so an
     unreachable NAS costs one connection attempt.
     """
+    warnings: list[str] = []
     try:
         _push_file(config, BRIDGE_WRITES_COMPANION, _jsonl(_bridge_write_rows(ledger)), runner)
         ack = {
@@ -159,16 +160,14 @@ def push_queue_companions(
         }
         _push_file(config, WRITEBACK_ACK_COMPANION, _json_line(ack), runner)
         _push_changed_snapshot(config, runner)
-    except MetadataBridgeError as exc:
-        reason = str(exc)
     except Exception as exc:  # must not fail a finished write-back
-        reason = type(exc).__name__  # the message can contain private names or paths
-    else:
-        return ()
-    return (
-        f"The bridge companion files were not fully updated on the NAS ({reason}); "
-        "the next bridge run tries again.",
-    )
+        # Any other message can contain private names or paths.
+        reason = str(exc) if isinstance(exc, MetadataBridgeError) else type(exc).__name__
+        warnings.append(
+            f"The bridge companion files were not fully updated on the NAS ({reason}); "
+            "the next bridge run tries again."
+        )
+    return tuple(warnings)
 
 
 def _push_file(config: AppConfig, name: str, content: str, runner: Runner) -> None:
