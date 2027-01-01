@@ -7,7 +7,7 @@ import random
 import sqlite3
 import subprocess
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -308,6 +308,60 @@ def test_failed_run_asks_for_the_same_changes_again(
     bridge.run(NOW + 2 * HOUR)
     assert [(op.uuid, op.favorite) for op in bridge.ops] == [(U1, True), (U2, True)]
     assert _watermark(bridge) == _iso(server.clock)
+
+
+def _malformed_page_two(server: EditableImmich) -> Callable[[httpx.Request], httpx.Response]:
+    """Answer like `server`, but with an unreadable second page of every asset search."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        response = server.handle(request)
+        if request.url.path != "/api/search/metadata":
+            return response
+        body = json.loads(request.content)
+        tree = body.get("filter", body)
+        later = "cursor" in body or body.get("page", 1) > 1
+        if later and "albumIds" not in tree:
+            return httpx.Response(200, json={"assets": {"items": None}})
+        return response
+
+    return handle
+
+
+def test_malformed_later_page_never_plans_the_removal_of_an_album(
+    tmp_path: Path, server: EditableImmich
+) -> None:
+    # Two files of one photo; the one in the album is on the page that cannot be read.
+    server.put_asset("as0", U1, "as0.dng")
+    cfg = _cfg(tmp_path.resolve())
+    cfg = replace(cfg, immich=replace(cfg.immich, page_size=1))
+    snapshot = {U1: PhotoSnapshotItem(U1, "x.heic", "2026-12-23", albums=(TRIPS,))}
+    bridge = Bridge(cfg, _malformed_page_two(server), snapshot)
+    _add_export_row(bridge, U1, str(cfg.spool.dir / "2026/as0.dng"))
+    ProvenanceLedger(cfg.state_dir).append_entries(
+        [LedgerEntry(U1, "h", "confirmed_in_sqlite", NOW, albums_added=(TRIPS,))]
+    )
+    with pytest.raises(ImmichApiError, match="malformed"):
+        bridge.run()
+    assert bridge.ops == []
+    assert not bridge.state_path.exists()
+
+
+def test_malformed_later_page_keeps_the_watermark_of_a_tick(
+    bridge: Bridge, server: EditableImmich
+) -> None:
+    bridge.cfg = replace(bridge.cfg, immich=replace(bridge.cfg.immich, page_size=1))
+    bridge.run()
+    before = bridge.saved()
+    server.edit("as2", favorite=True)
+    server.tick(HOUR)
+    server.edit("as1", favorite=True)
+    bridge.handle = _malformed_page_two(server)
+    with pytest.raises(ImmichApiError, match="malformed"):
+        bridge.run(NOW + HOUR)
+    assert bridge.saved() == before
+    bridge.handle = server.handle
+    assert bridge.run(NOW + 2 * HOUR).sweep == "incremental"
+    assert {op.uuid for op in bridge.ops if op.favorite} == {U1, U2}
 
 
 def test_watermark_never_moves_back(bridge: Bridge, server: EditableImmich) -> None:
